@@ -10,9 +10,10 @@
 //       per layer: i32 type, u64 row_size, cell_count * row_size bytes     (the keys)
 //       per layer: i32 type, u64 row_size, cell_count * row_size bytes     (the values)
 //   recurrent section:
-//     u32 cell_count; per cell: i32 pos, u32 n_seq_id, i32 seq_id * n_seq_id
-//     u32 s_trans, u32 n_layer; per layer: i32 type, u64 row_size, cell_count * row_size bytes
-//     per layer: i32 type, u64 row_size, cell_count * row_size bytes
+//     u32 cell_count; per cell: i32 pos (the position of the last token), u32 n_seq_id, i32 seq_id * n_seq_id
+//     u32 s_trans, u32 n_layer
+//     per layer: i32 type, u64 row_size, cell_count * row_size bytes      (the running state)
+//     per layer: i32 type, u64 row_size, cell_count * row_size bytes      (may be empty: row_size 0)
 //
 // Nothing else is understood: cell extensions, a cell shared by several sequences, rollback
 // snapshots, extra recurrent rows, transposed tensors. Such a state does not parse to its exact end

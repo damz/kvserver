@@ -57,7 +57,7 @@ void skip_layer_rows(Cursor & c, uint32_t n_layer, uint32_t cell_count) {
     for (uint32_t l = 0; l < n_layer && !c.failed(); l++) {
         c.get<int32_t>("tensor type");
         const uint64_t row = c.get<uint64_t>("row size");
-        if (row == 0 || row > kMaxRow) {
+        if (row > kMaxRow) {   // 0 is an empty tensor: this model's second recurrent tensor has no rows
             c.fail("implausible row size");
             return;
         }
@@ -236,10 +236,12 @@ bool state_holds_tokens(const StateLayout & layout, size_t n_tokens, std::string
         }
     }
 
-    // the recurrent state: one running cell per sequence
+    // the recurrent state: one running cell per sequence, at the position of the last token
     if (layout.recurrent.cell_count != 0 || !layout.recurrent.pos.empty()) {
-        if (layout.recurrent.cell_count != 1 || layout.recurrent.pos[0] != 0) {
-            why = "the recurrent state holds " + std::to_string(layout.recurrent.cell_count) + " cells, expected one at position 0";
+        if (layout.recurrent.cell_count != 1 || layout.recurrent.pos[0] != int32_t(last)) {
+            why = "the recurrent state holds " + std::to_string(layout.recurrent.cell_count) + " cells" +
+                  (layout.recurrent.cell_count == 1 ? " at position " + std::to_string(layout.recurrent.pos[0]) : "") +
+                  ", expected one at position " + std::to_string(last);
             return false;
         }
     }

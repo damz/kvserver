@@ -44,6 +44,8 @@ public:
     void shutdown();
     size_t session_count() const;
     const Limits & limits() const { return cfg_.limits; }
+    // tests only: the stored token stream of a session
+    std::vector<Token> session_tokens(const std::string & id);
 
     Json create_session(const CreateSessionRequest & request);   // 201, the session resource
     Json list_sessions();                                        // 200

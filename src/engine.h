@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -52,11 +53,18 @@ public:
     virtual uint32_t max_context_tokens() const = 0;
     // Tokens to reserve after the generated tokens for the template's end-of-turn marker.
     virtual uint32_t closing_headroom() const = 0;
-    // The conversation up to the assistant turn that is about to be generated, generation prompt included.
+    // The conversation up to the assistant turn that is about to be generated, rendered with the model's
+    // chat template and tokenized: the prompt of a session that has no tokens yet.
     virtual std::vector<Token> render_prompt(const std::vector<Message> & messages) = 0;
-    // The same conversation with the assistant reply as a finished message. For a well-behaved template
-    // this is render_prompt(...) + reply + end-of-turn marker.
-    virtual std::vector<Token> render_history(const std::vector<Message> & messages) = 0;
+    // The prompt of the next turn of a session that has tokens. `prefix` is the session's token stream: what
+    // the context holds plus the pending token, up to and including the reply at `last_reply` in `messages`.
+    // It is used as it is (tokenizing the reply's text again would not give the model's sampled ids: the
+    // model may sample the turn header and a channel tag itself, and sampled pieces can merge). The result
+    // is `prefix` followed by the tokens of everything the template renders after that reply: its
+    // end-of-turn marker, the messages after it, the generation prompt. nullopt when the reply is not
+    // found in the rendering.
+    virtual std::optional<std::vector<Token>> continue_prompt(const std::vector<Message> & messages, size_t last_reply,
+                                                              const std::vector<Token> & prefix) = 0;
 
     // ---- contexts ----
     // One context holds exactly one sequence (id 0) and nothing else.

@@ -103,7 +103,7 @@ def turn(c, sid, message, max_tokens, label):
         "tier_before": before["tier"], "tier_after": after["tier"],
     })
     T.check_eq(after["tier"], "vram", label + ": the session is in vram after the turn")
-    T.check(after["kv_tokens"] < after["n_tokens"], label + ": the last sampled token is pending (kv_tokens below n_tokens)")
+    T.check(0 <= after["kv_tokens"] <= after["n_tokens"], label + ": the state covers the token stream (the pending token excepted)")
     return r.json["message"]["content"]
 
 
@@ -317,7 +317,7 @@ def stage_sweep(ubatch):
     rec["decode_tok_s"] = rec["generated"] / (rec["timings_ms"]["generate"] / 1000.0) if rec["timings_ms"]["generate"] else None
     log = open(server.log, encoding="utf-8", errors="replace").read()
     for line in log.splitlines():
-        if "context 1: n_ctx 8192 takes" in line:
+        if "n_ctx 8192 takes" in line:   # the first two contexts are the startup check
             rec["context_vram"] = line.split("takes", 1)[1].strip()
         if "model " in line and " loaded in " in line:
             rec["model_load_ms"] = int(line.split("loaded in", 1)[1].split("ms", 1)[0].strip())

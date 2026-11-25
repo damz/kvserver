@@ -36,12 +36,15 @@ const char * marker(Role role) {
     return "?";
 }
 
-std::string render(const std::vector<Message> & messages, bool prompt) {
+std::string render(const std::vector<Message> & messages, bool prompt, bool garble_replies = false) {
     std::string out;
     for (const Message & m : messages) {
         out += marker(m.role);
         out += "\n";
         out += m.text;
+        if (garble_replies && m.role == Role::assistant) {
+            out += '?';   // test hook: not what the model sampled
+        }
         out += kMarkers[4];
         out += "\n";
     }
@@ -147,11 +150,35 @@ uint32_t FakeEngine::max_context_tokens() const { return cfg_.max_context_tokens
 uint32_t FakeEngine::closing_headroom() const { return 4; }
 
 std::vector<Token> FakeEngine::render_prompt(const std::vector<Message> & messages) {
-    return tokenize(render(messages, true));
+    const bool garble = garble_;
+    garble_ = false;
+    return tokenize(render(messages, true, garble));
 }
 
-std::vector<Token> FakeEngine::render_history(const std::vector<Message> & messages) {
-    return tokenize(render(messages, false));
+std::optional<std::vector<Token>> FakeEngine::continue_prompt(const std::vector<Message> & messages, size_t last_reply,
+                                                               const std::vector<Token> & prefix) {
+    if (lose_reply_) {
+        lose_reply_ = false;
+        return std::nullopt;
+    }
+    if (last_reply >= messages.size()) {
+        return std::nullopt;
+    }
+    // what the layout renders after a finished assistant message: its end marker, the later messages, the prompt
+    std::string tail = std::string(kMarkers[4]) + "\n";
+    for (size_t i = last_reply + 1; i < messages.size(); i++) {
+        tail += marker(messages[i].role);
+        tail += "\n";
+        tail += messages[i].text;
+        tail += kMarkers[4];
+        tail += "\n";
+    }
+    tail += kMarkers[2];
+    tail += "\n";
+    std::vector<Token> out = prefix;
+    const std::vector<Token> tail_tokens = tokenize(tail);
+    out.insert(out.end(), tail_tokens.begin(), tail_tokens.end());
+    return out;
 }
 
 MemoryPicture FakeEngine::memory_picture() {

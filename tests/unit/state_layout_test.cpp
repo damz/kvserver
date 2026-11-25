@@ -47,7 +47,7 @@ void kv_section(std::vector<uint8_t> & out, const std::vector<int32_t> & pos, ui
     }
 }
 
-void recurrent(std::vector<uint8_t> & out, const std::vector<int32_t> & pos, uint32_t layers, uint32_t row) {
+void recurrent(std::vector<uint8_t> & out, const std::vector<int32_t> & pos, uint32_t layers, uint32_t row, uint32_t second_row) {
     put(out, uint32_t(pos.size()));
     for (const int32_t p : pos) {
         put_i(out, p);
@@ -58,8 +58,8 @@ void recurrent(std::vector<uint8_t> & out, const std::vector<int32_t> & pos, uin
     for (int pass = 0; pass < 2; pass++) {
         for (uint32_t l = 0; l < layers; l++) {
             put_i(out, 1);
-            put8(out, row);
-            out.insert(out.end(), row * pos.size(), 0);
+            put8(out, pass == 0 ? row : second_row);
+            out.insert(out.end(), (pass == 0 ? row : second_row) * pos.size(), 0);
         }
     }
 }
@@ -78,7 +78,7 @@ std::vector<uint8_t> sequence(const std::vector<int32_t> & full, const std::vect
     put_i(out, seq);
     kv_section(out, full, 8, 256);
     kv_section(out, window, 40, 4096);
-    recurrent(out, {0}, 48, 1024);
+    recurrent(out, {full.back()}, 48, 1024, 0);   // as the real model writes it: no second tensor
     return out;
 }
 
@@ -103,7 +103,7 @@ KV_TEST(state_layout_reads_the_documented_layout) {
     const size_t header = 4 + 4;
     const size_t full = 4 + 4 + 1500 * 12 + 16 + 2 * 8 * (12 + 1500 * 256);
     const size_t window = 4 + 4 + 1500 * 12 + 16 + 2 * 40 * (12 + 1500 * 4096);
-    const size_t rec = 4 + 8 + 8 + 2 * 48 * (12 + 1024);
+    const size_t rec = 4 + 8 + 8 + 48 * (12 + 1024) + 48 * 12;
     KV_CHECK_EQ(state.size(), header + full + window + rec);
 
     std::string why;
@@ -137,6 +137,24 @@ KV_TEST(state_layout_validates_tokens_and_positions) {
     // written for another sequence, or for no token at all
     KV_CHECK(!state_holds_tokens(parse_state_layout(sequence(range(0, 5), range(0, 5), 1)), 5, why));
     KV_CHECK(!state_holds_tokens(parse_state_layout(sequence(range(0, 5), range(0, 5))), 0, why));
+    // the recurrent cell at another position than the last token
+    {
+        const auto with_recurrent_cell = [&](int32_t pos) {
+            std::vector<uint8_t> b;
+            put(b, 0xaf143cd8);
+            put_i(b, 0);
+            kv_section(b, range(0, 5), 8, 256);
+            kv_section(b, range(0, 5), 40, 4096);
+            recurrent(b, {pos}, 48, 1024, 2048);   // a model with a second recurrent tensor
+            return parse_state_layout(b);
+        };
+        const StateLayout ok = with_recurrent_cell(4);   // the cell at the last token
+        KV_CHECK(ok.ok);
+        KV_CHECK(state_holds_tokens(ok, 5, why));
+        KV_CHECK_EQ(ok.recurrent.pos, std::vector<int32_t>({4}));
+        KV_CHECK(!state_holds_tokens(with_recurrent_cell(0), 5, why) && contains(why, "position 0"));
+        KV_CHECK(!state_holds_tokens(with_recurrent_cell(3), 5, why) && contains(why, "position 3"));
+    }
     // a model without sliding-window attention: an empty second section
     {
         std::vector<uint8_t> b;

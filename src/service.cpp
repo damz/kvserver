@@ -145,6 +145,15 @@ Json Service::resource(const Session & s) const {
                  {"state", s.data.state ? s.data.state->to_json() : Json(nullptr)}};
 }
 
+std::vector<Token> Service::session_tokens(const std::string & id) {
+    const SessionPtr s = find(id);
+    if (!s) {
+        not_found(id);
+    }
+    const std::shared_lock lk(s->mutex);
+    return s->data.tokens;
+}
+
 Json Service::summary(const Session & s) const {
     return Json{{"id", s.data.id},
                  {"etag", s.data.etag},

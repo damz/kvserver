@@ -116,7 +116,8 @@ public:
     uint32_t max_context_tokens() const override { return cfg_.max_context_tokens; }
     uint32_t closing_headroom() const override { return 16; }
     std::vector<Token> render_prompt(const std::vector<Message> & messages) override { return render(messages, true); }
-    std::vector<Token> render_history(const std::vector<Message> & messages) override { return render(messages, false); }
+    std::optional<std::vector<Token>> continue_prompt(const std::vector<Message> & messages, size_t last_reply,
+                                                      const std::vector<Token> & prefix) override;
 
     MemoryPicture memory_picture() override;
     size_t context_bytes(ContextId ctx) override { return at(ctx).bytes; }
@@ -149,6 +150,10 @@ private:
 
     Ctx & at(ContextId ctx);
     void feed(llama_context * ll, llama_batch_ext * batch, const Token * tokens, size_t n, llama_pos pos0);
+    // The prompt in parts (template text, request text), as the template engine returns it.
+    std::vector<common_chat_prompt_part> parts(const std::vector<Message> & messages, bool with_generation_prompt) const;
+    // Tokenizes the parts from `first` on: template text may contain special tokens, request text may not.
+    std::vector<Token> tokenize_parts(const std::vector<common_chat_prompt_part> & rendered, size_t first) const;
     std::vector<Token> render(const std::vector<Message> & messages, bool with_generation_prompt) const;
     std::vector<Token> tokenize(std::string_view text, bool add_special, bool parse_special) const;
     std::string piece(llama_token token) const;
@@ -415,6 +420,7 @@ void LlamaEngine::prefill(ContextId ctx, const std::vector<Token> & tokens) {
     if (!tokens.empty()) {
         feed(c.ll.get(), c.batch.get(), tokens.data(), tokens.size(), 0);
     }
+    llama_synchronize(c.ll.get());   // llama_process() returns before the GPU is done: the caller times this
 }
 
 // ---- state --------------------------------------------------------------------------------------------------------
@@ -461,7 +467,10 @@ bool LlamaEngine::context_holds(ContextId ctx, size_t n_tokens) {
 // The model's template, applied to the whole conversation. The engine returns the text in parts: text
 // that came from the template may contain the model's special tokens, text that came from a request
 // may not, whatever a user writes. Each part is tokenized on its own.
-std::vector<Token> LlamaEngine::render(const std::vector<Message> & messages, bool with_generation_prompt) const {
+// The model's template, applied to the whole conversation. The template engine returns the prompt in
+// parts: text that came from the template may contain the model's special tokens, text that came from a
+// request may not, whatever a user writes. Each part is tokenized on its own.
+std::vector<common_chat_prompt_part> LlamaEngine::parts(const std::vector<Message> & messages, bool with_generation_prompt) const {
     common_chat_templates_inputs inputs;
     for (const Message & m : messages) {
         common_chat_msg msg;
@@ -482,29 +491,60 @@ std::vector<Token> LlamaEngine::render(const std::vector<Message> & messages, bo
     }
     inputs.add_generation_prompt = with_generation_prompt;
     inputs.use_jinja = true;
-    std::string text_error;
-    std::vector<common_chat_prompt_part> parts;
     try {
-        parts = common_chat_templates_apply(templates_.get(), inputs).prompt.parts;
+        return common_chat_templates_apply(templates_.get(), inputs).prompt.parts;
     } catch (const std::exception & e) {
-        text_error = e.what();
+        throw EngineException(EngineError::engine, "the chat template could not be applied: " + std::string(e.what()));
     }
-    if (!text_error.empty()) {
-        throw EngineException(EngineError::engine, "the chat template could not be applied: " + text_error);
-    }
+}
+
+std::vector<Token> LlamaEngine::tokenize_parts(const std::vector<common_chat_prompt_part> & rendered, size_t first) const {
     std::vector<Token> out;
-    bool first = true;
-    for (const common_chat_prompt_part & part : parts) {
+    bool at_start = first == 0;
+    for (size_t i = first; i < rendered.size(); i++) {
+        const common_chat_prompt_part & part = rendered[i];
         if (part.text.empty()) {
             continue;
         }
-        const std::vector<Token> piece_tokens = tokenize(part.text, first, !part.is_input);
-        first = false;
-        out.insert(out.end(), piece_tokens.begin(), piece_tokens.end());
+        const std::vector<Token> part_tokens = tokenize(part.text, at_start, !part.is_input);
+        at_start = false;
+        out.insert(out.end(), part_tokens.begin(), part_tokens.end());
     }
     return out;
 }
 
+std::vector<Token> LlamaEngine::render(const std::vector<Message> & messages, bool with_generation_prompt) const {
+    return tokenize_parts(parts(messages, with_generation_prompt), 0);
+}
+
+std::optional<std::vector<Token>> LlamaEngine::continue_prompt(const std::vector<Message> & messages, size_t last_reply,
+                                                               const std::vector<Token> & prefix) {
+    if (last_reply >= messages.size() || messages[last_reply].text.empty()) {
+        return std::nullopt;
+    }
+    const std::vector<common_chat_prompt_part> rendered = parts(messages, true);
+    // The text of a message is its own part. Walk the messages in step with the request parts and stop
+    // at the reply: everything rendered after it is new, everything before is in `prefix`.
+    size_t next_message = 0;
+    for (size_t i = 0; i < rendered.size(); i++) {
+        if (!rendered[i].is_input) {
+            continue;
+        }
+        while (next_message < messages.size() && messages[next_message].text.empty()) {
+            next_message++;   // a message without content contributes no part
+        }
+        if (next_message < messages.size() && messages[next_message].text == rendered[i].text) {
+            if (next_message == last_reply) {
+                std::vector<Token> out = prefix;
+                const std::vector<Token> tail = tokenize_parts(rendered, i + 1);
+                out.insert(out.end(), tail.begin(), tail.end());
+                return out;
+            }
+            next_message++;
+        }
+    }
+    return std::nullopt;   // the template changed or split the text of the reply: the caller renders everything
+}
 std::vector<Token> LlamaEngine::tokenize(std::string_view text, bool add_special, bool parse_special) const {
     std::vector<Token> out(text.size() + 8);
     int32_t n = llama_tokenize(vocab_, text.data(), int32_t(text.size()), out.data(), int32_t(out.size()), add_special, parse_special);
@@ -538,6 +578,7 @@ Generation LlamaEngine::continue_generation(ContextId ctx, const std::vector<Tok
     if (!new_tokens.empty()) {
         feed(ll, c.batch.get(), new_tokens.data(), new_tokens.size(), next);
         next += llama_pos(new_tokens.size());
+        llama_synchronize(ll);   // so that the prefill of these tokens is not counted as generation
     }
     // with no new tokens the logits of the last token of prefill() are used: that is only valid right
     // after a prefill of this context (the service guarantees it), never after a restore

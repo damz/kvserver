@@ -123,7 +123,17 @@ Json Service::continuation(const std::string & id, const ContinuationRequest & r
         all.push_back(message_view(m));
     }
     all.insert(all.end(), request.messages.begin(), request.messages.end());
-    const std::vector<Token> rendered = engine_.render_prompt(all);
+    // The stored token stream is the authority for everything up to the last reply: it is what the context
+    // holds (the model's sampled ids, which tokenizing the reply text again would not give). The template
+    // only supplies what comes after. Without stored tokens, or when the reply is not found in the
+    // rendering, the whole conversation is rendered and tokenized.
+    const std::vector<Token> rendered = [&] {
+        if (stored_tokens.empty()) {
+            return engine_.render_prompt(all);
+        }
+        const std::optional<std::vector<Token>> spliced = engine_.continue_prompt(all, stored_messages.size() - 1, stored_tokens);
+        return spliced ? *spliced : engine_.render_prompt(all);
+    }();
     const size_t need = rendered.size() + size_t(request.gen.max_tokens) + engine_.closing_headroom();
     uint64_t wanted = capacity;
     while (wanted < need) {
@@ -180,22 +190,13 @@ Json Service::continuation(const std::string & id, const ContinuationRequest & r
         const Generation gen = engine_.continue_generation(s->ctx, delta, request.gen);
         t_generate = ms_since(t0);
 
-        // 6. Where the next turn continues from: the conversation with the reply as a message. When the
-        //    template does not reproduce the reply verbatim, the next turn finds no prefix and re-prefills.
-        Message reply;
-        reply.role = Role::assistant;
-        reply.text = gen.text;
-        std::vector<Message> with_reply = all;
-        with_reply.push_back(std::move(reply));
-        std::vector<Token> next = rendered;
-        next.insert(next.end(), gen.tokens.begin(), gen.tokens.end());
-        std::vector<Token> history = engine_.render_history(with_reply);
-        if (!starts_with(history, next)) {
-            history = std::move(next);
-        }
-        if (gen.held > history.size()) {
-            throw std::runtime_error("the engine holds " + std::to_string(gen.held) + " tokens, the conversation has " +
-                                     std::to_string(history.size()));
+        // 6. The token stream of the session is the stream of its context plus the pending token: the
+        //    prompt and everything the model sampled, up to the last one, which is not fed yet.
+        std::vector<Token> stream = rendered;
+        stream.insert(stream.end(), gen.tokens.begin(), gen.tokens.end());
+        if (gen.held > stream.size() || gen.held + 1 < stream.size()) {
+            throw std::runtime_error("the engine holds " + std::to_string(gen.held) + " tokens for a stream of " +
+                                     std::to_string(stream.size()));
         }
 
         // 7. Commit: the record first, then the session.
@@ -214,7 +215,7 @@ Json Service::continuation(const std::string & id, const ContinuationRequest & r
             next_data.messages.push_back(reply_json);
             next_data.hash_state = hash.state();
             next_data.etag = hash.etag();
-            next_data.tokens = std::move(history);
+            next_data.tokens = std::move(stream);
             next_data.held = gen.held;
             next_data.context_tokens = uint32_t(wanted);
             next_data.usage.prompt_tokens += int64_t(rendered.size());

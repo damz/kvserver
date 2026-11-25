@@ -295,10 +295,11 @@ KV_TEST(service_tiers_round_trip) {
     for (const char * key : {"etag", "messages", "n_messages", "n_tokens", "context_tokens", "usage", "created_at"}) {
         KV_CHECK_EQ(after.at(key), record.at(key));
     }
-    // the context covers exactly what the record says, and that is less than the whole token stream:
-    // the last sampled token is pending and is fed with the next turn
+    // the context covers exactly what the record says: the token stream minus the last sampled token
+    // when the turn ended at max_tokens (it is pending and is fed with the next turn)
     KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), size_t(after.at("kv_tokens").get<int>())));
-    KV_CHECK(after.at("kv_tokens").get<int>() > 0 && after.at("kv_tokens").get<int>() < after.at("n_tokens").get<int>());
+    const int covered = after.at("kv_tokens").get<int>();
+    KV_CHECK(covered > 0 && covered <= after.at("n_tokens").get<int>());
 
     // the disk copy outlives the promotion until the tokens change
     KV_CHECK(file_exists(f.session_file(id, "state.bin")));
@@ -642,39 +643,48 @@ KV_TEST(service_etag_is_a_function_of_the_history) {
     KV_CHECK_EQ(f.get(c).at("messages"), messages_a);
 }
 
-KV_TEST(service_prefix_mismatch_reprefills) {
+KV_TEST(service_fallback_when_the_reply_is_not_found) {
+    // The stored token stream is used as it is. When the engine cannot find the last reply in the rendering
+    // (a template that changed or split the text), the whole conversation is rendered again: that stream
+    // does not extend the stored one (it lacks the model's sampled ids), so everything is fed again and
+    // the response says so.
     Fixture f;
     const std::string id = f.put();
     f.turn(id, "one");
-    f.patch(id, Tier::disk);
-    f.stop();
-    // The stored tokens no longer agree with what the template renders (as after a template or tokenizer
-    // change). The record is still consistent: its etag matches its messages.
-    const fs::path meta_path = f.session_file(id, "meta.json");
-    Json meta = Json::parse(read_file(meta_path));
-    meta["tokens"][0] = 7;
-    write_file_atomic(meta_path, bytes_of(meta.dump()));
-    f.start();
-    const size_t n_before = size_t(f.get(id).at("n_tokens").get<int>());
-    KV_CHECK_EQ(f.get(id).at("tier"), Json("disk"));
-
-    const Json r = f.turn(id, "two");
+    f.turn(id, "two");
+    const Json before = f.get(id);
+    f.engine->lose_the_reply();
+    const Json r = f.turn(id, "three");
     KV_CHECK_EQ(r.at("diagnostics").at("prefix_mismatch"), Json(true));
     KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reprefilled"));
     KV_CHECK_EQ(r.at("diagnostics").at("cached_tokens"), Json(0));
-    KV_CHECK(size_t(f.get(id).at("n_tokens").get<int>()) > n_before);
-    // the tokens were replaced by what the template renders: the next turn is cached again
-    const Json r2 = f.turn(id, "three");
+    KV_CHECK_EQ(f.get(id).at("tier"), Json("vram"));
+    // afterwards the session is consistent again: the next turn is cached
+    const int held_before = f.get(id).at("kv_tokens");
+    const Json r2 = f.turn(id, "four");
     KV_CHECK_EQ(r2.at("diagnostics").at("prefix_mismatch"), Json(false));
     KV_CHECK_EQ(r2.at("diagnostics").at("state_source"), Json("reused"));
+    KV_CHECK_EQ(r2.at("diagnostics").at("cached_tokens"), Json(held_before));
+    // the record was never at risk
+    KV_CHECK_EQ(f.get(id).at("n_messages"), Json(8));
+    KV_CHECK(before.at("etag") != f.get(id).at("etag"));
 
+    // The normal path: the stored stream is the prefix of the next prompt, byte for byte.
+    Fixture g;
+    const std::string gid = g.put();
+    g.turn(gid, "one");
+    const Json stored = g.get(gid);
+    const std::vector<Token> stream = g.service->session_tokens(gid);
+    KV_CHECK_EQ(stream.size(), size_t(stored.at("n_tokens").get<int>()));
+    g.turn(gid, "two");
+    const std::vector<Token> longer = g.service->session_tokens(gid);
+    KV_CHECK_EQ(std::vector<Token>(longer.begin(), longer.begin() + std::ptrdiff_t(stream.size())), stream);
     Fixture reference;
     const std::string ref = reference.put();
     reference.turn(ref, "one");
     reference.turn(ref, "two");
-    reference.turn(ref, "three");
-    KV_CHECK_EQ(f.get(id).at("etag"), reference.get(ref).at("etag"));
-    KV_CHECK_EQ(f.get(id).at("n_tokens"), reference.get(ref).at("n_tokens"));
+    KV_CHECK_EQ(g.get(gid).at("etag"), reference.get(ref).at("etag"));
+    KV_CHECK_EQ(g.get(gid).at("n_tokens"), reference.get(ref).at("n_tokens"));
 }
 
 KV_TEST(service_tokens_of_another_engine_are_dropped) {

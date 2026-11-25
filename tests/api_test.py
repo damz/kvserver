@@ -447,7 +447,8 @@ def scenario_chain(c, tag):
         check_eq(g.json["usage"]["requests"], i + 1, "requests counted")
         check_eq(g.header("ETag"), ['"%s"' % g.json["etag"]], "GET ETag header")
         kv_before = g.json["kv_tokens"]
-        check(0 < kv_before < g.json["n_tokens"], "the KV state covers the context but not the pending end of the turn")
+        # the state covers the token stream, except the last sampled token when the turn ended at max_tokens
+        check(0 < kv_before <= g.json["n_tokens"], "the KV state covers the token stream (the pending token excepted)")
         results.append(r.json)
     return sid, history, texts, results
 

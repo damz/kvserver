@@ -23,7 +23,8 @@ public:
     uint32_t max_context_tokens() const override;
     uint32_t closing_headroom() const override;
     std::vector<Token> render_prompt(const std::vector<Message> & messages) override;
-    std::vector<Token> render_history(const std::vector<Message> & messages) override;
+    std::optional<std::vector<Token>> continue_prompt(const std::vector<Message> & messages, size_t last_reply,
+                                                      const std::vector<Token> & prefix) override;
 
     MemoryPicture memory_picture() override;
     size_t context_bytes(ContextId ctx) override;
@@ -42,6 +43,9 @@ public:
     // exposed for tests
     size_t live_contexts() const { return contexts_.size(); }
     std::vector<ContextId> live_ids() const;   // ascending
+    // test hook, as if the chat layout had changed: the next continue_prompt() does not find the reply, and the
+    // full rendering that follows renders every assistant message differently from what was sampled
+    void lose_the_reply() { lose_reply_ = true; garble_ = true; }
     static std::vector<Token> tokenize(std::string_view text);
     static std::string detokenize(const std::vector<Token> & tokens);
 
@@ -57,6 +61,8 @@ private:
     std::map<ContextId, Ctx> contexts_;
     size_t used_ = 0;
     ContextId next_id_ = 1;
+    bool lose_reply_ = false;
+    bool garble_ = false;
 };
 
 }   // namespace kv
