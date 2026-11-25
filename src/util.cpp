@@ -12,6 +12,7 @@
 #include <tuple>
 #include <stdexcept>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -562,6 +563,28 @@ void make_directories(const fs::path & path) {
     fs::create_directories(path, ec);
     if (ec && !fs::is_directory(path)) {
         throw std::runtime_error("cannot create directory \"" + path.string() + "\": " + ec.message());
+    }
+}
+
+DirLock::DirLock(const fs::path & dir) {
+    const fs::path path = dir / ".lock";
+    fd_ = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_CREAT, 0644);
+    if (fd_ < 0) {
+        throw std::runtime_error(describe("cannot open the lock file", path));
+    }
+    if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+        const std::string message = errno == EWOULDBLOCK ? "another kv-server already uses the directory \"" + dir.string() + "\""
+                                                          : describe("cannot lock", path);
+        ::close(fd_);
+        fd_ = -1;
+        throw std::runtime_error(message);
+    }
+}
+
+DirLock::~DirLock() {
+    if (fd_ >= 0) {
+        ::flock(fd_, LOCK_UN);
+        ::close(fd_);
     }
 }
 

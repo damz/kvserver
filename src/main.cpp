@@ -7,6 +7,7 @@
 // Shutdown on SIGINT / SIGTERM: stop accepting requests, let the requests in flight finish, park
 // every live state on disk, exit 0.
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <iostream>
@@ -153,6 +154,8 @@ std::unique_ptr<Engine> make_engine(const Options & o) {
 
 int run(const Options & o) {
     make_directories(o.data / "sessions");
+    // One server per data directory: a second one would corrupt the records of the first.
+    const DirLock lock(o.data);
     std::unique_ptr<Engine> engine = make_engine(o);
 
     Store store(o.data / "sessions");
@@ -168,14 +171,18 @@ int run(const Options & o) {
     http_config.port = o.port;
     HttpServer http(service, http_config);
 
-    // The watcher thread turns a signal into http.stop(). The handlers are installed after the
-    // watcher exists, so a signal can never arrive before it is watched.
+    // The watcher thread turns a signal into http.stop(). It also ends when run() has returned
+    // (a failed bind must not leave it waiting for a signal that never comes). The handlers are
+    // installed after the watcher exists, so a signal can never arrive before it is watched.
+    std::atomic<bool> serving_done{false};
     std::thread watcher([&] {
-        while (g_signal == 0) {
+        while (g_signal == 0 && !serving_done.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        log_line("received signal " + std::to_string(g_signal) + ": stopping (requests in flight finish first)");
-        http.stop();
+        if (g_signal != 0) {
+            log_line("received signal " + std::to_string(g_signal) + ": stopping (requests in flight finish first)");
+            http.stop();
+        }
     });
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
@@ -184,6 +191,7 @@ int run(const Options & o) {
              (cfg.state_moves ? "on" : "off") + ", eviction " + (cfg.evict == EvictPolicy::lru ? "lru" : "never") +
              ", max context " + std::to_string(cfg.limits.max_context_tokens) + " tokens");
     const bool served = http.run();
+    serving_done = true;
     watcher.join();
     service.shutdown();
     log_line("stopped");

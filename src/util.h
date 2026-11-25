@@ -80,4 +80,16 @@ void remove_file_if_exists(const fs::path & path);
 void make_directories(const fs::path & path);
 void remove_tree(const fs::path & path);         // the directory and everything below it
 
+// Advisory exclusive lock on a directory (<dir>/.lock), held for the lifetime of the object; the kernel
+// releases it however the process ends. Throws std::runtime_error when another process holds it.
+class DirLock {
+public:
+    explicit DirLock(const fs::path & dir);
+    ~DirLock();
+    DirLock(const DirLock &) = delete;
+    DirLock & operator=(const DirLock &) = delete;
+private:
+    int fd_ = -1;
+};
+
 }   // namespace kv

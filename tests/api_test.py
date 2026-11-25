@@ -7,6 +7,7 @@ code is 0 only when everything passed.
 
     KV_SERVER_BIN=bin-asan/kv-server python3 tests/api_test.py [scenario ...]
 """
+import atexit
 import hashlib
 import http.client
 import json
@@ -79,21 +80,34 @@ class Response:
     def error(self):
         return self.json["error"] if self.json and "error" in self.json else None
 
+    def describe(self):
+        return "%d %s" % (self.status, self.text[:160])
+
 
 class Client:
     def __init__(self, port):
         self.port = port
 
-    def call(self, method, path, body=None, headers=None, raw=None):
-        """body: object (sent as JSON); raw: bytes sent as they are. headers: list of (name, value)."""
+    def call(self, method, path, body=None, headers=None, raw=None, json_type=True):
+        """body: object (sent as JSON); raw: bytes sent as they are (declared as JSON unless json_type
+        is False). headers: list of (name, value); a field may appear more than once."""
         data = raw
         hdrs = list(headers or [])
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             hdrs.append(("Content-Type", "application/json"))
+        if data is not None and raw is not None and json_type:
+            hdrs.append(("Content-Type", "application/json"))
+        if data is not None:
+            # putrequest()/endheaders() do not frame the body themselves, request() would
+            hdrs.append(("Content-Length", str(len(data))))
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
         try:
-            conn.request(method, path, body=data, headers=hdrs)
+            # header by header: a field may appear more than once (two If-Match lines are one list)
+            conn.putrequest(method, path)
+            for name, value in hdrs:
+                conn.putheader(name, value)
+            conn.endheaders(data)
             r = conn.getresponse()
             return Response(r.status, r.read(), r.getheaders())
         finally:
@@ -121,20 +135,37 @@ class Client:
 
 # ---- the server as a child process ---------------------------------------------------------------------------------
 class Server:
-    def __init__(self, name, port, *flags):
+    def __init__(self, name, port, *flags, data=None, fresh=True):
+        """data: the data directory (default <DATA_PARENT>/<name>). fresh: wipe it before the first start."""
         self.name = name
         self.port = port
         self.flags = list(flags)
-        self.data = os.path.join(DATA_PARENT, name)
+        self.data = data or os.path.join(DATA_PARENT, name)
         self.proc = None
+        self.first_start = fresh
         self.log = os.path.join(DATA_PARENT, name + ".log")
 
-    def start(self):
-        shutil.rmtree(self.data, ignore_errors=True)
-        os.makedirs(self.data)
+    def command(self):
+        return [BIN, "--engine", "fake", "--data", self.data, "--host", "127.0.0.1", "--port", str(self.port)] + self.flags
+
+    def start_refused(self, message):
+        """Starts the process where it must refuse to run: exit code 1, `message` in the log."""
         self.log_file = open(self.log, "ab")
-        cmd = [BIN, "--engine", "fake", "--data", self.data, "--host", "127.0.0.1", "--port", str(self.port)] + self.flags
-        self.proc = subprocess.Popen(cmd, stdout=self.log_file, stderr=self.log_file)
+        self.proc = subprocess.Popen(self.command(), stdout=self.log_file, stderr=self.log_file)
+        code = self.proc.wait(timeout=30)
+        self.log_file.close()
+        check_eq(code, 1, "exit code of a server that must not run")
+        check(message in open(self.log, encoding="utf-8", errors="replace").read(), "the log says: " + message)
+
+    def start(self):
+        """Starts the process. The data directory is wiped once, by the first start only: a restart
+        (after stop() or crash()) must find what the previous process left behind."""
+        if self.first_start:
+            shutil.rmtree(self.data, ignore_errors=True)
+            self.first_start = False
+        os.makedirs(self.data, exist_ok=True)
+        self.log_file = open(self.log, "ab")
+        self.proc = subprocess.Popen(self.command(), stdout=self.log_file, stderr=self.log_file)
         deadline = time.time() + 30
         while time.time() < deadline:
             if self.proc.poll() is not None:
@@ -179,7 +210,8 @@ def files_of(server, sid):
 
 
 def is_error(resp, status, code):
-    ok = check_eq(resp.status, status, "status") & check(resp.error() is not None, "body is an error object")
+    ok = check_eq(resp.status, status, "%s (wanted %s); response %s" % ("status", code, resp.describe())) \
+        & check(resp.error() is not None, "body is an error object; response " + resp.describe())
     if ok:
         e = resp.error()
         check_eq(e["code"], code, "error code")
@@ -191,6 +223,73 @@ def is_error(resp, status, code):
 
 
 # ---- scenarios -----------------------------------------------------------------------------------------------------
+def scenario_restart(s):
+    """SIGTERM / SIGINT park every live state and exit 0. SIGKILL loses what was not on disk, never a record."""
+    a = s.put_session().json["id"]
+    b = s.put_session().json["id"]
+    replies = {a: [s.turn(a, "a%d" % i).json["message"] for i in range(2)], b: [s.turn(b, "b%d" % i).json["message"] for i in range(2)]}
+    s.patch(b, "memory")
+    before = {x: s.get(x).json for x in (a, b)}
+    check_eq(s.server.stop(), 0, "exit code after SIGTERM")
+    for x in (a, b):
+        check(sorted(os.listdir(session_dir(s.server, x))) == ["meta.json", "state.bin"], "the live state was parked on disk")
+    s.server.start()
+    for x in (a, b):
+        g = s.get(x)
+        check_eq(g.json["tier"], "disk", "after a restart the session is on disk")
+        check_eq(g.json["etag"], before[x]["etag"], "the etag survives the restart")
+        check_eq(g.json["messages"], before[x]["messages"], "the messages survive the restart")
+    r = s.turn(a, "a2")
+    check_eq(r.json["diagnostics"]["state_source"], "moved", "the parked state is loaded")
+    history = [user("b0"), replies[b][0], user("b1"), replies[b][1]]
+    for i, text in enumerate(("b2", "b3")):   # a2 and a3 for the other session keep the same length
+        history += [user(text), s.turn(b, text).json["message"]]
+    check_eq(s.get(b).json["etag"], etag_of(history), "the chain continues across the restart")
+    check_eq(s.server.signal(signal.SIGINT), 0, "exit code after SIGINT")
+
+    # a crash: no shutdown runs
+    s.server.start()
+    c = s.put_session().json["id"]
+    d = s.put_session().json["id"]
+    rc = s.turn(c, "c0").json
+    rd = s.turn(d, "d0").json
+    s.patch(c, "memory")                                     # c is only in RAM, d only in vRAM
+    before_c, before_d = s.get(c).json, s.get(d).json
+    s.server.crash()
+    s.server.start()
+    check_eq(s.get(c).json["tier"], "none", "a state that was only in RAM is lost after a crash")
+    check_eq(s.get(d).json["tier"], "none", "a state that was only in vRAM is lost after a crash")
+    for x, before in ((c, before_c), (d, before_d)):
+        g = s.get(x)
+        check_eq(g.json["etag"], before["etag"], "the etag survives the crash")
+        check_eq(g.json["messages"], before["messages"], "the record survives the crash")
+    r = s.turn(c, "c1")
+    check_eq(r.json["diagnostics"]["state_source"], "reprefilled", "the lost state is rebuilt from the stored tokens")
+    check_eq(r.json["etag"], etag_of([user("c0"), rc["message"], user("c1"), r.json["message"]]), "the chain continues after the crash")
+    r = s.turn(d, "d1")
+    check_eq(r.json["etag"], etag_of([user("d0"), rd["message"], user("d1"), r.json["message"]]), "... for the vRAM session too")
+    # what was parked on disk before the crash is still there
+    s.patch(a, "disk")
+    s.server.crash()
+    s.server.start()
+    check_eq(s.get(a).json["tier"], "disk", "a state on disk survives a crash")
+    check_eq(s.turn(a, "a3").json["diagnostics"]["state_source"], "moved", "... and is used")
+
+
+def scenario_single_instance():
+    """Two servers on one data directory would corrupt each other's records; the port must be exclusive too."""
+    print("single instance: a second server is refused")
+    first = Server("single", PORT + 61).start()
+    servers_ref.append(first)
+    a = c_of(first)
+    a.put_session()
+    Server("single", PORT + 62, fresh=False).start_refused("another kv-server already uses the directory")   # same directory
+    Server("single-other", PORT + 61).start_refused("the port is in use")                                        # same port
+    # the first server is untouched by both attempts
+    check_eq(a.call("GET", "/sessions").status, 200, "the first server still serves")
+    check_eq(len(a.call("GET", "/sessions").json["sessions"]), 1, "its sessions are intact")
+
+
 def scenario_basic(c):
     print("basic: create, get, list, delete")
     r = c.put_session()
@@ -240,7 +339,9 @@ def scenario_chain(c, tag):
     print(tag + ": continuation chain against the Python etag")
     sid = c.put_session().json["id"]
     history = []
-    texts = ["What is the capital of France?", "And of é Japan?  \\"quoted\\" \\\\ backslash\n\ttab", "Thanks!"]
+    texts = ["What is the capital of France?",
+             "And of é Japan?  \"quoted\" \\ backslash\n\ttab",
+             "Thanks!"]
     results = []
     kv_before = 0
     for i, text in enumerate(texts):
@@ -250,7 +351,7 @@ def scenario_chain(c, tag):
         if not check_eq(r.status, 200, "continuation %d" % i):
             print(json.dumps(r.json, indent=1)[:600])
             break
-        check_eq(r.header("ETag"), ['"%s"' % r.json["etag"]'], "ETag header of the response")
+        check_eq(r.header("ETag"), ['"%s"' % r.json["etag"]], "ETag header of the response")
         history += [message, r.json["message"]]
         check_eq(r.json["etag"], etag_of(history), "etag after turn %d equals the Python definition" % i)
         check_eq(r.json["message"]["role"], "assistant", "assistant message")
@@ -271,7 +372,7 @@ def scenario_chain(c, tag):
         check_eq(g.json["tier"], "vram", "tier")
         check_eq(g.json["n_messages"], 2 * (i + 1), "n_messages")
         check_eq(g.json["usage"]["requests"], i + 1, "requests counted")
-        check_eq(g.header("ETag"), ['"%s"' % g.json["etag"]'], "GET ETag header")
+        check_eq(g.header("ETag"), ['"%s"' % g.json["etag"]], "GET ETag header")
         kv_before = g.json["kv_tokens"]
         check(0 < kv_before < g.json["n_tokens"], "the KV state covers the context but not the pending end of the turn")
         results.append(r.json)
@@ -295,7 +396,6 @@ def scenario_preconditions(c):
         ("an etag of the wrong length", {"etag": "abc", "messages": [user("x")]}, None),
         ("a weak If-Match tag", {"messages": [user("x")]}, [("If-Match", 'W/"%s"' % EMPTY_ETAG)]),
         ("a wrong strong If-Match tag", {"messages": [user("x")]}, [("If-Match", '"%s"' % wrong)]),
-        ("a star in a list", {"messages": [user("x")]}, [("If-Match", '*, "%s"' % EMPTY_ETAG)]),
         ("an uppercase tag", {"messages": [user("x")]}, [("If-Match", '"%s"' % EMPTY_ETAG.upper())]),
         ("body and header that disagree", {"etag": wrong, "messages": [user("x")]}, [("If-Match", '"%s"' % EMPTY_ETAG)]),
     ]:
@@ -339,20 +439,31 @@ def scenario_bad_requests(c):
     # malformed requests and bodies
     want(c.call("POST", path, raw=b'{"etag": "x", "messages": [}'), 400, "invalid_json", [("", "parse_error")])
     want(c.call("POST", path, raw=b'{"etag": "\xff\xfe", "messages": []}'), 400, "invalid_utf8")
+    want(c.call("POST", path, raw=b'\xef\xbb\xbf{"etag": 1}'), 422, "validation_failed")   # the library accepts a UTF-8 byte-order mark
     want(c.call("POST", path, raw=b'{"etag": "a", "etag": "b", "messages": []}'), 400, "duplicate_key", [("/etag", "duplicate_key")])
     want(c.call("POST", path, raw=b'{"messages": [{"role": "user", "role": "assistant"}]}'), 400, "duplicate_key",
          [("/messages/0/role", "duplicate_key")])
-    want(c.call("POST", path, raw=b'{"messages": [[1, 2], [1, 3, 3]]}'), 400, "duplicate_key")   # no duplicate inside arrays: rejected as 422 below
+    want(c.call("POST", path, raw=b'{"messages": [[1, 2], [1, 3, 3]]}'), 422, "validation_failed")   # equal array elements are not duplicates
     want(c.call("POST", path, raw=b''), 400, "invalid_json")
     want(c.call("POST", path, good, headers=[("Content-Type", "text/plain")]), 415, "unsupported_media_type")
-    want(c.call("POST", path, raw=b"{}"), 415, "unsupported_media_type")   # no Content-Type at all
-    want(c.call("POST", path, good, headers=[("If-Match", 'not-a-tag')]), 400, "invalid_if_match")
+    want(c.call("POST", path, raw=b"{}", json_type=False), 415, "unsupported_media_type")   # no Content-Type at all
+    want(c.call("POST", path, raw=b"{}", json_type=False,
+                headers=[("Content-Type", "application/x-www-form-urlencoded")]), 415, "unsupported_media_type")
+    for bad in ('not-a-tag', '*, "%s"' % EMPTY_ETAG, '"%s", *' % EMPTY_ETAG):   # "*" replaces the list, it is not a member
+        want(c.call("POST", path, good, headers=[("If-Match", bad)]), 400, "invalid_if_match")
     want(c.call("POST", path, good, headers=[("If-Match", '"unterminated')]), 400, "invalid_if_match")
-    want(c.call("PATCH", "/sessions/" + sid, raw=b"[]"), 400, "invalid_json")
-    r = c.call("PUT", "/sessions", good, headers=[("Content-Type", "application/json; charset=utf-8")])
+    want(c.call("PATCH", "/sessions/" + sid, raw=b"[]"), 422, "validation_failed", [("", "type")])   # valid JSON, wrong shape
+    want(c.call("PATCH", "/sessions/" + sid, raw=b""), 400, "invalid_json")               # no body at all
+    want(c.call("PATCH", "/sessions/" + sid, raw=b" \n\t"), 400, "invalid_json")          # whitespace only is no body
+    # accepted media types, on sessions of their own (these requests succeed and would change the session)
+    r = c.call("PUT", "/sessions", {"context_tokens": 1024}, headers=[("Content-Type", "application/json; charset=utf-8")])
     check_eq(r.status, 201, "parameters on the media type are fine")
-    r = c.call("POST", path, good, headers=[("Content-Type", "application/problem+json")])
+    typed = c.put_session().json["id"]
+    r = c.call("POST", "/sessions/%s/continuation" % typed, {"etag": EMPTY_ETAG, "messages": [user("typed")], "max_tokens": 4},
+               headers=[("Content-Type", "application/vnd.api+json; profile=x")])
     check_eq(r.status, 200, "+json types are fine")
+    r = c.call("PUT", "/sessions", raw=b"{}", headers=[("Content-Type", "APPLICATION/JSON")])
+    check_eq(r.status, 201, "the media type is case-insensitive")
 
     # validation: the request is refused as a whole, with one detail per problem
     cases = [
@@ -390,7 +501,7 @@ def scenario_bad_requests(c):
     r = c.call("POST", path, {"messages": [{"content": 5}, {"role": "x"}], "max_tokens": 0, "temperature": 9, "extra": 1})
     got = [(d["field"], d["code"]) for d in r.json["error"]["details"]]
     check_eq(got, [("extra", "unknown_field"), ("messages[0].role", "required"), ("messages[0].content", "type"), ("messages[1].role", "enum"),
-                   ("max_tokens", "range"), ("temperature", "range")], "every problem, in document order")
+                   ("messages[1].content", "required"), ("max_tokens", "range"), ("temperature", "range")], "every problem, in document order")
     for body, field, code in [({}, "tier", "required"), ({"tier": "none"}, "tier", "enum"), ({"tier": 1}, "tier", "type"),
                               ({"tier": "disk", "x": 1}, "x", "unknown_field")]:
         r = c.call("PATCH", "/sessions/" + sid, body)
@@ -405,6 +516,7 @@ def scenario_bad_requests(c):
     # validation comes before the precondition and before any side effect
     check_eq(c.get(sid).json["n_messages"], 0, "no failed request modified the session")
     check_eq(c.get(sid).json["etag"], EMPTY_ETAG, "etag unchanged")
+    check_eq(c.call("GET", "/sessions").status, 200, "the server is still serving")
 
     # bodies over the limit
     big = dict(good, messages=[user("x" * (5 << 20))])
@@ -450,8 +562,8 @@ def scenario_tiers(c):
     blob = open(c.server.file(sid, "state.bin"), "rb").read()
     check_eq(r.json["state"], {"bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}, "state matches state.bin")
     meta = json.load(open(c.server.file(sid, "meta.json")))
-    check_eq(sorted(meta.keys()), ["context_tokens", "created_at", "engine", "etag", "held_tokens", "id", "messages", "state", "tier",
-                                   "tokens", "updated_at", "usage", "version"], "meta.json members")
+    check_eq(sorted(meta.keys()), ["context_tokens", "created_at", "engine", "etag", "hash_state", "held_tokens", "id", "messages",
+                                   "state", "tier", "tokens", "updated_at", "usage", "version"], "meta.json members")
     check_eq(meta["tier"], "disk", "meta.json tier")
     check_eq(meta["etag"], etag, "meta.json etag")
     check_eq(meta["messages"], record["messages"], "meta.json keeps the messages as received")
@@ -459,18 +571,9 @@ def scenario_tiers(c):
     import base64
     hash_state = base64.b64decode(meta["hash_state"])
     check_eq(len(hash_state), 112, "hash_state: 112 bytes, base64")
-    # the persisted hash state continues the same stream: resuming it in Python gives the same next etag
-    import struct
-    words = struct.unpack(">8I", hash_state[:32])
-    block = hash_state[32:96]
-    block_len, total = hash_state[96], struct.unpack(">Q", hash_state[104:112])[0]
-    resumed = hashlib.sha256()
-    resumed.h = [int(w) for w in words] + [0]     # CPython's SHA-256 keeps 8 words
-    check_eq([int(w) for w in words][:8], [int(w) for w in words], "hash words")
-    frame = canonical({"role": "assistant", "content": "next"})
-    # the server hashes from its persisted state; Python simply recomputes from the messages, and the
-    # server's next etag must equal that (checked below after the next turn)
-    del block, resumed
+    # CPython cannot import a SHA-256 state, so the resume itself is proven by the C++ tests
+    # (etag_state_resume); here it shows in the etags: the server continues from this state after the
+    # restart below, and every etag still equals the Python recomputation from the messages.
 
     r = c.patch(sid, "vram")
     check_eq(r.json["tier"], "vram", "tier vram")
@@ -525,10 +628,10 @@ def scenario_state_lost_409(c):
     sid = c.put_session().json["id"]
     c.turn(sid, "one")
     c.patch(sid, "disk")
-    meta_path = c.server.file(sid, "meta.json")
-    meta = json.load(open(meta_path))
-    meta["state"]["sha256"] = "0" * 64                       # the record no longer describes the file
-    open(meta_path, "w").write(json.dumps(meta))
+    state_path = c.server.file(sid, "state.bin")
+    blob = bytearray(open(state_path, "rb").read())
+    blob[10] ^= 0x01                                         # the file changes under the running server
+    open(state_path, "wb").write(blob)
     r = c.patch(sid, "memory")
     is_error(r, 409, "state_lost")
     check_eq(c.get(sid).json["tier"], "none", "the state was dropped")
@@ -557,25 +660,29 @@ def scenario_growth(c):
     check_eq(d["cached_tokens"], kv, "the copied state is used")
     r2 = c.turn(sid, "after growth")
     check_eq(r2.json["diagnostics"]["state_source"], "reused", "the grown context is reused")
+    # one more doubling: 2048 do not hold 5000 + 512 tokens either
     r3 = c.cont(sid, [user("x" * 5000)], r2.json["etag"], 512)
-    is_error(r3, 409, "context_overflow")
-    before = c.get(sid).json
-    check_eq(before["etag"], r2.json["etag"], "overflow changed nothing")
-    check_eq(before["context_tokens"], 2048, "overflow changed nothing (capacity)")
+    check_eq(r3.status, 200, "second growth")
+    check_eq((r3.json["context_tokens"], r3.json["diagnostics"]["grown"]), (8192, True), "2048 -> 8192")
+    check_eq(r3.json["diagnostics"]["state_source"], "moved", "grown by copy again")
+    check_eq(c.get(sid).json["context_tokens"], 8192, "the session's capacity")
     return r.json["message"], r2.json["message"]
 
 
 def scenario_eviction(c):
     print("eviction: the least recently used session makes room")
-    a, b, d = (c.put_session().json["id"] for _ in range(3))
+    a, b, third, d = (c.put_session().json["id"] for _ in range(4))
     ca, cb = c.turn(a, "a"), c.turn(b, "b")
+    c.turn(third, "c")
+    check_eq([c.get(x).json["tier"] for x in (a, b, third)], ["vram"] * 3, "three sessions are live: the emulated VRAM is full")
     r = c.turn(d, "d")
     check_eq(r.status, 200, "the fourth session fits after an eviction")
     check_eq(r.json["diagnostics"]["evicted"], [a], "the least recently used session was demoted")
     check_eq(c.get(a).json["tier"], "memory", "a is in memory")
     check_eq(c.get(b).json["tier"], "vram", "b is untouched")
+    check_eq([c.get(x).json["tier"] for x in (b, third, d)], ["vram"] * 3, "again three live sessions")
     r2 = c.turn(a, "a2")
-    check_eq(r2.json["diagnostics"]["evicted"], [b], "b makes room for a")
+    check_eq(r2.json["diagnostics"]["evicted"], [b], "b makes room for a: the least recently used of b, c, d")
     check_eq(r2.json["diagnostics"]["state_source"], "moved", "a was restored from memory")
     check_eq(r2.json["etag"], etag_of([user("a"), ca.json["message"], user("a2"), r2.json["message"]]), "etag of a")
     r3 = c.turn(b, "b2")
@@ -657,13 +764,15 @@ def scenario_delete(c, replay):
     is_error(c.call("DELETE", "/sessions/" + sid), 404, "session_not_found")
     is_error(c.cont(sid, [user("x")], EMPTY_ETAG), 404, "session_not_found")
     check(not os.path.exists(session_dir(c.server, sid)), "the directory is removed")
-    check_eq(c.call("GET", "/sessions").json["sessions"], [], "the list is empty")
+    check(all(x["id"] != sid for x in c.call("GET", "/sessions").json["sessions"]), "the session is not listed any more")
+    check(any(os.path.isdir(os.path.join(c.server.data, "sessions", x)) for x in os.listdir(os.path.join(c.server.data, "sessions"))),
+          "the other sessions still have their directories (only the deleted one is removed)")
 
     # delete, put again, send the same messages: the etag chain is reproduced (it does not depend on the id)
     texts = replay["texts"]
     chain = replay["chain"]
     new = c.put_session().json["id"]
-    check(new != sid or True, "a new id")
+    check(new != sid, "a new id")
     history = []
     for i, text in enumerate(texts):
         r = c.cont(new, [replay["history"][2 * i]], chain[i]["before"] if "before" in chain[i] else etag_of(history), 12)
@@ -674,10 +783,17 @@ def scenario_delete(c, replay):
     check_eq(c.get(new).json["etag"], replay["chain"][-1]["etag"], "the whole chain is reproduced")
 
 
+servers_ref = []   # every Server started by a scenario, so that report() can close them
+
+
+def c_of(server):
+    return Client(server.port)
+
+
 def main():
     scenarios = sys.argv[1:]
     os.makedirs(DATA_PARENT, exist_ok=True)
-    servers = []
+    servers = servers_ref
     index = [0]
 
     def start(name, *flags):
@@ -728,6 +844,8 @@ def main():
         if wants("delete"):
             scenario_delete(c, replay)
 
+    if wants("single"):
+        scenario_single_instance()
     if wants("restart"):
         scenario_restart(start("restart"))
     if wants("never"):
@@ -735,7 +853,6 @@ def main():
         a, b, d = (s.put_session().json["id"] for _ in range(3))
         s.turn(a, "a")
         s.turn(b, "b")
-        s.turn(c_id := d, "warm") if False else None
         third = s.put_session().json["id"]
         s.turn(third, "c")
         before = {x: s.get(x).json for x in (a, b, third, d)}
@@ -762,16 +879,23 @@ def main():
         r = s.call("PUT", "/sessions", {"context_tokens": 4096})
         is_error(r, 422, "validation_failed")
 
+    return report(servers)
+
+
+def report(servers):
     for s in servers:
         s.close()
     print("%d checks, %d failed" % (checks, len(failures)))
+    for f in failures[:25]:
+        print("  - " + f[:230])
+    return 1 if failures else 0
     for f in failures[:20]:
         print("  - " + f)
     return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    finally:
-        pass
+    # Whatever happens (a crashing scenario included), the servers this test started must not outlive it.
+    # They are children of this process: -P selects exactly those, -x matches the name exactly.
+    atexit.register(lambda: subprocess.run(["pkill", "-P", str(os.getpid()), "-x", "kv-server"]))
+    sys.exit(main())

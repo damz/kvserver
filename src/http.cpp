@@ -2,6 +2,7 @@
 
 #include <httplib.h>
 
+#include <algorithm>
 #include <functional>
 #include <optional>
 #include <set>
@@ -110,6 +111,9 @@ Json parse_json_strict(std::string_view body) {
 
 // 415 unless the body is declared as JSON. `allow_empty`: a missing body means {}.
 Json read_json_body(const Request & req, bool allow_empty) {
+    // a body of nothing but whitespace is no body (the body of PUT /sessions is optional)
+    const bool blank = std::all_of(req.body.begin(), req.body.end(),
+                                   [](unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; });
     const std::string content_type = req.get_header_value("Content-Type");
     if (!content_type.empty()) {
         const std::optional<MediaType> media = parse_media_type(content_type);
@@ -120,10 +124,10 @@ Json read_json_body(const Request & req, bool allow_empty) {
             throw ApiError(415, "unsupported_media_type",
                            "send JSON with Content-Type application/json, not " + media->type + "/" + media->subtype);
         }
-    } else if (!req.body.empty()) {
+    } else if (!blank) {
         throw ApiError(415, "unsupported_media_type", "send JSON with Content-Type application/json (the request has no Content-Type)");
     }
-    if (req.body.empty()) {
+    if (blank) {
         if (!allow_empty) {
             throw ApiError(400, "invalid_json", "the request has no body; a JSON object is required");
         }
@@ -304,6 +308,10 @@ HttpServer::HttpServer(Service & service, const HttpConfig & config) : impl_(std
     impl_->host = config.host;
     impl_->port = config.port;
     httplib::Server & svr = impl_->server;
+    // The library's default socket options include SO_REUSEPORT, which would let a second server listen
+    // on the same port silently, with the connections split between the two. For a server that keeps
+    // state that must not happen: with SO_REUSEADDR alone the second instance fails to bind.
+    svr.set_socket_options([](auto sock) { httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1); });
     svr.set_payload_max_length(config.max_body_bytes);
     svr.set_keep_alive_max_count(1000);
     svr.set_read_timeout(60, 0);        // reading one request
@@ -334,8 +342,14 @@ HttpServer::HttpServer(Service & service, const HttpConfig & config) : impl_(std
 HttpServer::~HttpServer() = default;
 
 bool HttpServer::run() {
+    httplib::Server & svr = impl_->server;
+    // bind first: when the port is taken, say so and return instead of starting to serve
+    if (!svr.bind_to_port(impl_->host, impl_->port)) {
+        log_line("cannot listen on " + impl_->host + ":" + std::to_string(impl_->port) + ": the port is in use");
+        return false;
+    }
     log_line("listening on http://" + impl_->host + ":" + std::to_string(impl_->port));
-    return impl_->server.listen(impl_->host, impl_->port);
+    return svr.listen_after_bind();
 }
 
 void HttpServer::stop() { impl_->server.stop(); }
