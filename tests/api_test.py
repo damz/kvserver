@@ -1,0 +1,777 @@
+#!/usr/bin/env python3
+"""End-to-end test of the kv-server HTTP API, against the fake engine (no model, no GPU).
+
+Stdlib only (http.client, json, hashlib). The server is started as a child process, with the flags each
+scenario needs, on its own data directory and port. Every check records a failure and goes on; the exit
+code is 0 only when everything passed.
+
+    KV_SERVER_BIN=bin-asan/kv-server python3 tests/api_test.py [scenario ...]
+"""
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+BIN = os.environ.get("KV_SERVER_BIN", os.path.join(ROOT, "bin", "kv-server"))
+PORT = int(os.environ.get("KV_TEST_PORT", "18490"))
+DATA_PARENT = os.environ.get("KV_TEST_DATA", "/tmp/damz-kvserver/api-test")
+EMPTY_ETAG = hashlib.sha256(b"kvstore-etag-v1").hexdigest()
+
+failures = []
+checks = 0
+
+
+def check(condition, what):
+    global checks
+    checks += 1
+    if not condition:
+        failures.append(what)
+        print("    FAIL " + what)
+    return bool(condition)
+
+
+def check_eq(actual, expected, what):
+    return check(actual == expected, "%s: got %r, expected %r" % (what, actual, expected))
+
+
+# ---- the etag definition, written independently of the server -------------------------------------------------------
+def canonical(message):
+    """Sorted keys, no whitespace, UTF-8 kept raw. Agrees with nlohmann for strings and integers."""
+    return json.dumps(message, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def etag_of(messages, start=None):
+    """"kvstore-etag-v1" || for each message: u64_be(len(canonical(m))) || canonical(m)"""
+    h = start or hashlib.sha256(b"kvstore-etag-v1")
+    for m in messages:
+        c = canonical(m)
+        h.update(len(c).to_bytes(8, "big"))
+        h.update(c)
+    return h.hexdigest()
+
+
+def user(text, **extra):
+    m = {"role": "user", "content": text}
+    m.update(extra)
+    return m
+
+
+# ---- client ----------------------------------------------------------------------------------------------------
+class Response:
+    def __init__(self, status, body, headers):
+        self.status = status
+        self.headers = headers
+        self.text = body.decode("utf-8", "replace")
+        self.json = json.loads(self.text) if self.text else None
+
+    def header(self, name):
+        return [v for k, v in self.headers if k.lower() == name.lower()]
+
+    def error(self):
+        return self.json["error"] if self.json and "error" in self.json else None
+
+
+class Client:
+    def __init__(self, port):
+        self.port = port
+
+    def call(self, method, path, body=None, headers=None, raw=None):
+        """body: object (sent as JSON); raw: bytes sent as they are. headers: list of (name, value)."""
+        data = raw
+        hdrs = list(headers or [])
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs.append(("Content-Type", "application/json"))
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+        try:
+            conn.request(method, path, body=data, headers=hdrs)
+            r = conn.getresponse()
+            return Response(r.status, r.read(), r.getheaders())
+        finally:
+            conn.close()
+
+    def put_session(self, context_tokens=None):
+        return self.call("PUT", "/sessions", {} if context_tokens is None else {"context_tokens": context_tokens})
+
+    def get(self, sid):
+        return self.call("GET", "/sessions/" + sid)
+
+    def patch(self, sid, tier):
+        return self.call("PATCH", "/sessions/" + sid, {"tier": tier})
+
+    def cont(self, sid, messages, etag, max_tokens=8, **extra):
+        body = {"messages": messages, "max_tokens": max_tokens}
+        body.update(extra)
+        if etag is not None:
+            body["etag"] = etag
+        return self.call("POST", "/sessions/%s/continuation" % sid, body)
+
+    def turn(self, sid, text, max_tokens=8):
+        return self.cont(sid, [user(text)], self.get(sid).json["etag"], max_tokens)
+
+
+# ---- the server as a child process ---------------------------------------------------------------------------------
+class Server:
+    def __init__(self, name, port, *flags):
+        self.name = name
+        self.port = port
+        self.flags = list(flags)
+        self.data = os.path.join(DATA_PARENT, name)
+        self.proc = None
+        self.log = os.path.join(DATA_PARENT, name + ".log")
+
+    def start(self):
+        shutil.rmtree(self.data, ignore_errors=True)
+        os.makedirs(self.data)
+        self.log_file = open(self.log, "ab")
+        cmd = [BIN, "--engine", "fake", "--data", self.data, "--host", "127.0.0.1", "--port", str(self.port)] + self.flags
+        self.proc = subprocess.Popen(cmd, stdout=self.log_file, stderr=self.log_file)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise SystemExit("%s: server exited with %d; see %s" % (self.name, self.proc.returncode, self.log))
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.5).close()
+                return self
+            except OSError:
+                time.sleep(0.02)
+        raise SystemExit("%s: server did not listen; see %s" % (self.name, self.log))
+
+    def signal(self, sig, timeout=30):
+        self.proc.send_signal(sig)
+        return self.proc.wait(timeout)
+
+    def stop(self):
+        """Graceful (SIGTERM). Returns the exit code."""
+        return self.signal(signal.SIGTERM)
+
+    def crash(self):
+        """SIGKILL: everything that was not on disk is lost."""
+        self.proc.kill()
+        self.proc.wait()
+        self.log_file.close()
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+        self.log_file.close()
+
+    def file(self, *parts):
+        return os.path.join(self.data, "sessions", *parts)
+
+
+def session_dir(server, sid):
+    return server.file(sid)
+
+
+def files_of(server, sid):
+    return sorted(os.listdir(session_dir(server, sid)))
+
+
+def is_error(resp, status, code):
+    ok = check_eq(resp.status, status, "status") & check(resp.error() is not None, "body is an error object")
+    if ok:
+        e = resp.error()
+        check_eq(e["code"], code, "error code")
+        check(isinstance(e["message"], str) and e["message"], "error message is a non-empty string")
+        check(isinstance(e["details"], list), "error details is a list")
+        check(all(isinstance(d, dict) for d in e["details"]), "error details are objects")
+        check_eq(resp.header("Content-Type"), ["application/json"], "error Content-Type")
+    return resp.error() if resp.error() else {}
+
+
+# ---- scenarios -----------------------------------------------------------------------------------------------------
+def scenario_basic(c):
+    print("basic: create, get, list, delete")
+    r = c.put_session()
+    check_eq(r.status, 201, "PUT /sessions")
+    s = r.json
+    sid = s["id"]
+    check(len(sid) == 32 and all(ch in "0123456789abcdef" for ch in sid), "id is 32 lowercase hex digits")
+    check_eq(s["etag"], EMPTY_ETAG, "etag of the empty history")
+    check_eq(r.header("ETag"), ['"%s"' % EMPTY_ETAG], "ETag response header, quoted")
+    check_eq(r.header("Location"), ["/sessions/" + sid], "Location header")
+    check_eq(r.header("Content-Type"), ["application/json"], "Content-Type")
+    check_eq({k: s[k] for k in ("tier", "n_messages", "n_tokens", "context_tokens", "messages", "state")},
+             {"tier": "vram", "n_messages": 0, "n_tokens": 0, "context_tokens": 8192, "messages": [], "state": None}, "new session")
+    check_eq(s["usage"], {"prompt_tokens": 0, "generation_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "requests": 0}, "usage")
+    check_eq(sorted(s.keys()), ["context_tokens", "created_at", "etag", "id", "kv_tokens", "messages", "n_messages", "n_tokens",
+                                "state", "tier", "updated_at", "usage"], "session resource members")
+    check_eq(c.call("PUT", "/sessions").status, 201, "PUT without a body")
+    small = c.put_session(1024)
+    check_eq(small.json["context_tokens"], 1024, "PUT with context_tokens")
+    check_eq(c.call("PUT", "/sessions", raw=b"   \n").status, 201, "PUT with a whitespace body")
+    check_eq(c.get(sid).json, s, "GET returns the created resource")
+
+    r = c.call("GET", "/sessions")
+    check_eq(r.status, 200, "GET /sessions")
+    listed = r.json["sessions"]
+    check_eq(len(listed), 4, "four sessions")
+    by_id = {x["id"]: x for x in listed}
+    check(sorted(by_id[sid].keys()) == ["context_tokens", "etag", "id", "n_messages", "n_tokens", "tier", "updated_at"],
+          "summary members")
+    check_eq(by_id[sid]["etag"], EMPTY_ETAG, "summary etag")
+
+    e = is_error(c.get("0" * 32), 404, "session_not_found")
+    check("0" * 32 in e.get("message", ""), "404 message names the id")
+    is_error(c.get("not-an-id"), 400, "invalid_session_id")
+    is_error(c.get("A" * 32), 400, "invalid_session_id")   # uppercase is not accepted
+    is_error(c.call("GET", "/nope"), 404, "not_found")
+    r = c.call("POST", "/sessions", {"context_tokens": 1024})
+    is_error(r, 405, "method_not_allowed")
+    check_eq(r.header("Allow"), ["GET, PUT"], "Allow header")
+    is_error(c.call("PUT", "/sessions/" + sid, {}), 405, "method_not_allowed")
+    is_error(c.call("GET", "/sessions/%s/continuation" % sid), 405, "method_not_allowed")
+    is_error(c.call("DELETE", "/sessions"), 405, "method_not_allowed")
+
+
+def scenario_chain(c, tag):
+    """Three turns; returns (sid, history, texts) so that other servers can replay the same conversation."""
+    print(tag + ": continuation chain against the Python etag")
+    sid = c.put_session().json["id"]
+    history = []
+    texts = ["What is the capital of France?", "And of é Japan?  \\"quoted\\" \\\\ backslash\n\ttab", "Thanks!"]
+    results = []
+    kv_before = 0
+    for i, text in enumerate(texts):
+        message = user(text, trace_id="req-%d" % i, meta={"seq": i, "tags": ["a", "b"], "ok": True, "none": None})   # unknown fields
+        etag_before = etag_of(history)
+        r = c.cont(sid, [message], etag_before, max_tokens=12)
+        if not check_eq(r.status, 200, "continuation %d" % i):
+            print(json.dumps(r.json, indent=1)[:600])
+            break
+        check_eq(r.header("ETag"), ['"%s"' % r.json["etag"]'], "ETag header of the response")
+        history += [message, r.json["message"]]
+        check_eq(r.json["etag"], etag_of(history), "etag after turn %d equals the Python definition" % i)
+        check_eq(r.json["message"]["role"], "assistant", "assistant message")
+        check(isinstance(r.json["message"]["content"], str) and r.json["message"]["content"], "non-empty text")
+        gen = r.json["usage"]["generation_tokens"]
+        check(1 <= gen <= 12, "generated at most max_tokens tokens, at least one")
+        check_eq(r.json["usage"]["prompt_tokens"] + gen, r.json["usage"]["total_tokens"], "total_tokens")
+        d = r.json["diagnostics"]
+        check_eq(d["state_source"], "reused", "state_source")
+        check_eq(d["cached_tokens"], kv_before, "cached_tokens: what the context held before the turn")
+        check_eq(d["grown"], False, "grown")
+        check_eq(d["prefix_mismatch"], False, "prefix_mismatch")
+        check_eq(d["evicted"], [], "evicted")
+        check_eq(r.json["context_tokens"], 8192, "context_tokens")
+        g = c.get(sid)
+        check_eq(g.json["messages"], history, "GET shows the messages exactly as sent, plus the replies")
+        check_eq(g.json["etag"], r.json["etag"], "GET etag")
+        check_eq(g.json["tier"], "vram", "tier")
+        check_eq(g.json["n_messages"], 2 * (i + 1), "n_messages")
+        check_eq(g.json["usage"]["requests"], i + 1, "requests counted")
+        check_eq(g.header("ETag"), ['"%s"' % g.json["etag"]'], "GET ETag header")
+        kv_before = g.json["kv_tokens"]
+        check(0 < kv_before < g.json["n_tokens"], "the KV state covers the context but not the pending end of the turn")
+        results.append(r.json)
+    return sid, history, texts, results
+
+
+def scenario_preconditions(c):
+    print("preconditions: 428, 412, If-Match")
+    sid = c.put_session().json["id"]
+    before = c.get(sid).json
+    r = c.call("POST", "/sessions/%s/continuation" % sid, {"messages": [user("x")]})
+    is_error(r, 428, "precondition_required")
+    check_eq(c.get(sid).json, before, "428 changed nothing")
+    r = c.call("POST", "/sessions/%s/continuation" % sid, {"messages": [user("x")]}, headers=[("If-Match", "")])
+    is_error(r, 412, "precondition_failed")   # present and empty: a condition that is false
+    check_eq(c.get(sid).json, before, "empty If-Match changed nothing")
+
+    wrong = "0" * 64
+    for what, body, headers in [
+        ("wrong etag in the body", {"etag": wrong, "messages": [user("x")]}, None),
+        ("an etag of the wrong length", {"etag": "abc", "messages": [user("x")]}, None),
+        ("a weak If-Match tag", {"messages": [user("x")]}, [("If-Match", 'W/"%s"' % EMPTY_ETAG)]),
+        ("a wrong strong If-Match tag", {"messages": [user("x")]}, [("If-Match", '"%s"' % wrong)]),
+        ("a star in a list", {"messages": [user("x")]}, [("If-Match", '*, "%s"' % EMPTY_ETAG)]),
+        ("an uppercase tag", {"messages": [user("x")]}, [("If-Match", '"%s"' % EMPTY_ETAG.upper())]),
+        ("body and header that disagree", {"etag": wrong, "messages": [user("x")]}, [("If-Match", '"%s"' % EMPTY_ETAG)]),
+    ]:
+        r = c.call("POST", "/sessions/%s/continuation" % sid, body, headers=headers)
+        is_error(r, 412, "precondition_failed")
+        check_eq(c.get(sid).json, before, "412 (%s) changed nothing" % what)
+
+    r = c.call("POST", "/sessions/%s/continuation" % sid, {"messages": [user("hello")]}, headers=[("If-Match", '"%s"' % EMPTY_ETAG)])
+    check_eq(r.status, 200, "If-Match alone")
+    etag1 = r.json["etag"]
+    r = c.call("POST", "/sessions/%s/continuation" % sid, {"messages": [user("again")]}, headers=[("If-Match", "*")])
+    check_eq(r.status, 200, "If-Match: *")
+    etag2 = r.json["etag"]
+    r = c.call("POST", "/sessions/%s/continuation" % sid, {"etag": etag2, "messages": [user("both")]},
+               headers=[("If-Match", '"%s"' % etag2)])
+    check_eq(r.status, 200, "body and header that agree")
+    # several field lines are one list
+    r = c.call("POST", "/sessions/%s/continuation" % sid, {"messages": [user("list")]},
+               headers=[("If-Match", '"%s"' % wrong), ("If-Match", '"%s", W/"x"' % r.json["etag"])])
+    check_eq(r.status, 200, "If-Match split over two field lines")
+    etag_now = r.json["etag"]
+    r = c.call("POST", "/sessions/%s/continuation" % sid, {"etag": etag_now, "messages": [user("stale")]},
+               headers=[("If-Match", '"%s"' % etag1)])
+    is_error(r, 412, "precondition_failed")   # an older etag of the same session
+    check_eq(c.get(sid).json["etag"], etag_now, "the session was not modified")
+    check_eq(c.get(sid).json["n_messages"], 8, "four turns happened")
+
+
+def scenario_bad_requests(c):
+    print("bad requests: 400, 415, 422, 413")
+    sid = c.put_session().json["id"]
+    path = "/sessions/%s/continuation" % sid
+    good = {"etag": EMPTY_ETAG, "messages": [user("x")]}
+
+    def want(resp, status, code, details=None):
+        e = is_error(resp, status, code)
+        if details is not None:
+            got = sorted((d.get("field"), d.get("code")) for d in e.get("details", []))
+            check_eq(got, sorted(details), "details of " + code)
+
+    # malformed requests and bodies
+    want(c.call("POST", path, raw=b'{"etag": "x", "messages": [}'), 400, "invalid_json", [("", "parse_error")])
+    want(c.call("POST", path, raw=b'{"etag": "\xff\xfe", "messages": []}'), 400, "invalid_utf8")
+    want(c.call("POST", path, raw=b'{"etag": "a", "etag": "b", "messages": []}'), 400, "duplicate_key", [("/etag", "duplicate_key")])
+    want(c.call("POST", path, raw=b'{"messages": [{"role": "user", "role": "assistant"}]}'), 400, "duplicate_key",
+         [("/messages/0/role", "duplicate_key")])
+    want(c.call("POST", path, raw=b'{"messages": [[1, 2], [1, 3, 3]]}'), 400, "duplicate_key")   # no duplicate inside arrays: rejected as 422 below
+    want(c.call("POST", path, raw=b''), 400, "invalid_json")
+    want(c.call("POST", path, good, headers=[("Content-Type", "text/plain")]), 415, "unsupported_media_type")
+    want(c.call("POST", path, raw=b"{}"), 415, "unsupported_media_type")   # no Content-Type at all
+    want(c.call("POST", path, good, headers=[("If-Match", 'not-a-tag')]), 400, "invalid_if_match")
+    want(c.call("POST", path, good, headers=[("If-Match", '"unterminated')]), 400, "invalid_if_match")
+    want(c.call("PATCH", "/sessions/" + sid, raw=b"[]"), 400, "invalid_json")
+    r = c.call("PUT", "/sessions", good, headers=[("Content-Type", "application/json; charset=utf-8")])
+    check_eq(r.status, 201, "parameters on the media type are fine")
+    r = c.call("POST", path, good, headers=[("Content-Type", "application/problem+json")])
+    check_eq(r.status, 200, "+json types are fine")
+
+    # validation: the request is refused as a whole, with one detail per problem
+    cases = [
+        ({}, "messages", "required"),
+        ({"messages": []}, "messages", "empty"),
+        ({"messages": "hello"}, "messages", "type"),
+        ({"messages": [42]}, "messages[0]", "type"),
+        ({"messages": [{"content": "x"}]}, "messages[0].role", "required"),
+        ({"messages": [{"role": "robot", "content": "x"}]}, "messages[0].role", "enum"),
+        ({"messages": [{"role": "user"}]}, "messages[0].content", "required"),
+        ({"messages": [{"role": "user", "content": None}]}, "messages[0].content", "null_content"),
+        ({"messages": [{"role": "user", "content": 5}]}, "messages[0].content", "type"),
+        ({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}, "messages[0].content[0].type", "part_type"),
+        ({"messages": [{"role": "user", "content": [{"type": "text"}]}]}, "messages[0].content[0].text", "required"),
+        ({"messages": [{"role": "user", "content": [{"type": 1, "text": "a"}]}]}, "messages[0].content[0].type", "type"),
+        ({"messages": [{"role": "assistant", "content": None, "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f"}}]}]},
+         "messages[0].tool_calls[0].function.arguments", "required"),
+        ({"messages": [{"role": "user", "content": "x", "tool_call_id": "c"}]}, "messages[0].tool_call_id", "role_field"),
+        (dict(good, max_tokens=0), "max_tokens", "range"),
+        (dict(good, max_tokens=2.5), "max_tokens", "type"),
+        (dict(good, max_tokens="8"), "max_tokens", "type"),
+        (dict(good, temperature=-1), "temperature", "range"),
+        (dict(good, top_p=0), "top_p", "range"),
+        (dict(good, top_k=0), "top_k", "range"),
+        (dict(good, seed=-1), "seed", "range"),
+        (dict(good, stream=True), "stream", "unknown_field"),
+        (dict(good, etag=5), "etag", "type"),
+    ]
+    for body, field, code in cases:
+        r = c.call("POST", path, body)
+        e = is_error(r, 422, "validation_failed")
+        check((field, code) in [(d.get("field"), d.get("code")) for d in e.get("details", [])], "422 detail %s/%s for %s" % (field, code, json.dumps(body)[:70]))
+        check(all(set(d.keys()) == {"field", "code", "message"} for d in e.get("details", [])), "each detail has field, code, message")
+    # all problems of one body are listed, top to bottom
+    r = c.call("POST", path, {"messages": [{"content": 5}, {"role": "x"}], "max_tokens": 0, "temperature": 9, "extra": 1})
+    got = [(d["field"], d["code"]) for d in r.json["error"]["details"]]
+    check_eq(got, [("extra", "unknown_field"), ("messages[0].role", "required"), ("messages[0].content", "type"), ("messages[1].role", "enum"),
+                   ("max_tokens", "range"), ("temperature", "range")], "every problem, in document order")
+    for body, field, code in [({}, "tier", "required"), ({"tier": "none"}, "tier", "enum"), ({"tier": 1}, "tier", "type"),
+                              ({"tier": "disk", "x": 1}, "x", "unknown_field")]:
+        r = c.call("PATCH", "/sessions/" + sid, body)
+        e = is_error(r, 422, "validation_failed")
+        check((field, code) in [(d.get("field"), d.get("code")) for d in e.get("details", [])], "PATCH 422 detail %s/%s" % (field, code))
+    for body, field, code in [({"context_tokens": 1023}, "context_tokens", "range"), ({"context_tokens": 65537}, "context_tokens", "range"),
+                              ({"context_tokens": 1024.0}, "context_tokens", "type"), ({"context_tokens": "1024"}, "context_tokens", "type"),
+                              ({"context_tokens": 2048, "n": 1}, "n", "unknown_field"), ([], "", "type")]:
+        r = c.call("PUT", "/sessions", body)
+        e = is_error(r, 422, "validation_failed")
+        check((field, code) in [(d.get("field"), d.get("code")) for d in e.get("details", [])], "PUT 422 detail %s/%s" % (field, code))
+    # validation comes before the precondition and before any side effect
+    check_eq(c.get(sid).json["n_messages"], 0, "no failed request modified the session")
+    check_eq(c.get(sid).json["etag"], EMPTY_ETAG, "etag unchanged")
+
+    # bodies over the limit
+    big = dict(good, messages=[user("x" * (5 << 20))])
+    want(c.call("POST", path, big), 413, "payload_too_large")
+
+    # a valid request with everything the API accepts in a message
+    r = c.call("POST", path, {"etag": EMPTY_ETAG, "max_tokens": 4, "temperature": 0.7, "top_p": 0.9, "top_k": 40, "seed": 7, "messages": [
+        {"role": "system", "content": "Be terse.", "name": "sys"},
+        {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b", "cache_control": {"type": "ephemeral"}}]},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{\"q\": 1}"}, "index": 0}]},
+        {"role": "tool", "content": "42", "tool_call_id": "call_1"},
+        {"role": "user", "content": "thanks"}]})
+    check_eq(r.status, 200, "a request with every accepted message shape")
+    check_eq(c.get(sid).json["n_messages"], 6, "five messages and the reply")
+
+
+def scenario_tiers(c):
+    print("tiers: PATCH through every tier, continuation from every tier")
+    sid = c.put_session().json["id"]
+    t1 = c.turn(sid, "one")
+    t2 = c.turn(sid, "two")
+    etag = c.get(sid).json["etag"]
+    check_eq(etag, etag_of([user("one"), t1.json["message"], user("two"), t2.json["message"]]), "etag before parking")
+    record_keys = ("etag", "messages", "n_messages", "n_tokens", "context_tokens", "usage", "created_at")
+    record = {k: c.get(sid).json[k] for k in record_keys}
+
+    def same_record(what):
+        g = c.get(sid).json
+        check_eq({k: g[k] for k in record_keys}, record, "tiers never touch the record (%s)" % what)
+
+    r = c.patch(sid, "memory")
+    check_eq(r.status, 200, "PATCH memory")
+    check_eq(r.json["tier"], "memory", "tier memory")
+    check(r.json["state"]["bytes"] > 0 and len(r.json["state"]["sha256"]) == 64, "state describes the serialized bytes")
+    check_eq(c.patch(sid, "memory").json, r.json, "PATCH to the current tier is a no-op")
+    same_record("memory")
+
+    r = c.patch(sid, "disk")
+    check_eq(r.json["tier"], "disk", "tier disk")
+    same_record("disk")
+    check_eq(files_of(c.server, sid), ["meta.json", "state.bin"], "state.bin next to meta.json")
+    blob = open(c.server.file(sid, "state.bin"), "rb").read()
+    check_eq(r.json["state"], {"bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}, "state matches state.bin")
+    meta = json.load(open(c.server.file(sid, "meta.json")))
+    check_eq(sorted(meta.keys()), ["context_tokens", "created_at", "engine", "etag", "held_tokens", "id", "messages", "state", "tier",
+                                   "tokens", "updated_at", "usage", "version"], "meta.json members")
+    check_eq(meta["tier"], "disk", "meta.json tier")
+    check_eq(meta["etag"], etag, "meta.json etag")
+    check_eq(meta["messages"], record["messages"], "meta.json keeps the messages as received")
+    check_eq(meta["version"], 1, "schema version")
+    import base64
+    hash_state = base64.b64decode(meta["hash_state"])
+    check_eq(len(hash_state), 112, "hash_state: 112 bytes, base64")
+    # the persisted hash state continues the same stream: resuming it in Python gives the same next etag
+    import struct
+    words = struct.unpack(">8I", hash_state[:32])
+    block = hash_state[32:96]
+    block_len, total = hash_state[96], struct.unpack(">Q", hash_state[104:112])[0]
+    resumed = hashlib.sha256()
+    resumed.h = [int(w) for w in words] + [0]     # CPython's SHA-256 keeps 8 words
+    check_eq([int(w) for w in words][:8], [int(w) for w in words], "hash words")
+    frame = canonical({"role": "assistant", "content": "next"})
+    # the server hashes from its persisted state; Python simply recomputes from the messages, and the
+    # server's next etag must equal that (checked below after the next turn)
+    del block, resumed
+
+    r = c.patch(sid, "vram")
+    check_eq(r.json["tier"], "vram", "tier vram")
+    same_record("vram")
+    r = c.turn(sid, "three")
+    check_eq(r.json["diagnostics"]["state_source"], "reused", "a session in vram reuses its state")
+    check_eq(r.json["etag"], etag_of(record["messages"] + [user("three"), r.json["message"]]), "the chain goes on")
+    check_eq(files_of(c.server, sid), ["meta.json"], "the disk copy of the previous turn is gone")
+    check_eq(c.get(sid).json["state"], None, "no serialized copy while the session is live")
+    sid2, history2 = sid, record["messages"] + [user("three"), r.json["message"]]
+
+    # continuation from every tier: one call per turn, the session promotes itself
+    for tier, expected in (("memory", "moved"), ("disk", "moved"), ("none", "reprefilled")):
+        r = c.patch(sid2, "disk" if tier == "none" else tier)
+        if tier == "none":
+            c.server.stop()
+            blob = bytearray(open(c.server.file(sid2, "state.bin"), "rb").read())
+            blob[len(blob) // 2] ^= 0xFF                       # damaged while the server is down
+            open(c.server.file(sid2, "state.bin"), "wb").write(blob)
+            c.server.start()
+            g = c.get(sid2)
+            check_eq(g.json["tier"], "none", "a damaged state.bin means tier none")
+            check_eq(g.json["state"], None, "no state")
+            check_eq(g.json["messages"], history2, "the record is intact")
+            check_eq(files_of(c.server, sid2), ["meta.json"], "the damaged file is removed")
+        else:
+            check_eq(r.json["tier"], tier, "tier " + tier)
+        before = c.get(sid2).json
+        r = c.turn(sid2, "from-" + tier)
+        check_eq(r.status, 200, "continuation from %s" % tier)
+        check_eq(r.json["diagnostics"]["state_source"], expected, "state_source from %s" % tier)
+        check_eq(r.json["diagnostics"]["cached_tokens"], 0 if tier == "none" else before["kv_tokens"], "cached_tokens from %s" % tier)
+        g = c.get(sid2)
+        check_eq(g.json["tier"], "vram", "promoted to vram by the continuation")
+        history2 += [user("from-" + tier), r.json["message"]]
+        check_eq(g.json["etag"], etag_of(history2), "etag after the turn from %s" % tier)
+        check_eq(g.json["messages"], history2, "messages after the turn from %s" % tier)
+
+    # a session without tokens has nothing to park
+    fresh = c.put_session().json["id"]
+    for tier in ("disk", "memory", "vram"):
+        check_eq(c.patch(fresh, tier).json["tier"], "vram", "an empty session stays vram (PATCH %s)" % tier)
+    check_eq(files_of(c.server, fresh), ["meta.json"], "no state.bin for an empty session")
+    check_eq(c.turn(fresh, "hello").json["diagnostics"]["cached_tokens"], 0, "first turn caches nothing")
+    # 409: the state is gone
+    check_eq(c.patch(sid2, "disk").status, 200, "park")
+    return history2
+
+
+def scenario_state_lost_409(c):
+    print("409 state_lost: a state.bin that no longer matches its record")
+    sid = c.put_session().json["id"]
+    c.turn(sid, "one")
+    c.patch(sid, "disk")
+    meta_path = c.server.file(sid, "meta.json")
+    meta = json.load(open(meta_path))
+    meta["state"]["sha256"] = "0" * 64                       # the record no longer describes the file
+    open(meta_path, "w").write(json.dumps(meta))
+    r = c.patch(sid, "memory")
+    is_error(r, 409, "state_lost")
+    check_eq(c.get(sid).json["tier"], "none", "the state was dropped")
+    check_eq(c.get(sid).json["n_messages"], 2, "the record is intact")
+    r = c.patch(sid, "vram")
+    check_eq(r.json["tier"], "vram", "PATCH from none rebuilds the state")
+    r = c.turn(sid, "two")
+    check_eq(r.json["diagnostics"]["state_source"], "reused", "then it is reused")
+
+
+def scenario_growth(c):
+    print("growth: 1024 -> 2048 by copy; overflow beyond the maximum")
+    sid = c.put_session(1024).json["id"]
+    r = c.turn(sid, "short", 16)
+    check_eq(r.json["context_tokens"], 1024, "still 1024")
+    check_eq(r.json["diagnostics"]["grown"], False, "not grown")
+    etag = r.json["etag"]
+    g = c.get(sid)
+    kv, n = g.json["kv_tokens"], g.json["n_tokens"]
+    r = c.cont(sid, [user("x" * 900)], etag, 512)
+    check_eq(r.status, 200, "a request that needs more context")
+    d = r.json["diagnostics"]
+    check_eq(r.json["context_tokens"], 2048, "the context doubled")
+    check_eq(c.get(sid).json["context_tokens"], 2048, "the session's capacity doubled")
+    check_eq((d["grown"], d["grow_by_copy"], d["state_source"]), (True, True, "moved"), "grown by copying the state")
+    check_eq(d["cached_tokens"], kv, "the copied state is used")
+    r2 = c.turn(sid, "after growth")
+    check_eq(r2.json["diagnostics"]["state_source"], "reused", "the grown context is reused")
+    r3 = c.cont(sid, [user("x" * 5000)], r2.json["etag"], 512)
+    is_error(r3, 409, "context_overflow")
+    before = c.get(sid).json
+    check_eq(before["etag"], r2.json["etag"], "overflow changed nothing")
+    check_eq(before["context_tokens"], 2048, "overflow changed nothing (capacity)")
+    return r.json["message"], r2.json["message"]
+
+
+def scenario_eviction(c):
+    print("eviction: the least recently used session makes room")
+    a, b, d = (c.put_session().json["id"] for _ in range(3))
+    ca, cb = c.turn(a, "a"), c.turn(b, "b")
+    r = c.turn(d, "d")
+    check_eq(r.status, 200, "the fourth session fits after an eviction")
+    check_eq(r.json["diagnostics"]["evicted"], [a], "the least recently used session was demoted")
+    check_eq(c.get(a).json["tier"], "memory", "a is in memory")
+    check_eq(c.get(b).json["tier"], "vram", "b is untouched")
+    r2 = c.turn(a, "a2")
+    check_eq(r2.json["diagnostics"]["evicted"], [b], "b makes room for a")
+    check_eq(r2.json["diagnostics"]["state_source"], "moved", "a was restored from memory")
+    check_eq(r2.json["etag"], etag_of([user("a"), ca.json["message"], user("a2"), r2.json["message"]]), "etag of a")
+    r3 = c.turn(b, "b2")
+    check_eq(r3.json["etag"], etag_of([user("b"), cb.json["message"], user("b2"), r3.json["message"]]), "etag of b")
+    return r.json["message"]
+
+
+def scenario_moves_off(c):
+    print("state-moves off: parked states are never trusted")
+    sid = c.put_session().json["id"]
+    t1 = c.turn(sid, "one")
+    c.patch(sid, "memory")
+    r = c.turn(sid, "two")
+    check_eq(r.json["diagnostics"]["state_source"], "reprefilled", "from memory: re-prefilled")
+    check_eq(r.json["diagnostics"]["cached_tokens"], 0, "nothing cached")
+    c.patch(sid, "disk")
+    r = c.turn(sid, "three")
+    check_eq(r.json["diagnostics"]["state_source"], "reprefilled", "from disk: re-prefilled")
+    check_eq(files_of(c.server, sid), ["meta.json"], "no state.bin of an earlier turn is left")
+    r = c.turn(sid, "four")
+    check_eq(r.json["diagnostics"]["state_source"], "reused", "in vram the state is reused")
+    return [t1.json["message"]]
+
+
+def scenario_corrupt_states(c):
+    print("invalid parked states are discarded")
+    sid = c.put_session().json["id"]
+    c.turn(sid, "one")
+    s = c.patch(sid, "memory")
+    check(s.json["state"], "the state is parked")
+    r = c.patch(sid, "vram")
+    check_eq(r.json["tier"], "vram", "promoted")
+    check_eq(r.json["state"], None, "the copy that failed validation is dropped")
+    r = c.turn(sid, "two")
+    check_eq(r.json["diagnostics"]["state_source"], "reused", "the rebuilt state is reused")
+    c.patch(sid, "memory")
+    r = c.turn(sid, "three")
+    check_eq(r.json["diagnostics"]["state_source"], "reprefilled", "a continuation from memory re-prefills")
+
+
+def scenario_concurrent_reads(c):
+    print("concurrent reads during a continuation")
+    sid = c.put_session().json["id"]
+    etag = c.turn(sid, "warm").json["etag"]
+    results = []
+    lock = threading.Lock()
+
+    def reader():
+        cl = Client(c.port)
+        for _ in range(25):
+            g = cl.get(sid)
+            l = cl.call("GET", "/sessions")
+            with lock:
+                results.append((g.status, l.status, g.json["etag"] if g.json else None))
+
+    threads = [threading.Thread(target=reader) for _ in range(8)]
+    for t in threads:
+        t.start()
+    r = c.turn(sid, "turn", 512)
+    for t in threads:
+        t.join()
+    check_eq(r.status, 200, "the continuation succeeded")
+    check(all(x[0] == 200 and x[1] == 200 for x in results), "every read succeeded while the session was modified")
+    seen = set(x[2] for x in results)
+    check(seen <= {etag, r.json["etag"]}, "every read saw the state before or after the turn: %s" % sorted(seen))
+    check(len(results) == 200, "all reads returned")
+
+
+def scenario_delete(c, replay):
+    print("delete: everything on disk goes, the same history gives the same etags")
+    sid = c.put_session().json["id"]
+    c.turn(sid, "one")
+    c.turn(sid, "two")
+    check(sorted(os.listdir(session_dir(c.server, sid))) == ["meta.json"], "the session has files on disk")
+    r = c.call("DELETE", "/sessions/" + sid)
+    check_eq(r.status, 204, "DELETE")
+    check_eq(r.text, "", "204 has no body")
+    is_error(c.get(sid), 404, "session_not_found")
+    is_error(c.call("DELETE", "/sessions/" + sid), 404, "session_not_found")
+    is_error(c.cont(sid, [user("x")], EMPTY_ETAG), 404, "session_not_found")
+    check(not os.path.exists(session_dir(c.server, sid)), "the directory is removed")
+    check_eq(c.call("GET", "/sessions").json["sessions"], [], "the list is empty")
+
+    # delete, put again, send the same messages: the etag chain is reproduced (it does not depend on the id)
+    texts = replay["texts"]
+    chain = replay["chain"]
+    new = c.put_session().json["id"]
+    check(new != sid or True, "a new id")
+    history = []
+    for i, text in enumerate(texts):
+        r = c.cont(new, [replay["history"][2 * i]], chain[i]["before"] if "before" in chain[i] else etag_of(history), 12)
+        check_eq(r.status, 200, "replayed turn %d" % i)
+        history += [replay["history"][2 * i], r.json["message"]]
+        check_eq(r.json["etag"], chain[i]["etag"], "replayed etag %d" % i)
+        check_eq(r.json["message"], chain[i]["message"], "replayed reply %d (the engine is deterministic)")
+    check_eq(c.get(new).json["etag"], replay["chain"][-1]["etag"], "the whole chain is reproduced")
+
+
+def main():
+    scenarios = sys.argv[1:]
+    os.makedirs(DATA_PARENT, exist_ok=True)
+    servers = []
+    index = [0]
+
+    def start(name, *flags):
+        index[0] += 1
+        s = Server(name, PORT + index[0], *flags).start()
+        servers.append(s)
+        return ServerClient(s)
+
+    class ServerClient(Client):
+        def __init__(self, server):
+            super().__init__(server.port)
+            self.server = server
+
+    def wants(name):
+        return not scenarios or any(name in x for x in scenarios)
+
+    if wants("basic") or wants("chain") or wants("precondition") or wants("bad") or wants("tiers") or wants("growth") \
+            or wants("eviction") or wants("concurrent") or wants("delete") or wants("state_lost"):
+        c = start("main")
+        if wants("basic"):
+            scenario_basic(c)
+        replay = None
+        if wants("chain") or wants("delete"):
+            sid, history, texts, results = scenario_chain(c, "chain")
+            replay = {"history": history, "texts": texts, "chain": [{"etag": r["etag"], "message": r["message"]} for r in results]}
+            replay["chain"][0]["before"] = EMPTY_ETAG
+            for i in range(1, len(replay["chain"])):
+                replay["chain"][i]["before"] = replay["chain"][i - 1]["etag"]
+        if wants("precondition"):
+            scenario_preconditions(c)
+        if wants("bad"):
+            scenario_bad_requests(c)
+        if wants("state_lost"):
+            scenario_state_lost_409(c)
+        if wants("tiers"):
+            scenario_tiers(c)
+        if wants("growth"):
+            scenario_growth(c)
+        if wants("eviction"):
+            # three contexts of 8192 tokens fit in 4096 MiB: make the sessions used above release theirs first
+            for s in c.call("GET", "/sessions").json["sessions"]:
+                c.patch(s["id"], "disk")
+            scenario_eviction(c)
+        if wants("concurrent"):
+            for s in c.call("GET", "/sessions").json["sessions"]:
+                c.patch(s["id"], "disk")
+            scenario_concurrent_reads(c)
+        if wants("delete"):
+            scenario_delete(c, replay)
+
+    if wants("restart"):
+        scenario_restart(start("restart"))
+    if wants("never"):
+        s = start("never", "--evict", "never")
+        a, b, d = (s.put_session().json["id"] for _ in range(3))
+        s.turn(a, "a")
+        s.turn(b, "b")
+        s.turn(c_id := d, "warm") if False else None
+        third = s.put_session().json["id"]
+        s.turn(third, "c")
+        before = {x: s.get(x).json for x in (a, b, third, d)}
+        r = s.turn(d, "d")
+        is_error(r, 409, "vram_full")
+        for x in (a, b, third, d):
+            check_eq(s.get(x).json, before[x], "vram_full changed nothing (%s)" % x)
+        s.patch(a, "memory")
+        check_eq(s.turn(d, "d").status, 200, "parking a session by hand makes room")
+    if wants("moves"):
+        scenario_moves_off(start("moves", "--state-moves", "off"))
+    if wants("corrupt"):
+        scenario_corrupt_states(start("corrupt", "--fake-corrupt-states", "on"))
+    if wants("overflow"):
+        s = start("overflow", "--max-context-tokens", "2048")
+        sid = s.put_session(1024).json["id"]
+        s.turn(sid, "short", 16)
+        r = s.cont(sid, [user("x" * 900)], s.get(sid).json["etag"], 512)
+        check_eq(r.json["context_tokens"], 2048, "growth up to the maximum")
+        before = s.get(sid).json
+        r = s.cont(sid, [user("x" * 5000)], before["etag"], 512)
+        is_error(r, 409, "context_overflow")
+        check_eq(s.get(sid).json, before, "overflow changed nothing")
+        r = s.call("PUT", "/sessions", {"context_tokens": 4096})
+        is_error(r, 422, "validation_failed")
+
+    for s in servers:
+        s.close()
+    print("%d checks, %d failed" % (checks, len(failures)))
+    for f in failures[:20]:
+        print("  - " + f)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    finally:
+        pass

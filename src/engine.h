@@ -1,0 +1,93 @@
+// engine.h - what the service needs from a model backend: rendering, contexts, state and generation.
+//
+// Thread-safety: implementations are NOT thread-safe. Service holds its global engine mutex around
+// every call, so an engine never sees two calls at once. Implementations may still be called from
+// different threads over time (one at a time).
+#pragma once
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "types.h"
+
+namespace kv {
+
+using Token = int32_t;
+using ContextId = uint64_t;   // 0 = no context
+
+struct Generation {
+    std::vector<Token> tokens;   // exactly the tokens that make up `text`
+    std::string text;
+    bool stopped_at_limit = false;   // true: max_tokens reached, false: end-of-generation token
+    size_t held = 0;                 // tokens the context holds when the call returns
+};
+
+// Why create_context() failed.
+enum class EngineError { no_memory, engine };
+
+class EngineException : public std::runtime_error {
+public:
+    EngineException(EngineError error, const std::string & what) : std::runtime_error(what), error(error) {}
+    EngineError error;
+};
+
+// What the service needs to plan VRAM: the limiting resource, as one budget.
+struct MemoryPicture {
+    bool known = false;      // false: fixed/per_token are not available, only try-and-see works
+    size_t available = 0;    // bytes free for new contexts
+    size_t fixed = 0;        // bytes any context costs
+    size_t per_token = 0;    // extra bytes per token of context capacity
+};
+
+class Engine {
+public:
+    virtual ~Engine() = default;
+
+    // ---- pure: no context involved ----
+    // Identifies tokenizer, template and model; a session stores it and refuses tokens or states that
+    // were produced by another engine.
+    virtual std::string tag() const = 0;
+    virtual uint32_t max_context_tokens() const = 0;
+    // Tokens to reserve after the generated tokens for the template's end-of-turn marker.
+    virtual uint32_t closing_headroom() const = 0;
+    // The conversation up to the assistant turn that is about to be generated, generation prompt included.
+    virtual std::vector<Token> render_prompt(const std::vector<Message> & messages) = 0;
+    // The same conversation with the assistant reply as a finished message. For a well-behaved template
+    // this is render_prompt(...) + reply + end-of-turn marker.
+    virtual std::vector<Token> render_history(const std::vector<Message> & messages) = 0;
+
+    // ---- contexts ----
+    // One context holds exactly one sequence (id 0) and nothing else.
+    virtual MemoryPicture memory_picture() = 0;
+    virtual size_t context_bytes(ContextId ctx) = 0;
+    // Throws EngineException(no_memory) when the context does not fit; any other failure is `engine`.
+    virtual ContextId create_context(uint32_t n_ctx) = 0;
+    virtual void free_context(ContextId ctx) = 0;
+    virtual uint32_t context_capacity(ContextId ctx) = 0;
+
+    // ---- state ----
+    // Discards whatever the context holds and feeds `tokens` as positions 0..n-1. The logits of
+    // the last token are available to a continue_generation() call that follows immediately.
+    virtual void prefill(ContextId ctx, const std::vector<Token> & tokens) = 0;
+    virtual std::vector<uint8_t> save_state(ContextId ctx) = 0;
+    // Parses a serialized sequence state: true when it holds exactly n_tokens tokens at positions
+    // 0..n_tokens-1 (a sliding-window part may be truncated at its front). `why` explains a refusal.
+    virtual bool state_matches(const std::vector<uint8_t> & state, size_t n_tokens, std::string & why) = 0;
+    // Replaces the context's sequence with the state. The service calls it only after state_matches().
+    virtual bool load_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) = 0;
+    // true when the live sequence of the context holds exactly n_tokens tokens.
+    virtual bool context_holds(ContextId ctx, size_t n_tokens) = 0;
+
+    // ---- generation ----
+    // Feeds `new_tokens` after the sequence (positions continue where the sequence ends), then
+    // generates up to `params.max_tokens` tokens. The last sampled token is NOT fed: it is pending
+    // and is the first token of the next call. A serialized state carries no logits and a recurrent
+    // state cannot be rolled back, so this is the only way a restored context ever gets logits.
+    // `new_tokens` may be empty directly after prefill() of the same context, never after a restore.
+    // Generation::held is the number of tokens the context holds afterwards.
+    virtual Generation continue_generation(ContextId ctx, const std::vector<Token> & new_tokens, const GenParams & params) = 0;
+};
+
+}   // namespace kv

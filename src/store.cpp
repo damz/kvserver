@@ -1,0 +1,230 @@
+#include "store.h"
+
+#include <algorithm>
+#include <stdexcept>
+
+#include "validate.h"
+
+namespace kv {
+
+namespace {
+
+constexpr const char * kMetaFile = "meta.json";
+constexpr const char * kStateFile = "state.bin";
+
+std::span<const uint8_t> as_bytes(const std::string & text) {
+    return std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+}
+
+}   // namespace
+
+Json StateRef::to_json() const { return Json{{"bytes", bytes}, {"sha256", sha256}}; }
+
+Json Usage::to_json() const {
+    return Json{{"prompt_tokens", prompt_tokens},
+                 {"generation_tokens", generation_tokens},
+                 {"total_tokens", prompt_tokens + generation_tokens},
+                 {"cached_tokens", cached_tokens},
+                 {"requests", requests}};
+}
+
+StateRef describe_state(std::span<const uint8_t> state) {
+    return StateRef{state.size(), to_hex(sha256(state))};
+}
+
+Json SessionData::to_json() const {
+    Json msgs = Json::array();
+    for (const Json & m : messages) {
+        msgs.push_back(m);
+    }
+    Json toks = Json::array();
+    for (const Token t : tokens) {
+        toks.push_back(t);
+    }
+    const auto hash_bytes = serialize_sha256_state(hash_state);
+    return Json{{"version", kVersion},
+                 {"id", id},
+                 {"created_at", created_at},
+                 {"updated_at", updated_at},
+                 {"context_tokens", context_tokens},
+                 {"messages", msgs},
+                 {"tokens", toks},
+                 {"held_tokens", held},
+                 {"hash_state", base64_encode(hash_bytes)},
+                 {"etag", etag},
+                 {"usage", usage.to_json()},
+                 {"tier", name(tier)},
+                 {"state", state ? state->to_json() : Json(nullptr)},
+                 {"engine", engine}};
+}
+
+Store::Store(fs::path root) : root_(std::move(root)) {}
+
+fs::path Store::session_dir(const std::string & id) const { return root_ / id; }
+
+void Store::create_session(const std::string & id) const {
+    const fs::path dir = session_dir(id);
+    std::error_code ec;
+    if (fs::exists(dir, ec)) {
+        throw std::runtime_error("session directory \"" + dir.string() + "\" exists already");
+    }
+    make_directories(dir);
+}
+
+std::vector<std::string> Store::list_sessions() const {
+    std::vector<std::string> ids;
+    std::error_code ec;
+    for (fs::directory_iterator it(root_, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->is_directory(ec)) {
+            ids.push_back(it->path().filename().string());
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+void Store::write_meta(const SessionData & data) const {
+    const std::string text = data.to_json().dump();
+    write_file_atomic(session_dir(data.id) / kMetaFile, as_bytes(text));
+}
+
+std::optional<SessionData> Store::read_meta(const std::string & id, std::string & why) const {
+    why.clear();
+    Json j;
+    try {
+        const std::vector<uint8_t> raw = read_file(session_dir(id) / kMetaFile);
+        j = Json::parse(raw.begin(), raw.end());
+    } catch (const std::exception & e) {
+        why = e.what();
+        return std::nullopt;
+    }
+    Validator v;
+    SessionData d;
+    int64_t version = 0, ctx = 0, n = 0, held = 0;
+    std::string hash_b64;
+    // a required member: a missing one is recorded like a mistyped one
+    const auto req = [&](const char * key) -> const Json * {
+        const Json * f = field(j, key);
+        if (!f) {
+            v.fail(key, "required", "is required");
+        }
+        return f;
+    };
+    const Json * tokens = field(j, "tokens");
+    const Json * st = field(j, "state");
+    bool ok = v.is_object(j, "meta.json") && req("version") && req("id") && req("created_at") && req("updated_at") &&
+              req("context_tokens") && req("hash_state") && req("etag") && req("engine") && tokens && st;
+    ok = ok && v.get_int(*req("version"), "version", SessionData::kVersion, SessionData::kVersion, version);
+    ok = ok && v.get_string(*req("id"), "id", d.id);
+    ok = ok && v.get_string(*req("created_at"), "created_at", d.created_at);
+    ok = ok && v.get_string(*req("updated_at"), "updated_at", d.updated_at);
+    ok = ok && v.get_int(*req("context_tokens"), "context_tokens", 1, INT32_MAX, ctx);
+    ok = ok && v.get_string(*req("hash_state"), "hash_state", hash_b64);
+    ok = ok && v.get_string(*req("etag"), "etag", d.etag);
+    ok = ok && v.get_string(*req("engine"), "engine", d.engine);
+    if (ok) {
+        d.context_tokens = uint32_t(ctx);
+        if (const Json * f = field(j, "messages")) {
+            ok = v.is_array(*f, "messages");
+            for (const Json & m : *f) {
+                d.messages.push_back(m);
+                ok = v.is_object(m, "messages[" + std::to_string(d.messages.size() - 1) + "]") && ok;
+            }
+        } else {
+            v.fail("messages", "required", "is required");
+            ok = false;
+        }
+        ok = v.is_array(*tokens, "tokens") && ok;
+        for (size_t i = 0; ok && i < tokens->size(); i++) {
+            ok = v.get_int((*tokens)[i], "tokens[" + std::to_string(i) + "]", INT32_MIN, INT32_MAX, n);
+            if (ok) {
+                d.tokens.push_back(Token(n));
+            }
+        }
+        ok = ok && v.get_int(*req("held_tokens"), "held_tokens", 0, int64_t(d.tokens.size()), held);
+        d.held = ok ? size_t(held) : 0;
+        if (st->is_object()) {
+            StateRef ref;
+            int64_t bytes = 0;
+            const Json * b = field(*st, "bytes");
+            const Json * h = field(*st, "sha256");
+            ok = ok && b && h && v.get_int(*b, "state.bytes", 0, INT64_MAX, bytes) && v.get_string(*h, "state.sha256", ref.sha256);
+            if (ok) {
+                ref.bytes = uint64_t(bytes);
+                d.state = std::move(ref);
+            }
+        } else if (!st->is_null()) {
+            v.fail("state", "type", "must be null or an object");
+            ok = false;
+        }
+        if (ok) {
+            std::string tier_name;
+            const Json * tier = field(j, "tier");
+            ok = tier && v.get_string(*tier, "tier", tier_name);
+            if (ok && tier_name == "vram") {
+                d.tier = Tier::vram;
+            } else if (ok && tier_name == "memory") {
+                d.tier = Tier::memory;
+            } else if (ok && tier_name == "disk") {
+                d.tier = Tier::disk;
+            } else if (ok && tier_name == "none") {
+                d.tier = Tier::none;
+            } else if (ok) {
+                v.fail("tier", "enum", "must be one of: none, disk, memory, vram");
+                ok = false;
+            }
+        }
+        if (ok) {
+            const Json * usage = field(j, "usage");
+            if (!usage) {
+                v.fail("usage", "required", "is required");
+            }
+            ok = ok && usage && v.is_object(*usage, "usage");
+            const auto counter = [&](const char * key, int64_t & out) {
+                const std::string path = std::string("usage.") + key;
+                const Json * f = field(*usage, key);
+                if (!f) {
+                    v.fail(path, "required", "is required");
+                    return false;
+                }
+                out = 0;
+                return v.get_int(*f, path, 0, INT64_MAX, out);
+            };
+            ok = ok && counter("prompt_tokens", d.usage.prompt_tokens);
+            ok = ok && counter("generation_tokens", d.usage.generation_tokens);
+            ok = ok && counter("cached_tokens", d.usage.cached_tokens);
+            ok = ok && counter("requests", d.usage.requests);
+        }
+        if (ok) {
+            const auto bytes = base64_decode(hash_b64);
+            const auto hash = bytes ? deserialize_sha256_state(*bytes) : std::nullopt;
+            if (hash) {
+                d.hash_state = *hash;
+            } else {
+                v.fail("hash_state", "format", "is not a serialized SHA-256 state");
+                ok = false;
+            }
+        }
+    }
+    if (!ok) {
+        const auto issues = v.take_issues();
+        why = issues.empty() ? "meta.json lacks required members" : issues.front().field + ": " + issues.front().message;
+        return std::nullopt;
+    }
+    return d;
+}
+
+std::vector<uint8_t> Store::read_state(const std::string & id) const { return read_file(session_dir(id) / kStateFile); }
+
+void Store::write_state(const std::string & id, std::span<const uint8_t> data) const {
+    write_file_atomic(session_dir(id) / kStateFile, data);
+}
+
+void Store::remove_state(const std::string & id) const { remove_file_if_exists(session_dir(id) / kStateFile); }
+
+void Store::remove_session(const std::string & id) const {
+    remove_tree(session_dir(id));
+    fsync_dir(root_);
+}
+
+}   // namespace kv

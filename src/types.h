@@ -1,0 +1,91 @@
+// types.h - the typed model of the API: requests, sessions, errors. Built from and serialized to
+// JSON only in validate.cpp (requests) and service.cpp / store.cpp (records and responses).
+#pragma once
+
+#include <cstdint>
+#include <exception>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "etag.h"
+
+namespace kv {
+
+enum class Role { system, user, assistant, tool };
+enum class Tier { none, disk, memory, vram };
+enum class StateSource { reused, moved, reprefilled };
+
+const char * name(Role role);
+const char * name(Tier tier);
+const char * name(StateSource source);
+
+struct ToolCallFunction {
+    std::string name;
+    std::string arguments;
+};
+
+struct ToolCall {
+    std::string id;
+    std::string type;   // always "function" once validated
+    ToolCallFunction function;
+};
+
+// A chat message. `raw` is the message exactly as received (unknown fields included); it is what is
+// stored, hashed and echoed. The other members are the validated view the engine renders.
+struct Message {
+    Json raw;
+    Role role = Role::user;
+    std::optional<std::string> name;
+    std::string text;   // the string content, or the text parts joined in order; empty when null
+    std::optional<std::vector<ToolCall>> tool_calls;
+    std::optional<std::string> tool_call_id;
+};
+
+struct GenParams {
+    int32_t max_tokens = 512;
+    double temperature = 0.0;   // 0 = greedy
+    std::optional<double> top_p;
+    std::optional<int32_t> top_k;
+    std::optional<uint32_t> seed;
+};
+
+struct CreateSessionRequest {
+    uint32_t context_tokens = 8192;
+};
+
+struct PatchSessionRequest {
+    Tier target = Tier::vram;
+};
+
+struct ContinuationRequest {
+    std::optional<std::string> etag;
+    std::vector<Message> messages;
+    GenParams gen;
+};
+
+struct Issue {
+    std::string field;    // path into the request, e.g. "messages[2].content[0].type"
+    std::string code;
+    std::string message;
+    Json to_json() const;
+};
+
+// The only error type that leaves the service; the HTTP layer maps it to status + JSON body.
+class ApiError : public std::exception {
+public:
+    ApiError(int status, std::string code, std::string message, std::vector<Issue> details = {});
+    int status() const { return status_; }
+    const std::string & code() const { return code_; }
+    const std::string & message() const { return message_; }
+    Json to_json() const;   // {"error": {"code": string, "message": string, "details": [objects]}}
+    const char * what() const noexcept override { return message_.c_str(); }
+
+private:
+    int status_;
+    std::string code_;
+    std::string message_;
+    std::vector<Issue> details_;
+};
+
+}   // namespace kv
