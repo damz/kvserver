@@ -39,6 +39,8 @@ struct Options {
     EvictPolicy evict = EvictPolicy::lru;
     uint32_t max_context_tokens = 65536;
     int threads = 16;
+    int ubatch = 64;
+    std::string debug_logits;
     int fake_vram_mib = 4096;
     bool fake_corrupt_states = false;
 };
@@ -54,6 +56,8 @@ void usage(std::ostream & out) {
            "  --evict lru|never          never: fail with 409 vram_full instead of demoting sessions (default lru)\n"
            "  --max-context-tokens N     a session never grows beyond this (default 65536)\n"
            "  --threads N                CPU threads of the model, 1..16 (default 16)\n"
+           "  --ubatch N                 micro-batch of the model, 8..2048 (default 64): small = far less VRAM per\n"
+           "                             context and more sessions, large = faster prompt processing\n"
            "  --fake-vram-mb N           emulated VRAM of the fake engine (default 4096)\n"
            "  --fake-corrupt-states on|off\n"
            "                             fake engine: saved states fail validation (test hook, default off)\n";
@@ -120,6 +124,10 @@ Options parse_options(int argc, char ** argv) {
             o.max_context_tokens = uint32_t(parse_int(value(), arg, 1024, 1 << 24));
         } else if (arg == "--threads") {
             o.threads = int(parse_int(value(), arg, 1, 16));
+        } else if (arg == "--ubatch") {
+            o.ubatch = int(parse_int(value(), arg, 8, 2048));
+        } else if (arg == "--debug-logits") {
+            o.debug_logits = value();
         } else if (arg == "--fake-vram-mib") {
             o.fake_vram_mib = int(parse_int(value(), arg, 1, 1 << 20));
         } else if (arg == "--fake-corrupt-states") {
@@ -148,7 +156,9 @@ std::unique_ptr<Engine> make_engine(const Options & o) {
     LlamaEngineConfig cfg;
     cfg.model_path = o.model;
     cfg.threads = o.threads;
+    cfg.n_ubatch = uint32_t(o.ubatch);
     cfg.max_context_tokens = o.max_context_tokens;
+    cfg.debug_logits_dir = o.debug_logits;
     return make_llama_engine(cfg);
 }
 

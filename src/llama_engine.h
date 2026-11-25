@@ -14,8 +14,12 @@ struct LlamaEngineConfig {
     std::vector<float> tensor_split = {0.235f, 0.765f};  // the split that works for this model
     int threads = 16;
     uint32_t n_batch = 2048;
-    uint32_t n_ubatch = 512;
+    // The micro-batch sets the size of the compute buffers, and those dominate the VRAM of a context:
+    // an 8192-token context of this model costs about 1.7 GiB on the second GPU with the default 512
+    // and about 0.4 GiB with 64 (results/agent-store-test.md, section 6). Small = more sessions.
+    uint32_t n_ubatch = 64;
     uint32_t max_context_tokens = 65536;
+    std::string debug_logits_dir;   // test hook: the first logits row of every generation call goes there
 };
 
 // Loads the model (blocks for tens of seconds) and returns the engine. Throws std::runtime_error

@@ -41,7 +41,7 @@ target_link_libraries(kvhttplib PUBLIC Threads::Threads)
 # Everything except the model backend.
 add_library(kvcore STATIC
   src/util.cpp src/etag.cpp src/types.cpp src/validate.cpp src/store.cpp src/headers.cpp
-  src/fake_engine.cpp src/service.cpp src/service_continuation.cpp src/http.cpp)
+  src/state_layout.cpp src/fake_engine.cpp src/service.cpp src/service_continuation.cpp src/http.cpp)
 target_include_directories(kvcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(kvcore SYSTEM PUBLIC ${KV_LLAMA_TREE}/vendor)   # nlohmann/json
 target_include_directories(kvcore SYSTEM PRIVATE ${KV_LLAMA_TREE}/vendor/cpp-httplib)
@@ -52,11 +52,14 @@ target_link_libraries(kvcore PUBLIC kvhttplib OpenSSL::Crypto)
 if(KV_WITH_LLAMA AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/llama_engine.cpp)
   set(KV_LLAMA_BIN ${KV_LLAMA_TREE}/build-cuda/bin)
   add_library(kvllama STATIC src/llama_engine.cpp)
-  target_include_directories(kvllama SYSTEM PRIVATE ${KV_LLAMA_TREE}/include ${KV_LLAMA_TREE}/ggml/include)
+  # common/ for the Jinja engine of the chat template (libllama-common): llama_chat_apply_template()
+  # of libllama cannot apply the template of this model
+  target_include_directories(kvllama SYSTEM PRIVATE ${KV_LLAMA_TREE}/include ${KV_LLAMA_TREE}/ggml/include
+                                                 ${KV_LLAMA_TREE}/common ${KV_LLAMA_TREE})
   target_compile_options(kvllama PRIVATE ${KV_WARNINGS})
   target_link_libraries(kvllama PUBLIC kvcore)
   target_link_options(kvllama PUBLIC "-L${KV_LLAMA_BIN}" "-Wl,-rpath,${KV_LLAMA_BIN}")
-  target_link_libraries(kvllama PUBLIC llama ggml ggml-base ggml-cpu ggml-cuda)
+  target_link_libraries(kvllama PUBLIC llama ggml ggml-base ggml-cpu ggml-cuda llama-common)
 else()
   if(KV_WITH_LLAMA)
     message(STATUS "src/llama_engine.cpp is not there: building without the llama.cpp engine")
@@ -81,7 +84,8 @@ set_target_properties(kv-server PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${KV_BIN})
 add_executable(kv-unit-tests
   tests/unit/test_main.cpp tests/unit/test_framework.h
   tests/unit/sha256_test.cpp tests/unit/etag_test.cpp tests/unit/validate_test.cpp
-  tests/unit/headers_test.cpp tests/unit/store_test.cpp tests/unit/service_test.cpp)
+  tests/unit/headers_test.cpp tests/unit/store_test.cpp tests/unit/service_test.cpp
+  tests/unit/state_layout_test.cpp)
 target_include_directories(kv-unit-tests PRIVATE src)
 target_compile_options(kv-unit-tests PRIVATE ${KV_WARNINGS})
 target_link_libraries(kv-unit-tests PRIVATE kvcore)
