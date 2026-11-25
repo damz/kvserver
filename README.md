@@ -71,8 +71,9 @@ flock /home/damz/Optimize/.gpu.lock tools/kv-server/tests/run-gpu.sh all    # St
     streaming against one-shot, the persisted hash state; canonical JSON; the validation layer; the two
     header tokenizers; the record on disk; the state layout reader; the whole service against the fake
     engine (tiers, preconditions, growth, eviction, restarts, lost and invalid states, the etag chain).
-  * `tests/api_test.py`: 832 checks over real HTTP against the fake engine, stdlib only. The etags are
-    compared with a Python re-implementation of the definition (`hashlib`).
+  * `tests/api_test.py`: 965 checks over real HTTP against the fake engine, stdlib only. The etags are
+    compared with a Python re-implementation of the definition (`hashlib`), and every field of the
+    responses with `openapi.json`.
 * `tests/run-gpu.sh` (stages `smoke`, `main`, `sweep`) runs `tests/gpu_test.py` against the real model:
   the six measurements (a) to (f) of the brief. `KV_FAKE=1` runs the same script against the fake engine
   as a dry run. Measurements land in `results/raw/kv-server/stage2-*.json`.
@@ -106,9 +107,10 @@ A body over 4 MiB is 413.
 ```
 
 A summary (`GET /sessions`) has `id`, `etag`, `tier`, `n_messages`, `n_tokens`, `context_tokens`,
-`updated_at`. `n_tokens` counts the tokens of the rendered conversation, end-of-turn markers included;
-`kv_tokens` how many of them the KV state covers (the last sampled token is not fed before the next
-turn, so `kv_tokens` is below `n_tokens` after a turn). `state` describes a serialized state that
+`updated_at`. `n_tokens` is the length of the session's token stream: the prompts and everything the
+model sampled, as the context saw them. `kv_tokens` is how many of them the KV state covers: all,
+except the last sampled token when the turn ended at `max_tokens` (it is fed with the next turn).
+`state` describes a serialized state that
 exists, in RAM (tier `memory`) or in `state.bin` (tier `disk`, or a copy on disk that is kept while the
 session is live): `{"bytes": ..., "sha256": ...}`.
 
@@ -231,8 +233,8 @@ stored tokens again. It is always correct and slower; the record is the same eit
 ## What is hashed, what is stored, what is trusted
 
 * **The record is the authority** (`meta.json`): the messages exactly as received, the etag and the
-  hash state, the token ids of the rendered conversation, how many of them the state covers
-  (`held_tokens`), the usage, the capacity, and a description of a serialized state when one exists.
+  hash state, the session's token ids, how many of them the state covers (`held_tokens`), the usage,
+  the capacity, and a description of a serialized state when one exists.
   It is written atomically after every mutation: temporary file, `fsync`, `rename`, `fsync` of the
   directory. The same for `state.bin`.
 * **The KV state is a cache.** It is never needed for correctness: without it, or when it fails its
@@ -254,10 +256,11 @@ stored tokens again. It is always correct and slower; the record is the same eit
 ```
 
 `meta.json` (version 1): `version`, `id`, `created_at`, `updated_at`, `context_tokens`, `messages`,
-`tokens`, `held_tokens` (how many tokens the state covers; `tokens[held_tokens..]` are fed first next
-time), `hash_state` (base64, 112 bytes), `etag`, `usage`, `tier` (informative on disk: the live tier is
-derived again at startup), `state` (`{"bytes", "sha256"}` or `null`) and `engine` (the model backend's
-tag). Ids are 128 random bits in hex.
+`tokens` (the session's token stream: the prompts and everything sampled), `held_tokens` (how many of
+them the state covers; `tokens[held_tokens..]` are fed first next time), `hash_state` (base64, 112
+bytes), `etag`, `usage`, `tier` (informative on disk: the live tier is derived again at startup),
+`state` (`{"bytes", "sha256"}` or `null`) and `engine` (the model backend's tag). Ids are 128 random
+bits in hex.
 
 ## How it works
 
@@ -274,15 +277,20 @@ No exception leaves an HTTP handler: expected failures are `ApiError` (status, c
 details), anything else is logged and answered as 500 with a generic message.
 
 **A turn.** (1) Preconditions, then a snapshot of the record: nothing has changed before this point.
-(2) The whole conversation is rendered with the model's chat template and tokenized, and the needed
-capacity is computed; too much is 409 before anything happens. (3) A context of that capacity is
-obtained: reused, grown, or created and either filled from a parked state or left empty. (4) The
-rendered tokens must extend the stored tokens; when they do, only `tokens[held..]` are fed, else
-everything is fed again (`prefix_mismatch`). (5) Generation. The last sampled token, the end of the
-turn, is **not** fed: it stays pending, so the next turn always has a token to feed after a restore. A
-saved state carries no logits, and a recurrent state cannot be rolled back; this is the only way a
-restored context ever gets logits. (6) The conversation with the reply is rendered again to learn the
-tokens of the end-of-turn marker. (7) Commit: the record is written first, then the session.
+(2) The prompt is built and the needed capacity computed; too much is 409 before anything happens.
+The prompt is the session's stored token stream, as it is, followed by what the chat template renders
+after the last reply: its end-of-turn marker, the newer messages, the generation prompt. The stored
+stream is used instead of rendering the conversation again because it is what the context holds and
+tokenizing the text again would not give the same ids: this model's template has no generation
+prompt, the model samples the turn header and a channel tag itself, and sampled pieces can merge.
+Without stored tokens (a new session), or when the template does not find the reply, the whole
+conversation is rendered; that stream must then extend the stored tokens, else everything is fed
+again (`prefix_mismatch`). (3) A context of that capacity is obtained: reused, grown, or created and
+either filled from a parked state or left empty. (4) The tokens the state does not cover yet are fed.
+(5) Generation. The last sampled token is **not** fed when the turn ends at `max_tokens`: it stays
+pending, so the next turn always has something to feed after a restore. A saved state carries no
+logits, and a recurrent state cannot be rolled back. (6) Commit: the record is written first, then
+the session; its token stream is now the prompt and everything sampled.
 
 If anything fails after the engine was touched, the record is untouched and the live context is
 released: the session keeps what it had on disk or in RAM, or becomes `none` and rebuilds.
@@ -331,7 +339,14 @@ by `tests/run-gpu.sh sweep`; the numbers are in `results/kv-server.md`.
   summation order by about 1e-7; a close expert-routing decision can lift that to differences of 1e-3
   to a few units in single logits (`results/agent-store-test.md`, section 3). In every test the greedy
   tokens stayed identical. Do not read a logit difference above 1024 tokens as a lost state;
-  `--state-moves off` avoids the path altogether. Bit-identical below 1025 tokens.
+  `--state-moves off` avoids the path altogether. Bit-identical below 1025 tokens. What this server
+  measured is in `results/kv-server.md`.
+* **The reply is the raw generated text.** This model's template has no generation prompt: the model
+  samples the turn header and a channel (`<|content_thinking|>` or `<|content_text|>`) itself, and it
+  may answer in the thinking channel and then stop. The channels are not parsed; the text is returned
+  as `content`. With a small `max_tokens` the reply can be the beginning of its reasoning.
+* The stored token ids are the prefix of the next prompt as they are. The record is protected by the
+  etag check for the messages; token ids edited outside the server are not noticed.
 * One generation at a time: the engine mutex serialises all GPU work. Reads are never blocked by it.
 * Growth copies the state through `llama_state_seq_get_data` / `set_data`. `llama_memory_seq_cp` is not
   a cross-context call in this tree (it works inside one memory and a single-sequence context has no
