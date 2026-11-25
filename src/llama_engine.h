@@ -20,6 +20,8 @@ struct LlamaEngineConfig {
     uint32_t n_ubatch = 64;
     uint32_t max_context_tokens = 65536;
     std::string debug_logits_dir;   // test hook: the first logits row of every generation call goes there
+    bool debug_feed = false;        // test hook: one log line per evaluation (tokens, positions, state size)
+    bool verify_state = false;      // test hook: every loaded state is read back and compared with what was set
 };
 
 // Loads the model (blocks for tens of seconds) and returns the engine. Throws std::runtime_error

@@ -60,6 +60,12 @@ std::string base64_encode(std::span<const uint8_t> bytes);                      
 std::optional<std::vector<uint8_t>> base64_decode(std::string_view text);        // nullopt when malformed
 bool utf8_valid(std::string_view text);   // RFC 3629: no surrogates, no overlongs, no code point above U+10FFFF
 
+// ---- evaluation log (test hooks of the engines) ----------------------------------------------------------------
+// FNV-1a over the (token, position) pairs of an evaluation.
+uint64_t feed_digest(const int32_t * tokens, size_t n, int64_t pos0);
+// "token@position" for every token when there are few, otherwise the first eight, the last four and the digest.
+std::string feed_list(const int32_t * tokens, size_t n, int64_t pos0);
+
 // ---- time and ids ----------------------------------------------------------------------------
 
 std::string now_rfc3339();   // UTC, milliseconds: 2026-11-25T09:12:33.123Z

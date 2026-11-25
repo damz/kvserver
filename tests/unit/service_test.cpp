@@ -38,9 +38,12 @@ struct Fixture {
     std::unique_ptr<Service> service;
 
     explicit Fixture(size_t vram_mib = 4096, bool state_moves = true, EvictPolicy evict = EvictPolicy::lru,
-                     uint32_t max_context = 65536, bool corrupt_states = false) : store(dir / "sessions") {
+                     uint32_t max_context = 65536, bool corrupt_states = false, bool channels = false, bool canonical = false)
+        : store(dir / "sessions") {
         engine_config.vram_bytes = vram_mib << 20;
         engine_config.corrupt_states = corrupt_states;
+        engine_config.channels = channels;
+        config.canonical_state = canonical;
         engine_config.max_context_tokens = max_context;
         config.state_moves = state_moves;
         config.evict = evict;
@@ -641,6 +644,90 @@ KV_TEST(service_etag_is_a_function_of_the_history) {
     }
     KV_CHECK_EQ(Json(etag_c), Json(chain_a));
     KV_CHECK_EQ(f.get(c).at("messages"), messages_a);
+}
+
+std::vector<std::string> keys_of(const Json & object) {
+    std::vector<std::string> keys;
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        keys.push_back(it.key());
+    }
+    return keys;
+}
+
+KV_TEST(service_reply_and_its_thinking) {
+    // The fake engine in channels mode reports the first half of every reply as thinking; the service
+    // stores and returns the reply as {"role", "content", "reasoning_content"} and hashes exactly that.
+    Fixture f(4096, true, EvictPolicy::lru, 65536, false, true);
+    const std::string id = f.put();
+    const Json r = f.turn(id, "What is two plus two?", 40);
+    const Json message = r.at("message");
+    KV_CHECK_EQ(keys_of(message), std::vector<std::string>({"content", "reasoning_content", "role"}));
+    KV_CHECK_EQ(message.at("role"), Json("assistant"));
+    KV_CHECK(message.at("content").get<std::string>().size() > 0);
+    KV_CHECK(message.at("reasoning_content").get<std::string>().size() > 0);
+    KV_CHECK(message.at("content") != message.at("reasoning_content"));
+    KV_CHECK_EQ(f.get(id).at("messages"), std::vector<Json>({user("What is two plus two?"), message}));
+    KV_CHECK_EQ(r.at("etag"), Json(etag_of({user("What is two plus two?"), message})));
+    const Json r2 = f.turn(id, "And plus three?", 40);
+    KV_CHECK_EQ(r2.at("diagnostics").at("state_source"), Json("reused"));   // the reply with its thinking stays in the conversation
+    KV_CHECK_EQ(r2.at("etag"), Json(etag_of({user("What is two plus two?"), message, user("And plus three?"), r2.at("message")})));
+
+    // A reply of a single word has no thinking to report: the member is left out, not sent empty.
+    const std::string one = f.put();
+    const Json r3 = f.turn(one, "One word.", 6);
+    KV_CHECK_EQ(keys_of(r3.at("message")), std::vector<std::string>({"content", "role"}));
+    KV_CHECK_EQ(f.get(one).at("etag"), Json(etag_of({user("One word."), r3.at("message")})));
+
+    // Without channels a reply never has the member.
+    Fixture plain;
+    const Json p = plain.turn(plain.put(), "hello", 40);
+    KV_CHECK_EQ(keys_of(p.at("message")), std::vector<std::string>({"content", "role"}));
+
+    // A client may send an assistant message with its reasoning: stored and hashed like any other member.
+    Fixture g(4096, true, EvictPolicy::lru, 65536, false, true);
+    const std::string gid = g.put();
+    const Json thought = Json::parse(R"({"role":"assistant","content":"Four.","reasoning_content":"Two and two make four."})");
+    const Json asked = user("Times ten?");
+    const Json r4 = g.cont(gid, {thought, asked}, empty_etag(), 40);
+    KV_CHECK_EQ(r4.at("etag"), Json(etag_of({thought, asked, r4.at("message")})));
+    KV_CHECK_EQ(g.get(gid).at("messages").at(0), thought);
+}
+
+KV_TEST(service_canonical_state) {
+    // --canonical-state on: every turn continues from a restored state, so a turn does not depend on
+    // where the state was before it. The record is the same as without the option.
+    Fixture f(4096, true, EvictPolicy::lru, 65536, false, false, true);
+    Fixture reference;
+    const std::string id = f.put();
+    const std::string ref = reference.put();
+    // The first turn of a new session has no state to restore: it is "reused" as everywhere else.
+    const char * texts[] = {"one", "two", "three"};
+    const char * expected[] = {"reused", "moved", "moved"};
+    for (size_t i = 0; i < 3; i++) {
+        const Json r = f.turn(id, texts[i]);
+        KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json(expected[i]));
+        KV_CHECK_EQ(std::make_pair(r.at("diagnostics").at("grown"), r.at("diagnostics").at("grow_by_copy")), std::make_pair(Json(false), Json(false)));
+        reference.turn(ref, texts[i]);
+    }
+    KV_CHECK_EQ(f.get(id).at("etag"), reference.get(ref).at("etag"));
+    KV_CHECK_EQ(f.get(id).at("n_tokens"), reference.get(ref).at("n_tokens"));
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
+    // parked sessions are restored as everywhere else
+    f.patch(id, Tier::memory);
+    KV_CHECK_EQ(f.turn(id, "four").at("diagnostics").at("state_source"), Json("moved"));
+    // growth still works: by copy from the old context into the larger one
+    Fixture g(4096, true, EvictPolicy::lru, 65536, false, false, true);
+    const std::string gid = g.put(1024);
+    g.turn(gid, "short", 16);
+    const Json big = g.cont(gid, {user(std::string(900, 'x'))}, text_of(g.get(gid).at("etag")), 256);
+    KV_CHECK_EQ(big.at("context_tokens"), Json(2048));
+    KV_CHECK_EQ(std::make_pair(big.at("diagnostics").at("grown"), big.at("diagnostics").at("grow_by_copy")), std::make_pair(Json(true), Json(true)));
+    KV_CHECK_EQ(big.at("diagnostics").at("state_source"), Json("moved"));
+    // with moves off there is nothing to restore: the option has no effect
+    Fixture h(4096, false, EvictPolicy::lru, 65536, false, false, true);
+    const std::string hid = h.put();
+    h.turn(hid, "one");
+    KV_CHECK_EQ(h.turn(hid, "two").at("diagnostics").at("state_source"), Json("reused"));
 }
 
 KV_TEST(service_fallback_when_the_reply_is_not_found) {

@@ -19,10 +19,14 @@ using Token = int32_t;
 using ContextId = uint64_t;   // 0 = no context
 
 struct Generation {
-    std::vector<Token> tokens;   // exactly the tokens that make up `text`
-    std::string text;
+    std::vector<Token> tokens;   // the tokens the model sampled, in order
+    std::string text;            // what they decode to, the model's markers included
+    std::string content;         // the reply
+    std::string reasoning;       // the model's thinking before the reply, if it wrote any
     bool stopped_at_limit = false;   // true: max_tokens reached, false: end-of-generation token
     size_t held = 0;                 // tokens the context holds when the call returns
+    double feed_ms = 0;              // time spent processing `new_tokens` (prompt processing)
+    double generate_ms = 0;          // time spent sampling after that
 };
 
 // Why create_context() failed.

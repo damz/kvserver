@@ -6,6 +6,13 @@
 #   tests/run-gpu.sh main      stages (a) to (f): one server with micro-batch 64, restarted once for (d)
 #   tests/run-gpu.sh sweep     prompt processing at micro-batch 256 and 512, one server each
 #   tests/run-gpu.sh all       smoke, main, sweep, in this order
+#   tests/run-gpu.sh diag2     the A/B test again: with the question of stage (b) of the first full run, at micro-batch 16,
+#                              with --canonical-state on (both questions); one real turn for the channel parsing;
+#                              prompt processing at micro-batch 16; then the full main stage
+#   tests/run-gpu.sh diag      the A/B test of the after-move differences (tests/gpu_test.py, stage ab):
+#                              a never-moved session against one moved through memory and one through disk,
+#                              below the sliding window first, then at micro-batches 64 / 256 / 512, then
+#                              with --state-moves off; then one clean prompt-processing measurement at 64 and 256
 #
 # Each stage leaves its audit trail in results/raw/kv-server/ (kv-<stage>.log/.out/.err/.mon.csv, written
 # by bench/gpu-run.sh) and its measurements in results/raw/kv-server/stage2-<stage>.json (written by
@@ -39,10 +46,31 @@ case "$STAGE" in
   smoke) run kv-smoke python3 tests/gpu_test.py smoke ;;
   main)  run kv-main  python3 tests/gpu_test.py main ;;
   sweep) run kv-sweep python3 tests/gpu_test.py sweep ;;
+  diag)
+    H="--debug-feed on --debug-verify-state on"
+    KV_AB_CHARS=2000 KV_AB_TAG=short-64  KV_SERVER_FLAGS="$H --ubatch 64"                run kv-ab-short-64  python3 tests/gpu_test.py ab
+    KV_AB_CHARS=6000 KV_AB_TAG=long-64   KV_SERVER_FLAGS="$H --ubatch 64"                run kv-ab-long-64   python3 tests/gpu_test.py ab
+    KV_AB_CHARS=6000 KV_AB_TAG=long-256  KV_SERVER_FLAGS="$H --ubatch 256"               run kv-ab-long-256  python3 tests/gpu_test.py ab
+    KV_AB_CHARS=6000 KV_AB_TAG=long-512  KV_SERVER_FLAGS="$H --ubatch 512"               run kv-ab-long-512  python3 tests/gpu_test.py ab
+    KV_AB_CHARS=6000 KV_AB_TAG=movesoff  KV_SERVER_FLAGS="$H --ubatch 64 --state-moves off" run kv-ab-movesoff python3 tests/gpu_test.py ab
+    KV_SPEED_TAG=64  KV_SERVER_FLAGS="--debug-feed on --ubatch 64"  run kv-speed-64  python3 tests/gpu_test.py speed
+    KV_SPEED_TAG=256 KV_SERVER_FLAGS="--debug-feed on --ubatch 256" run kv-speed-256 python3 tests/gpu_test.py speed
+    ;;
+  diag2)
+    H="--debug-feed on --debug-verify-state on"
+    OLDQ="Summarize the passage above in one sentence."
+    KV_AB_CHARS=6000 KV_AB_TAG=oldq-64 KV_AB_QUESTION="$OLDQ" KV_SERVER_FLAGS="$H --ubatch 64" run kv-ab-oldq-64 python3 tests/gpu_test.py ab
+    KV_AB_CHARS=6000 KV_AB_TAG=long-16 KV_SERVER_FLAGS="$H --ubatch 16" run kv-ab-long-16 python3 tests/gpu_test.py ab
+    KV_AB_CHARS=6000 KV_AB_TAG=canon-64 KV_SERVER_FLAGS="$H --ubatch 64 --canonical-state on" run kv-ab-canon-64 python3 tests/gpu_test.py ab
+    KV_AB_CHARS=6000 KV_AB_TAG=canon-oldq KV_AB_QUESTION="$OLDQ" KV_SERVER_FLAGS="$H --ubatch 64 --canonical-state on" run kv-ab-canon-oldq python3 tests/gpu_test.py ab
+    KV_CHANNELS_TOKENS=512 KV_SERVER_FLAGS="--debug-feed on" run kv-channels python3 tests/gpu_test.py channels
+    KV_SPEED_TAG=16 KV_SERVER_FLAGS="--debug-feed on --ubatch 16" run kv-speed-16 python3 tests/gpu_test.py speed
+    run kv-main python3 tests/gpu_test.py main
+    ;;
   all)
     run kv-smoke python3 tests/gpu_test.py smoke
     run kv-main  python3 tests/gpu_test.py main
     run kv-sweep python3 tests/gpu_test.py sweep
     ;;
-  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|all]" >&2; exit 2 ;;
+  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|all]" >&2; exit 2 ;;
 esac

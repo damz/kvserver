@@ -413,6 +413,41 @@ bool utf8_valid(std::string_view text) {
     return true;
 }
 
+// FNV-1a over the (token, position) pairs of an evaluation, for the evaluation log
+uint64_t feed_digest(const int32_t * tokens, size_t n, int64_t pos0) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) {
+        for (const uint64_t v : {uint64_t(uint32_t(tokens[i])), uint64_t(int64_t(pos0 + int64_t(i)))}) {
+            h = (h ^ (v & 0xFF)) * 1099511628211ull;
+            h = (h ^ ((v >> 8) & 0xFF)) * 1099511628211ull;
+            h = (h ^ ((v >> 16) & 0xFF)) * 1099511628211ull;
+            h = (h ^ ((v >> 24) & 0xFF)) * 1099511628211ull;
+            h = (h ^ ((v >> 32) & 0xFF)) * 1099511628211ull;
+        }
+    }
+    return h;
+}
+
+// "token@position" for every token when there are few, otherwise the first eight, the last four and the digest
+std::string feed_list(const int32_t * tokens, size_t n, int64_t pos0) {
+    std::string out;
+    const auto one = [&](size_t i) { out += (out.empty() ? "" : " ") + std::to_string(tokens[i]) + "@" + std::to_string(pos0 + int64_t(i)); };
+    if (n <= 64) {
+        for (size_t i = 0; i < n; i++) {
+            one(i);
+        }
+        return out;
+    }
+    for (size_t i = 0; i < 8; i++) {
+        one(i);
+    }
+    out += " ...";
+    for (size_t i = n - 4; i < n; i++) {
+        one(i);
+    }
+    return out + " digest=" + std::to_string(feed_digest(tokens, n, pos0));
+}
+
 // ---- time and ids ----------------------------------------------------------------------------
 
 std::string now_rfc3339() {

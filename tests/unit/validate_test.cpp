@@ -218,6 +218,8 @@ KV_TEST(validation_continuation_rejects) {
         // role-specific members
         {R"({"messages":[{"role":"user","content":"x","tool_calls":[]}]})", "messages[0].tool_calls", "role_field"},
         {R"({"messages":[{"role":"user","content":"x","tool_call_id":"c"}]})", "messages[0].tool_call_id", "role_field"},
+        {R"({"messages":[{"role":"user","content":"x","reasoning_content":"why"}]})", "messages[0].reasoning_content", "role_field"},
+        {R"({"messages":[{"role":"assistant","content":"x","reasoning_content":5}]})", "messages[0].reasoning_content", "type"},
         // tool calls
         {R"({"messages":[{"role":"assistant","content":null,"tool_calls":{}}]})", "messages[0].tool_calls", "type"},
         {R"({"messages":[{"role":"assistant","content":null,"tool_calls":[1]}]})", "messages[0].tool_calls[0]", "type"},
@@ -289,6 +291,12 @@ KV_TEST(validation_limits_and_issue_cap) {
 }
 
 KV_TEST(message_view_of_stored_message) {
+    // a stored reply carries its thinking
+    {
+        const Message with = message_view(parse(R"({"role":"assistant","content":"Four.","reasoning_content":"Two and two."})"));
+        KV_CHECK(with.reasoning == std::optional<std::string>("Two and two."));
+        KV_CHECK(!message_view(parse(R"({"role":"assistant","content":"Four."})")).reasoning.has_value());
+    }
     const Message m = message_view(parse(R"({"role":"assistant","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"name":"n"})"));
     KV_CHECK(m.role == Role::assistant);
     KV_CHECK_EQ(m.text, std::string("ab"));

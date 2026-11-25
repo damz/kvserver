@@ -317,7 +317,8 @@ def scenario_openapi(c):
             return
         if isinstance(value, dict):
             if schema.get("additionalProperties") is False:
-                check_eq(sorted(value.keys()), sorted(schema.get("properties", {}).keys()), what + ": exactly the documented fields")
+                # no field beyond the documented ones; optional members (a reply's reasoning_content) may be absent
+                check(set(value.keys()) <= set(schema.get("properties", {}).keys()), what + ": only documented fields: %s" % sorted(value.keys()))
             check(set(schema.get("required", [])) <= set(value.keys()), what + ": all required fields are present")
             if depth < 4:
                 for key, sub_schema in schema.get("properties", {}).items():
@@ -347,6 +348,48 @@ def scenario_openapi(c):
     # the routes and their documented status codes
     check_eq(sorted(doc["paths"].keys()), ["/sessions", "/sessions/{id}", "/sessions/{id}/continuation"], "the paths")
     check_eq(sorted(doc["paths"]["/sessions/{id}/continuation"]["post"]["responses"].keys()), ["200", "default"], "continuation responses")
+
+
+def scenario_channels(c):
+    """A server with --fake-channels on: the reply comes with its thinking in reasoning_content, and the
+    etag covers the message exactly as it is stored."""
+    print("channels: the reply and its thinking")
+    sid = c.put_session().json["id"]
+    first = user("What is two plus two?")
+    r = c.cont(sid, [first], EMPTY_ETAG, 40)
+    check_eq(r.status, 200, "a turn on a server that reports thinking")
+    message = r.json["message"]
+    check_eq(sorted(message.keys()), ["content", "reasoning_content", "role"], "the reply has role, content and reasoning_content")
+    check(message["content"] and message["reasoning_content"] and message["content"] != message["reasoning_content"],
+          "the answer and the thinking are both there and differ")
+    check_eq(r.json["etag"], etag_of([first, message]), "the etag covers the message as it is stored")
+    check_eq(c.get(sid).json["messages"], [first, message], "GET returns it as it was stored")
+    second = user("Times ten?")
+    r2 = c.cont(sid, [second], r.json["etag"], 40)
+    check_eq(r2.status, 200, "the next turn continues from the state")
+    check_eq(r2.json["diagnostics"]["state_source"], "reused", "... which is reused")
+    check_eq(r2.json["etag"], etag_of([first, message, second, r2.json["message"]]), "the chain goes on")
+    r3 = c.cont(sid, [user("One word only.")], r2.json["etag"], 6)
+    check_eq(sorted(r3.json["message"].keys()), ["content", "role"], "a reply without thinking has no reasoning_content member")
+    # a client may send an assistant message with its reasoning
+    thought = {"role": "assistant", "content": "Four.", "reasoning_content": "Two and two make four."}
+    other = c.put_session().json["id"]
+    r4 = c.cont(other, [thought, user("Times ten?")], EMPTY_ETAG, 40)
+    check_eq(c.get(other).json["messages"][0], thought, "stored as it was sent")
+    check_eq(r4.json["etag"], etag_of([thought, user("Times ten?"), r4.json["message"]]), "and hashed as it was sent")
+    # the member is a string, on assistant messages
+    for body, field, code in [
+        ({"messages": [{"role": "assistant", "content": "x", "reasoning_content": 5}]}, "messages[0].reasoning_content", "type"),
+        ({"messages": [{"role": "user", "content": "x", "reasoning_content": "why"}]}, "messages[0].reasoning_content", "role_field"),
+    ]:
+        r5 = c.call("POST", "/sessions/%s/continuation" % other, dict(body, etag=r4.json["etag"]))
+        e = is_error(r5, 422, "validation_failed")
+        check((field, code) in [(d.get("field"), d.get("code")) for d in e.get("details", [])], "422 detail %s/%s" % (field, code))
+    # the document describes it
+    doc = json.load(open(os.path.join(ROOT, "openapi.json"), encoding="utf-8"))
+    check("reasoning_content" in doc["components"]["schemas"]["Message"]["properties"], "openapi: Message has reasoning_content")
+    check("reasoning_content" in doc["components"]["schemas"]["ContinuationResponse"]["properties"]["message"]["properties"],
+          "openapi: the reply has reasoning_content")
 
 
 def scenario_single_instance():
@@ -922,6 +965,8 @@ def main():
 
     if wants("single"):
         scenario_single_instance()
+    if wants("channels"):
+        scenario_channels(start("channels", "--fake-channels", "on"))
     if wants("restart"):
         scenario_restart(start("restart"))
     if wants("never"):

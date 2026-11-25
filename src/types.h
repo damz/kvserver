@@ -40,6 +40,7 @@ struct Message {
     std::string text;   // the string content, or the text parts joined in order; empty when null
     std::optional<std::vector<ToolCall>> tool_calls;
     std::optional<std::string> tool_call_id;
+    std::optional<std::string> reasoning;   // "reasoning_content": the thinking a reply came with
 };
 
 struct GenParams {

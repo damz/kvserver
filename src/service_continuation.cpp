@@ -24,16 +24,23 @@ bool starts_with(const std::vector<Token> & longer, const std::vector<Token> & p
 // stored tokens when a state was reused or restored ("reused" / "moved") and is empty when
 // everything has to be fed again ("reprefilled"). The caller holds engine_mutex_ and the session's
 // unique lock.
+//
+// A live context and a restored one do not compute exactly the same above the sliding window: the
+// live one keeps masked cells of the window that a saved state does not contain, and the attention
+// kernel sums a different number of rows. With --canonical-state on a session that is already live is
+// treated like a parked one on every turn: its state is copied into a fresh context, so a turn never
+// depends on where the state was before.
 StateSource Service::seat(Session & s, uint32_t capacity, std::vector<std::string> & evicted, bool & grown, bool & grow_by_copy) {
     const size_t n = s.data.held;   // what a restored state has to hold
     const ContextId old = s.ctx;
-    if (old && engine_.context_capacity(old) >= capacity) {
+    const bool canonical = cfg_.canonical_state && cfg_.state_moves && old != 0 && n > 0;
+    if (old && !canonical && engine_.context_capacity(old) >= capacity) {
         return StateSource::reused;
     }
-    grown = old != 0;
+    grown = old != 0 && engine_.context_capacity(old) < capacity;
 
-    // Growth by copy: the old and the new context exist together for a moment. Without room for
-    // both, the state is rebuilt in the new context instead.
+    // A new context that receives a copy of the state of the old one: growth, or the canonical round
+    // trip. Without room for both contexts the state is rebuilt in the new context instead.
     if (old && cfg_.state_moves && n > 0) {
         ContextId fresh = 0;
         try {
@@ -52,10 +59,10 @@ StateSource Service::seat(Session & s, uint32_t capacity, std::vector<std::strin
             s.ctx = fresh;
             guard.keep = true;
             if (ok) {
-                grow_by_copy = true;
+                grow_by_copy = grown;
                 return StateSource::moved;
             }
-            log_line("session " + s.data.id + ": the state copied into the larger context does not validate (" + why +
+            log_line("session " + s.data.id + ": the state copied into a new context does not validate (" + why +
                      "); the tokens are prefetched again");
             return StateSource::reprefilled;
         }
@@ -184,11 +191,12 @@ Json Service::continuation(const std::string & id, const ContinuationRequest & r
             source = StateSource::reprefilled;
             engine_.prefill(s->ctx, rendered);
         }
-        t_prefill = ms_since(t0);
 
-        // 5. Generate.
+        // 5. Generate. The engine separates the processing of the new tokens from the sampling, so that
+        //    `prefill` is the time at which the prompt was processed, wherever that happened.
         const Generation gen = engine_.continue_generation(s->ctx, delta, request.gen);
         t_generate = ms_since(t0);
+        t_prefill = t_generate - gen.generate_ms;
 
         // 6. The token stream of the session is the stream of its context plus the pending token: the
         //    prompt and everything the model sampled, up to the last one, which is not fed yet.
@@ -197,6 +205,13 @@ Json Service::continuation(const std::string & id, const ContinuationRequest & r
         if (gen.held > stream.size() || gen.held + 1 < stream.size()) {
             throw std::runtime_error("the engine holds " + std::to_string(gen.held) + " tokens for a stream of " +
                                      std::to_string(stream.size()));
+        }
+
+        // 6b. The reply as it is stored and returned: the model's thinking, when it wrote any, is kept
+        //     apart from the answer. The etag covers this message.
+        Json reply_json{{"role", "assistant"}, {"content", gen.content}};
+        if (!gen.reasoning.empty()) {
+            reply_json["reasoning_content"] = gen.reasoning;
         }
 
         // 7. Commit: the record first, then the session.
@@ -210,7 +225,6 @@ Json Service::continuation(const std::string & id, const ContinuationRequest & r
                 hash.append(m.raw);
                 next_data.messages.push_back(m.raw);
             }
-            const Json reply_json{{"role", "assistant"}, {"content", gen.text}};
             hash.append(reply_json);
             next_data.messages.push_back(reply_json);
             next_data.hash_state = hash.state();
@@ -254,7 +268,7 @@ Json Service::continuation(const std::string & id, const ContinuationRequest & r
                                {"stop_reason", gen.stopped_at_limit ? "length" : "stop"},
                                {"timings_ms", Json{{"seat", t_seat}, {"prefill", t_prefill}, {"generate", t_generate}, {"total", ms_since(t0)}}}};
         return Json{{"etag", etag},
-                     {"message", Json{{"role", "assistant"}, {"content", gen.text}}},
+                     {"message", reply_json},
                      {"usage", usage},
                      {"context_tokens", new_capacity},
                      {"diagnostics", diagnostics}};

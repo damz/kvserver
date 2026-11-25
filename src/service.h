@@ -31,6 +31,10 @@ enum class EvictPolicy { lru, never };
 struct ServiceConfig {
     bool state_moves = true;              // --state-moves on|off
     EvictPolicy evict = EvictPolicy::lru; // --evict lru|never
+    // --canonical-state on: every turn continues from a restored state, so what a turn computes does not
+    // depend on where the state was before (a live context and a restored one differ slightly in the
+    // numerics above the sliding window). Costs one state copy per turn.
+    bool canonical_state = false;
     Limits limits;
 };
 

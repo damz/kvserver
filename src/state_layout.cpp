@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <utility>
 
 namespace kv {
 
@@ -44,6 +46,7 @@ public:
 
     bool failed() const { return !error_.empty(); }
     size_t left() const { return n_ - i_; }
+    size_t i() const { return i_; }
 
 private:
     const uint8_t * p_;
@@ -53,7 +56,7 @@ private:
 };
 
 // layer rows: per layer a type and a row size, then cell_count rows
-void skip_layer_rows(Cursor & c, uint32_t n_layer, uint32_t cell_count) {
+void skip_layer_rows(Cursor & c, uint32_t n_layer, uint32_t cell_count, std::vector<LayerRows> & out) {
     for (uint32_t l = 0; l < n_layer && !c.failed(); l++) {
         c.get<int32_t>("tensor type");
         const uint64_t row = c.get<uint64_t>("row size");
@@ -61,7 +64,9 @@ void skip_layer_rows(Cursor & c, uint32_t n_layer, uint32_t cell_count) {
             c.fail("implausible row size");
             return;
         }
+        const size_t offset = c.i();
         c.skip(uint64_t(cell_count) * row, "tensor rows");
+        out.push_back(LayerRows{offset, row});
     }
 }
 
@@ -110,8 +115,8 @@ void parse_kv(Cursor & c, int32_t seq_id, std::vector<KvStreamLayout> & streams)
             c.fail("implausible number of layers");
             return;
         }
-        skip_layer_rows(c, n_layer, stream.cell_count);   // keys
-        skip_layer_rows(c, n_layer, stream.cell_count);   // values
+        skip_layer_rows(c, n_layer, stream.cell_count, stream.keys);
+        skip_layer_rows(c, n_layer, stream.cell_count, stream.values);
         streams.push_back(std::move(stream));
     }
 }
@@ -150,8 +155,8 @@ void parse_recurrent(Cursor & c, RecurrentLayout & rec) {
         c.fail("implausible number of layers");
         return;
     }
-    skip_layer_rows(c, rec.n_layer, rec.cell_count);   // r
-    skip_layer_rows(c, rec.n_layer, rec.cell_count);   // s
+    skip_layer_rows(c, rec.n_layer, rec.cell_count, rec.r);
+    skip_layer_rows(c, rec.n_layer, rec.cell_count, rec.s);
 }
 
 // the cells are exactly the consecutive positions from `first` to `last`
@@ -246,6 +251,88 @@ bool state_holds_tokens(const StateLayout & layout, size_t n_tokens, std::string
         }
     }
     return true;
+}
+
+
+namespace {
+
+// one row of one layer tensor of each state: byte-identical?
+bool same_row(const LayerRows & layer, uint32_t i, const LayerRows & other, uint32_t j, std::span<const uint8_t> x_bytes,
+              std::span<const uint8_t> y_bytes) {
+    const size_t bytes = size_t(layer.row);
+    const size_t x0 = layer.offset + size_t(i) * bytes;
+    const size_t y0 = other.offset + size_t(j) * bytes;
+    return layer.row == other.row && x0 + bytes <= x_bytes.size() && y0 + bytes <= y_bytes.size() &&
+           std::memcmp(x_bytes.data() + x0, y_bytes.data() + y0, bytes) == 0;
+}
+
+}   // namespace
+
+StateComparison compare_state_data(const StateLayout & a, std::span<const uint8_t> a_bytes, const StateLayout & b,
+                                   std::span<const uint8_t> b_bytes, size_t & cells_differing) {
+    cells_differing = 0;
+    bool same_order = true;
+    const auto section = [&](const std::vector<KvStreamLayout> & sa, const std::vector<KvStreamLayout> & sb) {
+        for (size_t s = 0; s < std::max(sa.size(), sb.size()); s++) {
+            if (s >= sa.size() || s >= sb.size()) {
+                cells_differing++;
+                same_order = false;
+                continue;
+            }
+            const KvStreamLayout & x = sa[s];
+            const KvStreamLayout & y = sb[s];
+            if (x.cell_count != y.cell_count || x.keys.size() != y.keys.size() || x.values.size() != y.values.size()) {
+                cells_differing += std::max(x.cell_count, y.cell_count);
+                same_order = false;
+                continue;
+            }
+            std::map<int32_t, uint32_t> index;   // position -> cell of y
+            for (uint32_t j = 0; j < y.cell_count; j++) {
+                index[y.pos[j]] = j;
+            }
+            for (uint32_t i = 0; i < x.cell_count; i++) {
+                const auto it = index.find(x.pos[i]);
+                if (it == index.end()) {
+                    cells_differing++;
+                    same_order = false;
+                    continue;
+                }
+                const uint32_t j = it->second;
+                same_order = same_order && j == i;
+                bool same = true;
+                for (size_t l = 0; same && l < x.keys.size(); l++) {
+                    same = same_row(x.keys[l], i, y.keys[l], j, a_bytes, b_bytes) &&
+                           same_row(x.values[l], i, y.values[l], j, a_bytes, b_bytes);
+                }
+                if (!same) {
+                    cells_differing++;
+                }
+            }
+        }
+    };
+    section(a.full, b.full);
+    section(a.window, b.window);
+
+    const RecurrentLayout & x = a.recurrent;
+    const RecurrentLayout & y = b.recurrent;
+    if (x.cell_count != y.cell_count || x.pos != y.pos || x.r.size() != y.r.size() || x.s.size() != y.s.size()) {
+        cells_differing += std::max(x.cell_count, y.cell_count);
+        same_order = false;
+    } else {
+        for (uint32_t i = 0; i < x.cell_count; i++) {
+            bool same = true;
+            for (size_t l = 0; same && l < x.r.size(); l++) {
+                same = same_row(x.r[l], i, y.r[l], i, a_bytes, b_bytes) && same_row(x.s[l], i, y.s[l], i, a_bytes, b_bytes);
+            }
+            if (!same) {
+                cells_differing++;
+            }
+        }
+    }
+    if (cells_differing > 0) {
+        return StateComparison::different;
+    }
+    return same_order ? StateComparison::identical : StateComparison::same_data_other_order;
 }
 
 }   // namespace kv

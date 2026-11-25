@@ -13,6 +13,9 @@ struct FakeEngineConfig {
     size_t bytes_per_token = size_t(128) << 10;   // extra cost per token of capacity
     uint32_t max_context_tokens = 65536;
     bool corrupt_states = false;                  // test hook: saved states claim one token too many
+    bool debug_feed = false;                      // the same test hooks as the real engine
+    bool verify_state = false;
+    bool channels = false;                       // the first half of every reply is reported as thinking
 };
 
 class FakeEngine : public Engine {

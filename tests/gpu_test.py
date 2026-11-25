@@ -19,6 +19,7 @@ KV_FAKE=1 runs the same script against the fake engine (no GPU): a dry run of th
 import array
 import json
 import os
+import re
 import sys
 import time
 
@@ -48,6 +49,7 @@ records = []        # one per turn
 transitions = []    # one per tier change asked for through PATCH
 logit_rows = []     # one per pair of generation calls compared
 sweep = []
+ab = []             # one entry per configuration of the A/B test
 calls = {"next": 1}  # generation calls are numbered by the server; the counter restarts with the server
 call_of = {}
 passage = open(TEXT, encoding="utf-8").read()
@@ -57,10 +59,24 @@ def long_text():
     return passage[:LONG]
 
 
+SERVER_FLAGS = os.environ.get("KV_SERVER_FLAGS", "").split()   # the configuration under test
+
+
+def log_mark(server):
+    return os.path.getsize(server.log)
+
+
+def log_after(server, mark):
+    with open(server.log, encoding="utf-8", errors="replace") as f:
+        f.seek(mark)
+        return f.read()
+
+
 def start(name, *flags):
     os.makedirs(LOGITS, exist_ok=True)
     engine = "fake" if FAKE else "llama"
     extra = [] if FAKE else ["--model", MODEL, "--debug-logits", LOGITS]
+    extra += SERVER_FLAGS
     s = T.Server(name, PORT + 1 + len(servers), *extra, *flags, data=os.path.join(DATA, name), engine=engine)
     s.start()
     servers.append(s)
@@ -127,6 +143,148 @@ def compare_logits(a, b, label):
            "margin": sorted(x, reverse=True)[0] - sorted(x, reverse=True)[1]}
     logit_rows.append(res)
     return res
+
+
+# ---- the A/B test: three sessions with identical messages -----------------------------------------------------------
+EVAL = re.compile(r"eval ctx=(\d+) n_ctx=(\d+) pos_max_before=(-?\d+) state_bytes=(\d+) new_tokens=(\d+): (.*)")
+RESTORE = re.compile(r"restore ctx=(\d+): set (\d+) bytes, read back: (.*); the sequence now holds (\d+) tokens")
+
+
+def first_difference(a, b):
+    k = 0
+    while k < min(len(a), len(b)) and a[k] == b[k]:
+        k += 1
+    return k
+
+
+def stage_ab(c, server, chars, tag, turn1_tokens=32, turn2_tokens=64):
+    """A never moves. Between turn 1 and turn 2, B goes vram -> memory -> vram and C vram -> disk -> vram
+    (with --state-moves off those promotions re-prefill instead). Turn 2 is then an ordinary continuation
+    for all three, so the move itself is what differs. Everything that goes into turn 2 is compared."""
+    print("ab %s: first prompt %d characters, turn 1 %d tokens, turn 2 %d tokens; server flags %s" %
+          (tag, chars, turn1_tokens, turn2_tokens, " ".join(SERVER_FLAGS) or "(defaults)"))
+    print("    second turn: %r" % os.environ.get("KV_AB_QUESTION", "In one sentence: what is the passage about?"))
+    ids = {name: c.put_session(8192).json["id"] for name in "ABC"}
+    first = T.user(passage[:chars])
+    t1 = {name: turn(c, ids[name], first, turn1_tokens, "ab-%s-%s1" % (tag, name)) for name in "ABC"}
+    for name in "BC":
+        T.check_eq(t1[name], t1["A"], "ab %s: turn 1 of %s is identical to A's (no move yet)" % (tag, name))
+    n_after_turn1 = c.get(ids["A"]).json["n_tokens"]
+    kv_after_turn1 = c.get(ids["A"]).json["kv_tokens"]
+    T.check_eq(c.get(ids["B"]).json["n_tokens"], n_after_turn1, "ab %s: B holds the same number of tokens as A" % tag)
+
+    mark = log_mark(server)
+    b_memory = patch(c, ids["B"], "memory", "ab %s: B vram -> memory" % tag)
+    c_disk = patch(c, ids["C"], "disk", "ab %s: C vram -> disk" % tag)
+    T.check_eq(b_memory["state_bytes"], c_disk["state_bytes"], "ab %s: the state of B and of C has the same size" % tag)
+    b_vram = patch(c, ids["B"], "vram", "ab %s: B memory -> vram" % tag)
+    c_vram = patch(c, ids["C"], "vram", "ab %s: C disk -> vram" % tag)
+    restores = log_after(server, mark)
+    mark = log_mark(server)
+
+    second = T.user(os.environ.get("KV_AB_QUESTION", "In one sentence: what is the passage about?"))
+    t2 = {name: turn(c, ids[name], second, turn2_tokens, "ab-%s-%s2" % (tag, name)) for name in "ABC"}
+    lines = [EVAL.search(line) for line in log_after(server, mark).splitlines()]
+    evals = [m.groups() for m in lines if m]
+    reprefills = [line for line in log_after(server, mark).splitlines() if "eval prefill" in line]
+    T.check_eq(len(evals), 3, "ab %s: turn 2 evaluated exactly once per session" % tag)
+    result = {"tag": tag, "chars": chars, "server_flags": list(SERVER_FLAGS), "tokens_after_turn1": n_after_turn1,
+              "kv_tokens_after_turn1": kv_after_turn1, "turn1_tokens": turn1_tokens, "turn2_tokens": turn2_tokens,
+              "evals": [dict(zip(("ctx", "n_ctx", "pos_max_before", "state_bytes", "new_tokens", "tokens"), e)) for e in evals],
+              "reprefill_lines": reprefills, "restore_lines": [RESTORE.search(l).groups() for l in restores.splitlines() if RESTORE.search(l)],
+              "sources": [r["state_source"] for r in records[-3:]], "feed_ms": [r["timings_ms"]["prefill"] - r["timings_ms"]["seat"] for r in records[-3:]],
+              "sessions": {k: v for k, v in ids.items()}}
+    for line in restores.splitlines():
+        if "restore ctx=" in line:
+            print("    " + line.split(" ", 2)[2][:200])
+    if len(evals) == 3:
+        names = "ABC"
+        keys = ("n_ctx", "pos_max_before", "state_bytes", "tokens")
+        result["identical_to_A"] = {name + "." + key: evals[i][1 + j] == evals[0][1 + j] for i, name in enumerate(names) if i for j, key in enumerate(keys)}
+        for i, name in enumerate(names):
+            e = evals[i]
+            shown = e[5] if len(e[5]) < 400 else e[5][:300] + " ..."
+            print("    %s turn 2: n_ctx %s, position count %s, state %s bytes, %s new tokens: %s" % (name, e[1], int(e[2]) + 1, e[3], e[4], shown))
+        for i, name in ((1, "B"), (2, "C")):
+            same = all(result["identical_to_A"][name + "." + key] for key in keys)
+            T.check(same, "ab %s: what is evaluated in turn 2 of %s is identical to A's (tokens, positions, position count, n_ctx, state size)" % (tag, name))
+            res = compare_logits(call_of["ab-%s-A2" % tag], call_of["ab-%s-%s2" % (tag, name)], "ab %s: turn 2, A against %s" % (tag, name))
+            if res:
+                k = first_difference(t2[name], t2["A"])
+                res["text_identical"] = t2[name] == t2["A"]
+                res["first_difference_char"] = k if not res["text_identical"] else None
+                res["generated"] = records[-3 + i]["generated"]
+                result[name] = {"logits": res, "state_source": records[-3 + i]["state_source"]}
+                print("    %s against A: state_source %s, first-token logits max |d| %.4g mean %.4g argmax same %s; reply %s" %
+                      (name, records[-3 + i]["state_source"], res["max_abs"], res["mean_abs"], res["argmax_same"],
+                       "IDENTICAL" if res["text_identical"] else "DIFFERENT from character %d of %d" % (k, len(t2["A"]))))
+    ab.append(result)
+    return result
+
+
+def stage_channels(c, tag):
+    """One real turn: the model's own parser splits what it wrote into the answer and its thinking."""
+    print("channels: one real turn on the model; server flags %s" % (" ".join(SERVER_FLAGS) or "(defaults)"))
+    sid = c.put_session(8192).json["id"]
+    question = T.user("What is the capital of France? Answer with the city name only.")
+    r = c.cont(sid, [question], T.EMPTY_ETAG, int(os.environ.get("KV_CHANNELS_TOKENS", "512")))
+    T.check_eq(r.status, 200, "the turn succeeds: " + r.describe())
+    if r.status != 200:
+        return None
+    message = r.json["message"]
+    T.check_eq(message["role"], "assistant", "the reply is an assistant message")
+    T.check(isinstance(message["content"], str), "content is a string")
+    T.check(set(message.keys()) <= {"role", "content", "reasoning_content"}, "the reply has only role, content and, when there is thinking, reasoning_content")
+    stop = r.json["diagnostics"]["stop_reason"]
+    if stop == "stop":
+        T.check(message["content"] != "", "a reply that ended by itself has an answer")
+    if "reasoning_content" in message:
+        T.check(message["reasoning_content"] != "", "reasoning_content is only there when there is thinking")
+    row = {"tag": tag, "server_flags": list(SERVER_FLAGS), "stop_reason": stop, "usage": r.json["usage"], "message": message,
+           "timings_ms": r.json["diagnostics"]["timings_ms"]}
+    print("    stop_reason %s, %d generated tokens in %.0f ms; reply %d chars, thinking %d chars" %
+          (stop, r.json["usage"]["generation_tokens"], r.json["diagnostics"]["timings_ms"]["generate"], len(message["content"]),
+           len(message.get("reasoning_content", ""))))
+    print("    answer  : %r" % message["content"][:200])
+    print("    thinking: %r" % message.get("reasoning_content", "")[:200])
+    # the reply, with its thinking, is part of the conversation: the next turn reuses the state
+    second = T.user("And which river runs through it? One word.")
+    r2 = c.cont(sid, [second], r.json["etag"], int(os.environ.get("KV_CHANNELS_TOKENS", "512")))
+    T.check_eq(r2.status, 200, "the next turn succeeds: " + r2.describe())
+    if r2.status == 200:
+        d = r2.json["diagnostics"]
+        T.check_eq(d["state_source"], "reused", "the state of the first turn is reused")
+        T.check_eq(d["prefix_mismatch"], False, "the reply was found in the rendering of the conversation")
+        T.check_eq(r2.json["etag"], T.etag_of([question, message, second, r2.json["message"]]), "the etag covers the reply with its thinking")
+        row["second"] = {"diagnostics": d, "message": r2.json["message"], "stop_reason": d["stop_reason"]}
+        print("    second turn: %s, %d of %d prompt tokens cached, stop %s; answer %r" %
+              (d["state_source"], d["cached_tokens"], r2.json["usage"]["prompt_tokens"], d["stop_reason"], r2.json["message"]["content"][:120]))
+    ab.append(row)
+    return row
+
+
+def stage_speed(c, server, tag):
+    """One clean measurement of prompt processing: a session whose first prompt is BIG characters."""
+    print("speed %s: a first prompt of %d characters; server flags %s" % (tag, BIG, " ".join(SERVER_FLAGS) or "(defaults)"))
+    sid = c.put_session(8192).json["id"]
+    text = turn(c, sid, T.user(passage[:BIG]), 8, "speed-" + tag)
+    rec = records[-1]
+    t = rec["timings_ms"]
+    feed_ms = t["prefill"] - t["seat"]
+    row = {"tag": tag, "server_flags": list(SERVER_FLAGS), "ubatch": int(os.environ.get("KV_UBATCH", "64")), "prompt_tokens": rec["prompt_tokens"],
+           "seat_ms": t["seat"], "feed_ms": round(feed_ms, 1), "prompt_tok_s": rec["prompt_tokens"] / (feed_ms / 1000.0) if feed_ms > 0 else None,
+           "generated": rec["generated"], "generate_ms": round(t["generate"] - t["prefill"], 1)}
+    row["decode_tok_s"] = rec["generated"] / (row["generate_ms"] / 1000.0) if row["generate_ms"] > 0 else None
+    for line in log_after(server, 0).splitlines():
+        if "n_ctx 8192 takes" in line:
+            row["context_vram"] = line.split("takes", 1)[1].split(" of VRAM")[0].strip()
+        if " loaded in " in line:
+            row["model_load_ms"] = int(line.split("loaded in", 1)[1].split("ms", 1)[0].strip())
+    sweep.append(row)
+    print("    prompt %d tokens in %.0f ms (%.0f tok/s); %d tokens generated in %.0f ms (%.1f tok/s); context %s; model load %s ms" %
+          (row["prompt_tokens"], feed_ms, row["prompt_tok_s"] or 0, row["generated"], row["generate_ms"], row["decode_tok_s"] or 0,
+           row.get("context_vram", "?"), row.get("model_load_ms", "?")))
+    return row
 
 
 # ---- the stages -----------------------------------------------------------------------------------------------------
@@ -376,13 +534,35 @@ def main():
             rec["prompt_tok_s"] = rec["prompt_tokens"] / (rec["timings_ms"]["prefill"] / 1000.0)
             sweep.insert(0, rec)
 
+    if what == "ab":
+        tag = os.environ.get("KV_AB_TAG", "ab")
+        c, server = start("ab-" + tag)
+        out["ubatch"] = os.environ.get("KV_UBATCH", "64")
+        stage_ab(c, server, int(os.environ.get("KV_AB_CHARS", "6000")), tag, int(os.environ.get("KV_AB_TURN1", "32")),
+                 int(os.environ.get("KV_AB_TURN2", "64")))
+        T.check_eq(server.stop(), 0, "exit code after SIGTERM")
+    if what == "channels":
+        tag = os.environ.get("KV_CHANNELS_TAG", "channels")
+        c, server = start("channels-" + tag)
+        stage_channels(c, tag)
+        T.check_eq(server.stop(), 0, "exit code after SIGTERM")
+    if what == "speed":
+        tag = os.environ.get("KV_SPEED_TAG", "speed")
+        c, server = start("speed-" + tag)
+        stage_speed(c, server, tag)
+        T.check_eq(server.stop(), 0, "exit code after SIGTERM")
+
     out["turns"] = records
     out["transitions"] = transitions
     out["logits"] = logit_rows
+    out["ab"] = ab
     out["sweep"] = sweep
     out["checks"] = T.checks
     out["failures"] = list(T.failures)
-    path = os.path.join(RESULTS, "stage2-%s%s.json" % (what, "-fake" if FAKE else ""))
+    # one file per configuration: ab, speed and channels carry their tag
+    tagged = {"ab": os.environ.get("KV_AB_TAG", "ab"), "speed": os.environ.get("KV_SPEED_TAG", "speed"),
+              "channels": os.environ.get("KV_CHANNELS_TAG", "channels")}
+    path = os.path.join(RESULTS, "stage2-%s%s%s.json" % (what, "-" + tagged[what] if what in tagged else "", "-fake" if FAKE else ""))
     with open(path, "w") as f:
         json.dump(out, f, indent=1)
     print("%d checks, %d failed; results in %s" % (T.checks, len(T.failures), path))

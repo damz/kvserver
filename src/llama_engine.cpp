@@ -19,6 +19,7 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -150,13 +151,18 @@ private:
 
     Ctx & at(ContextId ctx);
     void feed(llama_context * ll, llama_batch_ext * batch, const Token * tokens, size_t n, llama_pos pos0);
-    // The prompt in parts (template text, request text), as the template engine returns it.
-    std::vector<common_chat_prompt_part> parts(const std::vector<Message> & messages, bool with_generation_prompt) const;
+    // The model's template, applied to the conversation. The result carries the prompt in parts (template
+    // text and request text), the parser for the model's output and the delimiters between messages.
+    common_chat_params apply(const std::vector<Message> & messages, bool with_generation_prompt) const;
+    // Keeps what a generation call needs to split the model's output: the parser of the prompt applied last.
+    void keep_parser(common_chat_params & applied);
     // Tokenizes the parts from `first` on: template text may contain special tokens, request text may not.
     std::vector<Token> tokenize_parts(const std::vector<common_chat_prompt_part> & rendered, size_t first) const;
-    std::vector<Token> render(const std::vector<Message> & messages, bool with_generation_prompt) const;
+    std::vector<Token> render(const std::vector<Message> & messages, bool with_generation_prompt);
+    // The model's own parser splits what it wrote into the reply (first) and its thinking (second).
+    std::pair<std::string, std::string> split_reply(const std::string & raw) const;
     std::vector<Token> tokenize(std::string_view text, bool add_special, bool parse_special) const;
-    std::string piece(llama_token token) const;
+    std::string piece(llama_token token, bool special) const;
     std::vector<size_t> free_per_device() const;
     void learn(const std::vector<size_t> & cost, uint32_t n_ctx);
     void check_state_layout();
@@ -165,6 +171,9 @@ private:
     std::vector<float> tensor_split_;
     ModelPtr model_;
     common_chat_templates_ptr templates_;
+    common_peg_arena parser_;                 // the parser of the model's output, from the prompt applied last
+    common_chat_format format_ = COMMON_CHAT_FORMAT_CONTENT_ONLY;
+    std::string generation_prompt_;
     const llama_vocab * vocab_ = nullptr;
     std::string tag_;
     int32_t n_vocab_ = 0;
@@ -417,6 +426,10 @@ void LlamaEngine::prefill(ContextId ctx, const std::vector<Token> & tokens) {
         throw EngineException(EngineError::engine, "llama: the prompt does not fit into the context");
     }
     llama_memory_clear(llama_get_memory(c.ll.get()), true);
+    if (cfg_.debug_feed) {
+        log_line("eval prefill ctx=" + std::to_string(ctx) + " n_ctx=" + std::to_string(c.n_ctx) + " tokens=" + std::to_string(tokens.size()) +
+                 " from position 0: " + feed_list(tokens.data(), tokens.size(), 0));
+    }
     if (!tokens.empty()) {
         feed(c.ll.get(), c.batch.get(), tokens.data(), tokens.size(), 0);
     }
@@ -454,6 +467,33 @@ bool LlamaEngine::load_state(ContextId ctx, const std::vector<uint8_t> & state, 
         why = "llama.cpp read " + std::to_string(read) + " of " + std::to_string(state.size()) + " bytes";
         return false;
     }
+    if (cfg_.verify_state) {
+        // test hook: what the context holds now must be what was set into it
+        std::string verdict;
+        try {
+            const std::vector<uint8_t> back = save_state(ctx);
+            if (back.size() == state.size() && std::memcmp(back.data(), state.data(), state.size()) == 0) {
+                verdict = "byte-identical";
+            } else {
+                verdict = "NOT byte-identical";
+                const StateLayout a = parse_state_layout(state);
+                const StateLayout b = parse_state_layout(back);
+                if (a.ok && b.ok) {
+                    size_t differing = 0;
+                    const StateComparison cmp = compare_state_data(a, state, b, back, differing);
+                    verdict += cmp == StateComparison::identical ? "; by position: the same cells in the same order, the same data"
+                                 : cmp == StateComparison::same_data_other_order ? "; by position: the same data, another cell order"
+                                                                                  : "; by position: DIFFERENT in " + std::to_string(differing) + " cells";
+                } else {
+                    verdict += "; the read-back does not parse: " + b.error;
+                }
+            }
+        } catch (const std::exception & e) {
+            verdict = std::string("the read-back failed: ") + e.what();
+        }
+        log_line("restore ctx=" + std::to_string(ctx) + ": set " + std::to_string(state.size()) + " bytes, read back: " + verdict +
+                 "; the sequence now holds " + std::to_string(llama_memory_seq_pos_max(llama_get_memory(ll), 0) + 1) + " tokens");
+    }
     return true;
 }
 
@@ -464,18 +504,15 @@ bool LlamaEngine::context_holds(ContextId ctx, size_t n_tokens) {
 
 // ---- rendering ----------------------------------------------------------------------------------------------------
 
-// The model's template, applied to the whole conversation. The engine returns the text in parts: text
-// that came from the template may contain the model's special tokens, text that came from a request
-// may not, whatever a user writes. Each part is tokenized on its own.
-// The model's template, applied to the whole conversation. The template engine returns the prompt in
-// parts: text that came from the template may contain the model's special tokens, text that came from a
-// request may not, whatever a user writes. Each part is tokenized on its own.
-std::vector<common_chat_prompt_part> LlamaEngine::parts(const std::vector<Message> & messages, bool with_generation_prompt) const {
+// The model's template, applied to the conversation. The result carries the prompt in parts (template
+// text and request text), the parser for the model's output and the delimiters between messages.
+common_chat_params LlamaEngine::apply(const std::vector<Message> & messages, bool with_generation_prompt) const {
     common_chat_templates_inputs inputs;
     for (const Message & m : messages) {
         common_chat_msg msg;
         msg.role = name(m.role);
         msg.content = m.text;
+        msg.reasoning_content = m.reasoning.value_or("");
         if (m.name) {
             msg.tool_name = *m.name;
         }
@@ -491,13 +528,24 @@ std::vector<common_chat_prompt_part> LlamaEngine::parts(const std::vector<Messag
     }
     inputs.add_generation_prompt = with_generation_prompt;
     inputs.use_jinja = true;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;   // the parser extracts the thinking blocks of the output
     try {
-        return common_chat_templates_apply(templates_.get(), inputs).prompt.parts;
+        return common_chat_templates_apply(templates_.get(), inputs);
     } catch (const std::exception & e) {
         throw EngineException(EngineError::engine, "the chat template could not be applied: " + std::string(e.what()));
     }
 }
 
+// What a generation call needs to split the output: the parser of the prompt that was applied last.
+void LlamaEngine::keep_parser(common_chat_params & applied) {
+    parser_ = std::move(applied.parser);
+    format_ = applied.format;
+    generation_prompt_ = applied.generation_prompt;
+}
+
+// The template engine returns the prompt in parts: text that came from the template may contain the
+// model's special tokens, text that came from a request may not, whatever a user writes. Each part is
+// tokenized on its own.
 std::vector<Token> LlamaEngine::tokenize_parts(const std::vector<common_chat_prompt_part> & rendered, size_t first) const {
     std::vector<Token> out;
     bool at_start = first == 0;
@@ -513,37 +561,137 @@ std::vector<Token> LlamaEngine::tokenize_parts(const std::vector<common_chat_pro
     return out;
 }
 
-std::vector<Token> LlamaEngine::render(const std::vector<Message> & messages, bool with_generation_prompt) const {
-    return tokenize_parts(parts(messages, with_generation_prompt), 0);
+std::vector<Token> LlamaEngine::render(const std::vector<Message> & messages, bool with_generation_prompt) {
+    common_chat_params applied = apply(messages, with_generation_prompt);
+    keep_parser(applied);
+    return tokenize_parts(applied.prompt.parts, 0);
 }
+
+namespace {
+
+bool has_text(const std::optional<std::string> & text) { return text.has_value() && !text->empty(); }
+
+// where the next message begins in template text that follows a message: the first of the delimiters
+size_t next_message(const std::string & text, const common_chat_msg_delimiters & delimiters) {
+    size_t cut = text.size();
+    for (const common_chat_msg_delimiter & d : delimiters.delimiters) {
+        if (!d.delimiter.empty()) {
+            const size_t at = text.find(d.delimiter);
+            cut = std::min(cut, at);
+        }
+    }
+    return cut;
+}
+
+// The longest prefix of `closing` that `stream` ends with.
+size_t closing_already_emitted(const std::vector<Token> & stream, const std::vector<Token> & closing) {
+    for (size_t len = std::min(stream.size(), closing.size()); len > 0; len--) {
+        if (std::equal(closing.begin(), closing.begin() + std::ptrdiff_t(len), stream.end() - std::ptrdiff_t(len))) {
+            return len;
+        }
+    }
+    return 0;
+}
+
+}   // namespace
 
 std::optional<std::vector<Token>> LlamaEngine::continue_prompt(const std::vector<Message> & messages, size_t last_reply,
                                                                const std::vector<Token> & prefix) {
-    if (last_reply >= messages.size() || messages[last_reply].text.empty()) {
+    if (last_reply >= messages.size()) {
         return std::nullopt;
     }
-    const std::vector<common_chat_prompt_part> rendered = parts(messages, true);
-    // The text of a message is its own part. Walk the messages in step with the request parts and stop
-    // at the reply: everything rendered after it is new, everything before is in `prefix`.
-    size_t next_message = 0;
-    for (size_t i = 0; i < rendered.size(); i++) {
-        if (!rendered[i].is_input) {
+    const Message & reply = messages[last_reply];
+    if (reply.text.empty() && !has_text(reply.reasoning)) {
+        return std::nullopt;
+    }
+    common_chat_params applied = apply(messages, true);
+    keep_parser(applied);
+    const std::vector<common_chat_prompt_part> & parts = applied.prompt.parts;
+
+    // The reply's blocks come after everything the conversation before it renders. A block of the
+    // reply is a request part equal to its thinking or to its text.
+    const std::vector<Message> before(messages.begin(), messages.begin() + std::ptrdiff_t(last_reply));
+    const size_t parts_before = std::count_if(apply(before, false).prompt.parts.begin(), apply(before, false).prompt.parts.end(),
+                                              [](const common_chat_prompt_part & part) { return part.is_input; });
+    size_t request_parts_seen = 0;
+    size_t after = std::numeric_limits<size_t>::max();   // the part after the reply's last block
+    bool thinking_found = false;
+    bool text_found = false;
+    for (size_t i = 0; i < parts.size(); i++) {
+        if (!parts[i].is_input) {
             continue;
         }
-        while (next_message < messages.size() && messages[next_message].text.empty()) {
-            next_message++;   // a message without content contributes no part
-        }
-        if (next_message < messages.size() && messages[next_message].text == rendered[i].text) {
-            if (next_message == last_reply) {
-                std::vector<Token> out = prefix;
-                const std::vector<Token> tail = tokenize_parts(rendered, i + 1);
-                out.insert(out.end(), tail.begin(), tail.end());
-                return out;
-            }
-            next_message++;
+        if (request_parts_seen < parts_before) {
+            request_parts_seen++;
+        } else if (!thinking_found && has_text(reply.reasoning) && parts[i].text == *reply.reasoning) {
+            thinking_found = true;
+            after = i + 1;
+        } else if (!text_found && !reply.text.empty() && parts[i].text == reply.text) {
+            text_found = true;
+            after = i + 1;
+        } else {
+            break;
         }
     }
-    return std::nullopt;   // the template changed or split the text of the reply: the caller renders everything
+    if (after == std::numeric_limits<size_t>::max()) {
+        return std::nullopt;   // the template does not render the reply's text as it is stored
+    }
+
+    // The template text right after the reply's last block, up to the next message, closes the turn:
+    // its end-of-turn markers and, for the last message, the generation prompt.
+    std::string template_text;
+    size_t resume = parts.size();
+    for (size_t i = after; i < parts.size(); i++) {
+        if (parts[i].is_input) {
+            resume = i;
+            break;
+        }
+        template_text += parts[i].text;
+    }
+    const size_t cut = next_message(template_text, applied.message_delimiters);
+    const std::string closing = template_text.substr(0, cut);
+    const std::string rest = template_text.substr(cut);
+
+    std::vector<Token> out = prefix;
+    // The model may have emitted the beginning of that itself before it was cut off at max_tokens:
+    // only what it did not emit is added.
+    const std::vector<Token> closing_tokens = tokenize(closing, false, true);
+    const size_t emitted = closing_already_emitted(out, closing_tokens);
+    out.insert(out.end(), closing_tokens.begin() + std::ptrdiff_t(emitted), closing_tokens.end());
+    if (!rest.empty()) {
+        const std::vector<Token> rest_tokens = tokenize(rest, false, true);
+        out.insert(out.end(), rest_tokens.begin(), rest_tokens.end());
+    }
+    const std::vector<Token> later = tokenize_parts(parts, resume);
+    out.insert(out.end(), later.begin(), later.end());
+    return out;
+}
+
+// What the model wrote, with its markers, is split by the model's own parser (the one llama-server
+// uses) into the reply and its thinking. A reply that was cut off at max_tokens is not a complete
+// output: it is parsed as the partial output it is. Without a parser everything is the reply.
+std::pair<std::string, std::string> LlamaEngine::split_reply(const std::string & raw) const {
+    if (parser_.empty()) {
+        return {raw, std::string()};
+    }
+    common_chat_parser_params params;
+    params.format = format_;
+    params.generation_prompt = common_chat_input(generation_prompt_);
+    for (const bool partial : {false, true}) {
+        try {
+            const common_chat_msg msg = common_chat_peg_parse(parser_, common_chat_input(raw), partial, params);
+            if (msg.empty()) {
+                continue;
+            }
+            const std::string content = msg.content_parts.empty() ? msg.content : msg.render_content();
+            return {content, msg.reasoning_content};
+        } catch (const std::exception &) {
+            if (partial) {
+                return {raw, std::string()};
+            }
+        }
+    }
+    return {raw, std::string()};
 }
 std::vector<Token> LlamaEngine::tokenize(std::string_view text, bool add_special, bool parse_special) const {
     std::vector<Token> out(text.size() + 8);
@@ -559,9 +707,10 @@ std::vector<Token> LlamaEngine::tokenize(std::string_view text, bool add_special
     return out;
 }
 
-std::string LlamaEngine::piece(llama_token token) const {
+// `special`: the model's special tokens are written as their text ("<|content_text|>"), not dropped
+std::string LlamaEngine::piece(llama_token token, bool special) const {
     char buf[512];
-    const int32_t n = llama_token_to_piece(vocab_, token, buf, int32_t(sizeof buf), 0, false);
+    const int32_t n = llama_token_to_piece(vocab_, token, buf, int32_t(sizeof buf), 0, special);
     return n > 0 ? std::string(buf, size_t(n)) : std::string();
 }
 
@@ -575,11 +724,18 @@ Generation LlamaEngine::continue_generation(ContextId ctx, const std::vector<Tok
     if (size_t(next) + new_tokens.size() + size_t(params.max_tokens) + closing_headroom() > c.n_ctx) {
         throw EngineException(EngineError::engine, "llama: the request does not fit into the context");
     }
+    if (cfg_.debug_feed) {
+        log_line("eval ctx=" + std::to_string(ctx) + " n_ctx=" + std::to_string(c.n_ctx) + " pos_max_before=" + std::to_string(next - 1) +
+                 " state_bytes=" + std::to_string(llama_state_seq_get_size(ll, 0)) + " new_tokens=" + std::to_string(new_tokens.size()) +
+                 ": " + feed_list(new_tokens.data(), new_tokens.size(), next));
+    }
+    const double t_feed = seconds();
     if (!new_tokens.empty()) {
         feed(ll, c.batch.get(), new_tokens.data(), new_tokens.size(), next);
         next += llama_pos(new_tokens.size());
         llama_synchronize(ll);   // so that the prefill of these tokens is not counted as generation
     }
+    const double t_generate = seconds();
     // with no new tokens the logits of the last token of prefill() are used: that is only valid right
     // after a prefill of this context (the service guarantees it), never after a restore
 
@@ -623,7 +779,7 @@ Generation LlamaEngine::continue_generation(ContextId ctx, const std::vector<Tok
             break;   // the end of the turn: it is the pending token of the next call
         }
         g.tokens.push_back(token);
-        g.text += piece(token);
+        g.text += piece(token, true);
         if (g.tokens.size() >= size_t(params.max_tokens)) {
             break;   // the last sampled token stays pending too
         }
@@ -632,6 +788,11 @@ Generation LlamaEngine::continue_generation(ContextId ctx, const std::vector<Tok
     }
     g.held = size_t(std::max<llama_pos>(0, llama_memory_seq_pos_max(mem, 0) + 1));
     g.stopped_at_limit = g.tokens.size() >= size_t(params.max_tokens);
+    const std::pair<std::string, std::string> split = split_reply(g.text);
+    g.content = split.first;
+    g.reasoning = split.second;
+    g.feed_ms = (t_generate - t_feed) * 1000.0;
+    g.generate_ms = (seconds() - t_generate) * 1000.0;
     return g;
 }
 

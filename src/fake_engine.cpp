@@ -234,6 +234,10 @@ void FakeEngine::prefill(ContextId ctx, const std::vector<Token> & tokens) {
     if (tokens.size() + closing_headroom() > c.n_ctx) {
         throw EngineException(EngineError::engine, "fake: prefill does not fit into the context");
     }
+    if (cfg_.debug_feed) {
+        log_line("eval prefill ctx=" + std::to_string(ctx) + " n_ctx=" + std::to_string(c.n_ctx) + " tokens=" + std::to_string(tokens.size()) +
+                 " from position 0: " + feed_list(tokens.data(), tokens.size(), 0));
+    }
     c.tokens = tokens;
 }
 
@@ -287,6 +291,11 @@ bool FakeEngine::load_state(ContextId ctx, const std::vector<uint8_t> & state, s
     for (size_t i = 0; i < h->n_tokens; i++) {
         c.tokens.push_back(Token(get_u32(state, kHeaderBytes + 4 * i)));
     }
+    if (cfg_.verify_state) {
+        const std::vector<uint8_t> back = save_state(ctx);
+        log_line("restore ctx=" + std::to_string(ctx) + ": set " + std::to_string(state.size()) + " bytes, read back: " +
+                 (back == state ? "byte-identical" : "NOT byte-identical") + "; the sequence now holds " + std::to_string(c.tokens.size()) + " tokens");
+    }
     return true;
 }
 
@@ -296,6 +305,11 @@ Generation FakeEngine::continue_generation(ContextId ctx, const std::vector<Toke
     Ctx & c = at(ctx);
     if (c.tokens.size() + new_tokens.size() + size_t(params.max_tokens) + closing_headroom() > c.n_ctx) {
         throw EngineException(EngineError::engine, "fake: the request does not fit into the context");
+    }
+    if (cfg_.debug_feed) {
+        log_line("eval ctx=" + std::to_string(ctx) + " n_ctx=" + std::to_string(c.n_ctx) + " pos_max_before=" + std::to_string(int64_t(c.tokens.size()) - 1) +
+                 " state_bytes=" + std::to_string(c.tokens.empty() ? 0 : save_state(ctx).size()) + " new_tokens=" + std::to_string(new_tokens.size()) +
+                 ": " + feed_list(new_tokens.data(), new_tokens.size(), int64_t(c.tokens.size())));
     }
     c.tokens.insert(c.tokens.end(), new_tokens.begin(), new_tokens.end());
 
@@ -354,6 +368,24 @@ Generation FakeEngine::continue_generation(ContextId ctx, const std::vector<Toke
     Generation g;
     g.text = text;
     g.tokens = tokenize(text);
+    if (cfg_.channels) {
+        // the thinking is the first half of the words (none when the reply is a single word)
+        const size_t half = std::count(text.begin(), text.end(), ' ') / 2;
+        size_t spaces = 0;
+        size_t cut = std::string::npos;
+        for (size_t i = 0; i < text.size() && cut == std::string::npos; i++) {
+            spaces += text[i] == ' ';
+            cut = spaces > half ? i + 1 : std::string::npos;
+        }
+        if (cut != std::string::npos) {
+            g.reasoning = text.substr(0, cut - 1);
+            g.content = text.substr(cut);
+        } else {
+            g.content = text;
+        }
+    } else {
+        g.content = text;
+    }
     g.stopped_at_limit = budget == size_t(params.max_tokens);
     // the last sampled token stays pending: the context holds everything but it
     const size_t fed = g.stopped_at_limit && !g.tokens.empty() ? g.tokens.size() - 1 : g.tokens.size();

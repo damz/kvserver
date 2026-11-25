@@ -378,6 +378,18 @@ std::optional<Message> validate_message(const Json & m, const std::string & path
         }
     }
 
+    // reasoning_content: assistant messages only
+    if (const Json * r = field(m, "reasoning_content")) {
+        if (role_ok && msg.role != Role::assistant) {
+            v.fail(path + ".reasoning_content", "role_field", "is allowed only for assistant messages");
+        } else {
+            std::string s;
+            if (v.get_string(*r, path + ".reasoning_content", s)) {
+                msg.reasoning = std::move(s);
+            }
+        }
+    }
+
     // tool_call_id: tool messages only
     if (const Json * t = field(m, "tool_call_id")) {
         if (role_ok && msg.role != Role::tool) {

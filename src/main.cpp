@@ -1,7 +1,7 @@
 // main.cpp - command line, wiring, signals.
 //
 //   kv-server [--engine fake|llama] [--model FILE] [--data DIR] [--host H] [--port N]
-//             [--state-moves on|off] [--evict lru|never] [--max-context-tokens N] [--threads N]
+//             [--state-moves on|off] [--evict lru|never] [--canonical-state on|off] [--max-context-tokens N] [--threads N]
 //             [--fake-vram-mb N] [--fake-corrupt-states on|off]
 //
 // Shutdown on SIGINT / SIGTERM: stop accepting requests, let the requests in flight finish, park
@@ -37,12 +37,16 @@ struct Options {
     int port = 8080;
     bool state_moves = true;
     EvictPolicy evict = EvictPolicy::lru;
+    bool canonical_state = false;
     uint32_t max_context_tokens = 65536;
     int threads = 16;
     int ubatch = 64;
     std::string debug_logits;
+    bool debug_feed = false;
+    bool verify_state = false;
     int fake_vram_mib = 4096;
     bool fake_corrupt_states = false;
+    bool fake_channels = false;
 };
 
 void usage(std::ostream & out) {
@@ -54,12 +58,17 @@ void usage(std::ostream & out) {
            "  --host H  --port N         listen address (default 127.0.0.1:8080)\n"
            "  --state-moves on|off       off: never trust a moved state, always prefill again (default on)\n"
            "  --evict lru|never          never: fail with 409 vram_full instead of demoting sessions (default lru)\n"
+           "  --canonical-state on|off    on: every turn continues from a restored state, so the reply does not\n"
+           "                             depend on where the state was parked (default off; one state copy per turn)\n"
            "  --max-context-tokens N     a session never grows beyond this (default 65536)\n"
            "  --threads N                CPU threads of the model, 1..16 (default 16)\n"
            "  --ubatch N                 micro-batch of the model, 8..2048 (default 64): small = far less VRAM per\n"
            "                             context and more sessions, large = faster prompt processing\n"
+           "  --debug-feed on|off        test hook: one log line per evaluation (tokens, positions, state size)\n"
+           "  --debug-verify-state on|off test hook: every loaded state is read back and compared with what was set\n"
            "  --fake-vram-mb N           emulated VRAM of the fake engine (default 4096)\n"
            "  --fake-corrupt-states on|off\n"
+           "  --fake-channels on|off       fake engine: the first half of every reply is reported as thinking\n"
            "                             fake engine: saved states fail validation (test hook, default off)\n";
 }
 
@@ -120,6 +129,8 @@ Options parse_options(int argc, char ** argv) {
             if (v == "lru") o.evict = EvictPolicy::lru;
             else if (v == "never") o.evict = EvictPolicy::never;
             else throw std::runtime_error(arg + ": expected lru or never, got \"" + v + "\"");
+        } else if (arg == "--canonical-state") {
+            o.canonical_state = parse_switch(value(), arg);
         } else if (arg == "--max-context-tokens") {
             o.max_context_tokens = uint32_t(parse_int(value(), arg, 1024, 1 << 24));
         } else if (arg == "--threads") {
@@ -128,10 +139,16 @@ Options parse_options(int argc, char ** argv) {
             o.ubatch = int(parse_int(value(), arg, 8, 2048));
         } else if (arg == "--debug-logits") {
             o.debug_logits = value();
+        } else if (arg == "--debug-feed") {
+            o.debug_feed = parse_switch(value(), arg);
+        } else if (arg == "--debug-verify-state") {
+            o.verify_state = parse_switch(value(), arg);
         } else if (arg == "--fake-vram-mib") {
             o.fake_vram_mib = int(parse_int(value(), arg, 1, 1 << 20));
         } else if (arg == "--fake-corrupt-states") {
             o.fake_corrupt_states = parse_switch(value(), arg);
+        } else if (arg == "--fake-channels") {
+            o.fake_channels = parse_switch(value(), arg);
         } else {
             throw std::runtime_error("unknown option \"" + arg + "\"");
         }
@@ -145,6 +162,9 @@ std::unique_ptr<Engine> make_engine(const Options & o) {
         cfg.vram_bytes = size_t(o.fake_vram_mib) << 20;
         cfg.max_context_tokens = o.max_context_tokens;
         cfg.corrupt_states = o.fake_corrupt_states;
+        cfg.debug_feed = o.debug_feed;
+        cfg.verify_state = o.verify_state;
+        cfg.channels = o.fake_channels;
         return std::make_unique<FakeEngine>(cfg);
     }
     if (o.engine != "llama") {
@@ -159,6 +179,8 @@ std::unique_ptr<Engine> make_engine(const Options & o) {
     cfg.n_ubatch = uint32_t(o.ubatch);
     cfg.max_context_tokens = o.max_context_tokens;
     cfg.debug_logits_dir = o.debug_logits;
+    cfg.debug_feed = o.debug_feed;
+    cfg.verify_state = o.verify_state;
     return make_llama_engine(cfg);
 }
 
@@ -172,6 +194,7 @@ int run(const Options & o) {
     ServiceConfig cfg;
     cfg.state_moves = o.state_moves;
     cfg.evict = o.evict;
+    cfg.canonical_state = o.canonical_state;
     cfg.limits.max_context_tokens = std::min(o.max_context_tokens, engine->max_context_tokens());
     Service service(*engine, store, cfg);
     service.open();
