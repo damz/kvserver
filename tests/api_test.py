@@ -9,6 +9,7 @@ code is 0 only when everything passed.
 """
 import atexit
 import hashlib
+import re
 import http.client
 import json
 import os
@@ -135,18 +136,20 @@ class Client:
 
 # ---- the server as a child process ---------------------------------------------------------------------------------
 class Server:
-    def __init__(self, name, port, *flags, data=None, fresh=True):
-        """data: the data directory (default <DATA_PARENT>/<name>). fresh: wipe it before the first start."""
+    def __init__(self, name, port, *flags, data=None, fresh=True, engine="fake"):
+        """data: the data directory (default <DATA_PARENT>/<name>). fresh: wipe it before the first start.
+        engine: fake (no model) or llama (the real one; starting then takes as long as the model load)."""
         self.name = name
         self.port = port
         self.flags = list(flags)
         self.data = data or os.path.join(DATA_PARENT, name)
         self.proc = None
         self.first_start = fresh
+        self.engine = engine
         self.log = os.path.join(DATA_PARENT, name + ".log")
 
     def command(self):
-        return [BIN, "--engine", "fake", "--data", self.data, "--host", "127.0.0.1", "--port", str(self.port)] + self.flags
+        return [BIN, "--engine", self.engine, "--data", self.data, "--host", "127.0.0.1", "--port", str(self.port)] + self.flags
 
     def start_refused(self, message):
         """Starts the process where it must refuse to run: exit code 1, `message` in the log."""
@@ -166,7 +169,7 @@ class Server:
         os.makedirs(self.data, exist_ok=True)
         self.log_file = open(self.log, "ab")
         self.proc = subprocess.Popen(self.command(), stdout=self.log_file, stderr=self.log_file)
-        deadline = time.time() + 30
+        deadline = time.time() + (600 if self.engine == "llama" else 30)   # the model load takes a while
         while time.time() < deadline:
             if self.proc.poll() is not None:
                 raise SystemExit("%s: server exited with %d; see %s" % (self.name, self.proc.returncode, self.log))
@@ -274,6 +277,76 @@ def scenario_restart(s):
     s.server.start()
     check_eq(s.get(a).json["tier"], "disk", "a state on disk survives a crash")
     check_eq(s.turn(a, "a3").json["diagnostics"]["state_source"], "moved", "... and is used")
+
+
+def scenario_openapi(c):
+    """The document describes the server: every field of a real response is in its schema and the other
+    way round, with the right type, enum, pattern and bounds. Only what the server actually answers is
+    checked; request schemas are exercised by the 422 cases of the other scenarios."""
+    print("openapi: the document describes what the server answers")
+    doc = json.load(open(os.path.join(ROOT, "openapi.json"), encoding="utf-8"))
+    check_eq(doc["openapi"], "3.1.0", "the document is OpenAPI 3.1")
+    schemas = doc["components"]["schemas"]
+
+    def type_ok(value, schema):
+        if "$ref" in schema:
+            return type_ok(value, schemas[schema["$ref"].split("/")[-1]])
+        if "oneOf" in schema:
+            return any(type_ok(value, part) for part in schema["oneOf"])
+        if "const" in schema:
+            return value == schema["const"]
+        if "enum" in schema:
+            return value in schema["enum"]
+        kind = schema.get("type")
+        ok = {"string": lambda v: isinstance(v, str), "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+              "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool), "boolean": lambda v: isinstance(v, bool),
+              "null": lambda v: v is None, "array": lambda v: isinstance(v, list), "object": lambda v: isinstance(v, dict)}[kind](value)
+        if ok and isinstance(value, str) and "pattern" in schema:
+            ok = re.fullmatch(schema["pattern"], value) is not None
+        if ok and isinstance(value, (int, float)) and not isinstance(value, bool):
+            ok = ("minimum" not in schema or value >= schema["minimum"]) and ("maximum" not in schema or value <= schema["maximum"]) \
+                 and ("exclusiveMinimum" not in schema or value > schema["exclusiveMinimum"])
+        return ok
+
+    def matches(value, schema, what, depth=0):
+        if "$ref" in schema:
+            matches(value, schemas[schema["$ref"].split("/")[-1]], what, depth)
+            return
+        if "oneOf" in schema:
+            check(any(type_ok(value, part) for part in schema["oneOf"]), what + ": matches one of the alternatives")
+            return
+        if isinstance(value, dict):
+            if schema.get("additionalProperties") is False:
+                check_eq(sorted(value.keys()), sorted(schema.get("properties", {}).keys()), what + ": exactly the documented fields")
+            check(set(schema.get("required", [])) <= set(value.keys()), what + ": all required fields are present")
+            if depth < 4:
+                for key, sub_schema in schema.get("properties", {}).items():
+                    if key in value:
+                        matches(value[key], sub_schema, what + "." + key, depth + 1)
+        elif isinstance(value, list):
+            check(type_ok(value, schema), what + ": is an array")
+            if value and depth < 4 and "items" in schema:
+                matches(value[0], schema["items"], what + "[0]", depth + 1)
+        else:
+            check(type_ok(value, schema), "%s: %r agrees with the schema %s" % (what, value if not isinstance(value, str) else value[:40], json.dumps(schema)[:90]))
+
+    sid = c.put_session(2048).json["id"]
+    matches(c.get(sid).json, schemas["Session"], "session")
+    listing = c.call("GET", "/sessions").json
+    matches(listing, schemas["SessionList"], "list")
+    matches(listing["sessions"][0], schemas["SessionSummary"], "summary")
+    r = c.cont(sid, [user("openapi")], c.get(sid).json["etag"], 6)
+    matches(r.json, schemas["ContinuationResponse"], "continuation")
+    matches(r.json["diagnostics"]["timings_ms"], schemas["Timings"], "timings")
+    matches(c.patch(sid, "disk").json, schemas["Session"], "session on disk")
+    is_error(c.get(sid[:-1] + "0"), 404, "session_not_found")
+    is_error(c.call("PATCH", "/sessions/" + sid, {"tier": "gpu"}), 422, "validation_failed")
+    error = c.call("PATCH", "/sessions/" + sid, {"tier": "gpu"}).json
+    matches(error, schemas["Error"], "error")
+    matches(error["error"]["details"][0], schemas["ErrorDetail"], "error detail")
+    # the routes and their documented status codes
+    check_eq(sorted(doc["paths"].keys()), ["/sessions", "/sessions/{id}", "/sessions/{id}/continuation"], "the paths")
+    check_eq(sorted(doc["paths"]["/sessions/{id}/continuation"]["post"]["responses"].keys()), ["200", "default"], "continuation responses")
 
 
 def scenario_single_instance():
@@ -828,6 +901,8 @@ def main():
             scenario_bad_requests(c)
         if wants("state_lost"):
             scenario_state_lost_409(c)
+        if wants("openapi"):
+            scenario_openapi(c)
         if wants("tiers"):
             scenario_tiers(c)
         if wants("growth"):

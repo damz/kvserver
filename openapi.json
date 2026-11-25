@@ -1,0 +1,358 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "kv-server API",
+    "version": "1.0.0",
+    "description": "Sessions with an explicit KV cache tier (disk / memory / vram) and hash-checked continuations.\n\nThe etag of a session is a pure function of its message history: the lowercase hex SHA-256 of the stream `\"kvstore-etag-v1\" || u64_be(len) || canonical(message) ...`, where canonical is compact JSON with keys sorted bytewise. The same history always has the same etag, whatever the session id.\n\nA continuation must carry the session's current etag, in the body (`etag`) or in the `If-Match` header (strong comparison). A mismatch is a 412 that changes nothing; there is no repair path (delete the session and create a new one)."
+  },
+  "servers": [{ "url": "http://127.0.0.1:8080" }],
+  "paths": {
+    "/sessions": {
+      "get": {
+        "operationId": "listSessions",
+        "summary": "Every session, as a summary",
+        "responses": {
+          "200": {
+            "description": "The sessions, in no particular order",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionList" } } }
+          }
+        }
+      },
+      "put": {
+        "operationId": "createSession",
+        "summary": "An empty session",
+        "description": "Creates a session without messages. Its etag is the etag of the empty history and its tier is `vram` (nothing is allocated before the first continuation).",
+        "requestBody": {
+          "required": false,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateSessionRequest" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "The session",
+            "headers": {
+              "Location": { "schema": { "type": "string" }, "description": "/sessions/{id}" },
+              "ETag": { "schema": { "type": "string" }, "description": "The etag in double quotes" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Session" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/sessions/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/SessionId" }],
+      "get": {
+        "operationId": "getSession",
+        "summary": "One session with its messages",
+        "responses": {
+          "200": {
+            "description": "The session",
+            "headers": { "ETag": { "schema": { "type": "string" } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Session" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "delete": {
+        "operationId": "deleteSession",
+        "summary": "Remove the session and everything it has on disk",
+        "responses": { "204": { "description": "Gone" }, "default": { "$ref": "#/components/responses/Error" } }
+      },
+      "patch": {
+        "operationId": "patchSession",
+        "summary": "Move the session's state to another tier",
+        "description": "`vram`: a live context holding the state (a parked state is loaded, or the tokens are prefetched again when no valid state exists). `memory`: the serialized state in host RAM, no GPU context. `disk`: the serialized state in state.bin, nothing large in RAM. A session without tokens has no state: the request is a no-op and the tier stays `vram`. A PATCH to the current tier is a no-op.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PatchSessionRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "The session afterwards",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Session" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/sessions/{id}/continuation": {
+      "parameters": [{ "$ref": "#/components/parameters/SessionId" }],
+      "post": {
+        "operationId": "continuation",
+        "summary": "Append messages and generate the assistant's reply",
+        "description": "Checks the precondition, appends the messages, renders the conversation with the model's chat template, feeds only the tokens that are not cached yet, generates, appends the reply and updates the etag.\n\nA session in tier `memory`, `disk` or `none` is promoted first: its state is loaded (or rebuilt from the stored tokens) and the session is in tier `vram` afterwards. One call per turn is enough.\n\nWhen the request needs more context than the session has, the context is grown by doubling its capacity, as long as that stays within the maximum.",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "description": "The session's etag as a strong entity tag (`\"<etag>\"`), or `*`. Strong comparison; weak tags never match. When the body also has an etag, the two must agree.",
+            "schema": { "type": "string" },
+            "examples": { "strong": { "value": "\"6e3f...\"" }, "star": { "value": "*" } }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ContinuationRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "The reply and the new etag",
+            "headers": { "ETag": { "schema": { "type": "string" } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ContinuationResponse" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "SessionId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "32 lowercase hexadecimal digits",
+        "schema": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "Every error has this shape. Codes: `invalid_session_id` (400), `invalid_json`, `invalid_utf8`, `duplicate_key`, `invalid_if_match` (400), `unsupported_media_type` (415), `validation_failed` (422, one detail per problem), `session_not_found` (404), `method_not_allowed` (405, with `Allow`), `precondition_required` (428), `precondition_failed` (412), `context_overflow`, `vram_full`, `state_lost` (409), `payload_too_large` (413), `internal_error` (500).",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" },
+            "example": {
+              "error": {
+                "code": "validation_failed",
+                "message": "the request body is not valid; see details",
+                "details": [
+                  { "field": "messages[0].content[1].type", "code": "part_type", "message": "only parts of type \"text\" are supported" }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Tier": { "type": "string", "enum": ["vram", "memory", "disk", "none"] },
+      "StateSource": { "type": "string", "enum": ["reused", "moved", "reprefilled"] },
+      "Role": { "type": "string", "enum": ["system", "user", "assistant", "tool"] },
+      "Etag": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Lowercase hex SHA-256" },
+      "StateRef": {
+        "type": "object",
+        "description": "A serialized state that exists (in RAM for tier memory, in state.bin when a copy on disk is kept)",
+        "required": ["bytes", "sha256"],
+        "properties": {
+          "bytes": { "type": "integer", "format": "int64", "minimum": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        },
+        "additionalProperties": false
+      },
+      "TextPart": {
+        "type": "object",
+        "required": ["type", "text"],
+        "properties": { "type": { "const": "text" }, "text": { "type": "string" } },
+        "additionalProperties": true
+      },
+      "ToolCall": {
+        "type": "object",
+        "required": ["id", "type", "function"],
+        "properties": {
+          "id": { "type": "string" },
+          "type": { "const": "function" },
+          "function": {
+            "type": "object",
+            "required": ["name", "arguments"],
+            "properties": { "name": { "type": "string" }, "arguments": { "type": "string", "description": "The arguments as a JSON string" } },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "Message": {
+        "type": "object",
+        "description": "An OpenAI chat message, text only. Unknown members are allowed, are stored and are part of the etag. `content` is null only for assistant messages; `tool_calls` only on assistant messages; `tool_call_id` only on tool messages.",
+        "required": ["role", "content"],
+        "properties": {
+          "role": { "$ref": "#/components/schemas/Role" },
+          "content": {
+            "oneOf": [
+              { "type": "string" },
+              { "type": "null", "description": "Assistant messages only" },
+              { "type": "array", "items": { "$ref": "#/components/schemas/TextPart" } }
+            ]
+          },
+          "name": { "type": "string" },
+          "tool_calls": { "type": "array", "items": { "$ref": "#/components/schemas/ToolCall" } },
+          "tool_call_id": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "Usage": {
+        "type": "object",
+        "required": ["prompt_tokens", "generation_tokens", "total_tokens", "cached_tokens", "requests"],
+        "properties": {
+          "prompt_tokens": { "type": "integer", "minimum": 0, "description": "Over all continuations, cached tokens included" },
+          "generation_tokens": { "type": "integer", "minimum": 0 },
+          "total_tokens": { "type": "integer", "minimum": 0 },
+          "cached_tokens": { "type": "integer", "minimum": 0, "description": "Prompt tokens that were already in the cache" },
+          "requests": { "type": "integer", "minimum": 0, "description": "Continations so far" }
+        },
+        "additionalProperties": false
+      },
+      "SessionSummary": {
+        "type": "object",
+        "required": ["id", "etag", "tier", "n_messages", "n_tokens", "context_tokens", "updated_at"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "etag": { "$ref": "#/components/schemas/Etag" },
+          "tier": { "$ref": "#/components/schemas/Tier" },
+          "n_messages": { "type": "integer", "minimum": 0 },
+          "n_tokens": { "type": "integer", "minimum": 0, "description": "Tokens of the rendered conversation, end-of-turn markers included" },
+          "context_tokens": { "type": "integer", "minimum": 1024, "description": "The current capacity of the context" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        },
+        "additionalProperties": false
+      },
+      "SessionList": {
+        "type": "object",
+        "required": ["sessions"],
+        "properties": { "sessions": { "type": "array", "items": { "$ref": "#/components/schemas/SessionSummary" } } },
+        "additionalProperties": false
+      },
+      "Session": {
+        "type": "object",
+        "required": ["id", "etag", "tier", "n_messages", "n_tokens", "kv_tokens", "context_tokens", "updated_at", "created_at", "messages", "usage", "state"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "etag": { "$ref": "#/components/schemas/Etag" },
+          "tier": { "$ref": "#/components/schemas/Tier" },
+          "n_messages": { "type": "integer", "minimum": 0 },
+          "n_tokens": { "type": "integer", "minimum": 0 },
+          "kv_tokens": { "type": "integer", "minimum": 0, "description": "How many of the tokens the KV state covers" },
+          "context_tokens": { "type": "integer", "minimum": 1024 },
+          "updated_at": { "type": "string", "format": "date-time" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "messages": { "type": "array", "items": { "$ref": "#/components/schemas/Message" }, "description": "Exactly as received, with the replies" },
+          "usage": { "$ref": "#/components/schemas/Usage" },
+          "state": { "oneOf": [{ "$ref": "#/components/schemas/StateRef" }, { "type": "null" }], "description": "Null when no serialized state exists" }
+        },
+        "additionalProperties": false
+      },
+      "CreateSessionRequest": {
+        "type": "object",
+        "properties": {
+          "context_tokens": { "type": "integer", "minimum": 1024, "maximum": 65536, "default": 8192, "description": "Capacity of the context; the maximum is the server's --max-context-tokens" }
+        },
+        "additionalProperties": false
+      },
+      "PatchSessionRequest": {
+        "type": "object",
+        "required": ["tier"],
+        "properties": { "tier": { "type": "string", "enum": ["vram", "memory", "disk"] } },
+        "additionalProperties": false
+      },
+      "ContinuationRequest": {
+        "type": "object",
+        "required": ["messages"],
+        "properties": {
+          "etag": { "type": "string", "description": "The session's current etag. Required unless If-Match is sent; when both are sent they must agree." },
+          "messages": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4096,
+            "items": { "$ref": "#/components/schemas/Message" },
+            "description": "The messages to append"
+          },
+          "max_tokens": { "type": "integer", "minimum": 1, "maximum": 32768, "default": 512 },
+          "temperature": { "type": "number", "minimum": 0, "maximum": 2, "default": 0, "description": "0 is greedy; top_p, top_k and seed are ignored then" },
+          "top_p": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+          "top_k": { "type": "integer", "minimum": 1, "maximum": 65536 },
+          "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 0 }
+        },
+        "additionalProperties": false
+      },
+      "Timings": {
+        "type": "object",
+        "required": ["seat", "prefill", "generate", "total"],
+        "properties": {
+          "seat": { "type": "number", "description": "Milliseconds: getting or growing the context, loading a state, evicting" },
+          "prefill": { "type": "number", "description": "Milliseconds until the new tokens are processed (cumulative)" },
+          "generate": { "type": "number", "description": "Milliseconds until the reply is complete (cumulative)" },
+          "total": { "type": "number", "description": "Milliseconds (cumulative)" }
+        },
+        "additionalProperties": false
+      },
+      "Diagnostics": {
+        "type": "object",
+        "required": ["state_source", "cached_tokens", "grown", "grow_by_copy", "prefix_mismatch", "evicted", "stop_reason", "timings_ms"],
+        "properties": {
+          "state_source": { "$ref": "#/components/schemas/StateSource" },
+          "cached_tokens": { "type": "integer", "minimum": 0, "description": "Prompt tokens that were not processed again" },
+          "grown": { "type": "boolean", "description": "The context capacity was doubled" },
+          "grow_by_copy": { "type": "boolean", "description": "The grown context received a copy of the state (false: rebuilt from the tokens)" },
+          "prefix_mismatch": { "type": "boolean", "description": "The rendered conversation did not extend the stored tokens: everything was fed again" },
+          "evicted": { "type": "array", "items": { "type": "string" }, "description": "Sessions demoted to memory to make room" },
+          "stop_reason": { "type": "string", "enum": ["stop", "length"] },
+          "timings_ms": { "$ref": "#/components/schemas/Timings" }
+        },
+        "additionalProperties": false
+      },
+      "ContinuationResponse": {
+        "type": "object",
+        "required": ["etag", "message", "usage", "context_tokens", "diagnostics"],
+        "properties": {
+          "etag": { "$ref": "#/components/schemas/Etag", "description": "The etag after the turn" },
+          "message": {
+            "type": "object",
+            "required": ["role", "content"],
+            "properties": { "role": { "const": "assistant" }, "content": { "type": "string" } },
+            "additionalProperties": false
+          },
+          "usage": {
+            "type": "object",
+            "required": ["prompt_tokens", "generation_tokens", "total_tokens"],
+            "properties": {
+              "prompt_tokens": { "type": "integer", "minimum": 0, "description": "The whole prompt of this turn, cached tokens included" },
+              "generation_tokens": { "type": "integer", "minimum": 0 },
+              "total_tokens": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+          },
+          "context_tokens": { "type": "integer", "minimum": 1024, "description": "The current capacity" },
+          "diagnostics": { "$ref": "#/components/schemas/Diagnostics" }
+        },
+        "additionalProperties": false
+      },
+      "ErrorDetail": {
+        "type": "object",
+        "required": ["field", "code", "message"],
+        "properties": {
+          "field": { "type": "string", "description": "Path into the request, e.g. messages[2].content[0].type; empty for the body as a whole" },
+          "code": { "type": "string" },
+          "message": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["code", "message", "details"],
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "details": { "type": "array", "items": { "$ref": "#/components/schemas/ErrorDetail" } }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

@@ -1,0 +1,346 @@
+# kv-server
+
+A minimal HTTP server on top of llama.cpp with an explicit KV cache management per session and
+hash-checked continuations. One process, one model, any number of sessions; each session keeps its
+conversation as the authority and its KV state only as a cache that lives in one of three tiers.
+
+```
+        PUT /sessions/{id}  ──►  messages (the authority)  ──►  etag = SHA-256 stream over the messages
+                                   │ rendered with the chat template, tokenized
+                                   ▼
+                             KV state, a cache:   vram   a live context on the GPUs
+                                                 memory   the serialized state in host RAM
+                                                   disk   the serialized state in state.bin
+                                                   none   lost or never built: rebuilt from the tokens
+```
+
+* Code: `src/`, tests: `tests/` (unit, HTTP API, GPU), build: `CMakeLists.txt`
+* Results and measurements: `../../results/kv-server.md`
+* The API as an OpenAPI 3.1 document: `openapi.json`
+
+## Build and run
+
+```sh
+cmake -S tools/kv-server -B tools/kv-server/build && cmake --build tools/kv-server/build -j8
+tools/kv-server/bin/kv-server --model models/inkling-2-mini/Inkling-2-Mini-IQ4_NL.gguf --port 8080
+```
+
+Everything of this project is compiled with `-std=c++20 -Wall -Wextra -Wpedantic -Werror`. The build
+uses the tree `llama.cpp-master-pf` (headers, `vendor/nlohmann`, `vendor/cpp-httplib`, and the
+libraries in `build-cuda/bin`); nothing in that tree is modified.
+
+```sh
+curl -s -X PUT localhost:8080/sessions -H 'Content-Type: application/json' -d '{"context_tokens": 8192}'
+# {"context_tokens":8192,"created_at":"...","etag":"c9c48981...","id":"6148f314...","kv_tokens":0,...,"tier":"vram"}
+curl -s localhost:8080/sessions/6148f314... | jq .etag          # the etag is needed for every continuation
+curl -s -X POST localhost:8080/sessions/6148f314.../continuation -H 'Content-Type: application/json' \
+     -d '{"etag": "c9c48981...", "messages": [{"role": "user", "content": "What is the capital of France?"}], "max_tokens": 32}'
+curl -s -X PATCH localhost:8080/sessions/6148f314... -H 'Content-Type: application/json' -d '{"tier": "disk"}'
+```
+
+### Flags
+
+| flag | default | meaning |
+|---|---|---|
+| `--engine fake\|llama` | `llama` | `fake`: no model and no GPU (tests) |
+| `--model FILE` | | the GGUF model, required with `--engine llama` |
+| `--data DIR` | `/mnt/nvme/optimize/kv-server-data` | sessions live in `DIR/sessions/<id>/` |
+| `--host H` `--port N` | `127.0.0.1:8080` | listen address; a port in use makes the server exit 1 |
+| `--state-moves on\|off` | `on` | `off`: never trust a saved state, always prefill again (the conservative mode) |
+| `--evict lru\|never` | `lru` | `never`: answer 409 `vram_full` instead of demoting the least recently used session |
+| `--max-context-tokens N` | `65536` | a session never grows beyond this (also the upper bound of `context_tokens`) |
+| `--ubatch N` | `64` | micro-batch of the model: 64 = little VRAM per context, 512 = faster prompt processing (trade-off below) |
+| `--threads N` | `16` | CPU threads of the model, at most 16 |
+| `--fake-vram-mb N`, `--fake-corrupt-states on\|off` | | the fake engine's emulated VRAM; a test hook |
+| `--debug-logits DIR` | | test hook: the logits that select the first token of each reply, one file per generation call |
+
+One server per data directory: a second server on the same directory exits at startup (the directory
+is locked). `SIGINT` / `SIGTERM` stop the server gracefully: requests in flight finish, every state
+that is not on disk is written there, exit code 0.
+
+## Tests
+
+```sh
+tools/kv-server/tests/run.sh          # no model, no GPU: unit tests in two build configurations and the HTTP API test
+flock /home/damz/Optimize/.gpu.lock tools/kv-server/tests/run-gpu.sh all    # Stage 2 on the GPUs (one job)
+```
+
+* `tests/run.sh` builds `build/` (release) and `build-asan/` (ASan + UBSan) and runs
+  * `kv-unit-tests`: 43 tests, about 3,400 checks, in both configurations: SHA-256 against the NIST
+    vectors, the block boundaries and OpenSSL; the etag stream against a hand-assembled byte stream,
+    streaming against one-shot, the persisted hash state; canonical JSON; the validation layer; the two
+    header tokenizers; the record on disk; the state layout reader; the whole service against the fake
+    engine (tiers, preconditions, growth, eviction, restarts, lost and invalid states, the etag chain).
+  * `tests/api_test.py`: 832 checks over real HTTP against the fake engine, stdlib only. The etags are
+    compared with a Python re-implementation of the definition (`hashlib`).
+* `tests/run-gpu.sh` (stages `smoke`, `main`, `sweep`) runs `tests/gpu_test.py` against the real model:
+  the six measurements (a) to (f) of the brief. `KV_FAKE=1` runs the same script against the fake engine
+  as a dry run. Measurements land in `results/raw/kv-server/stage2-*.json`.
+
+## API
+
+JSON in and out. Every error is `{"error": {"code": "...", "message": "...", "details": [ {...} ]}}`.
+
+| request | success | errors |
+|---|---|---|
+| `PUT /sessions` body `{}` or `{"context_tokens": 1024..65536}` (optional) | **201** session, `Location`, `ETag` | 400, 413, 415, 422 |
+| `GET /sessions` | **200** `{"sessions": [summary, ...]}` | |
+| `GET /sessions/{id}` | **200** session with `messages` | 400 (malformed id), 404 |
+| `DELETE /sessions/{id}` | **204**; frees VRAM and RAM and removes the directory | 400, 404 |
+| `PATCH /sessions/{id}` body `{"tier": "vram"\|"memory"\|"disk"}` | **200** session | 400, 404, 409 `vram_full`, 409 `state_lost`, 422 |
+| `POST /sessions/{id}/continuation` | **200** reply | 400, 404, 409, 412, 413, 415, 422, 428 |
+
+A known path with another method is 405 with an `Allow` header; an unknown path is 404. Request bodies
+must be JSON (`Content-Type: application/json`, parameters and `+json` types allowed): otherwise 415.
+A body over 4 MiB is 413.
+
+**Session resource** (`GET /sessions/{id}`):
+
+```json
+{"id": "6148f314287505a8b6afe4ee7f4ee3b8", "etag": "c9c48981…", "tier": "vram",
+ "n_messages": 0, "n_tokens": 0, "kv_tokens": 0, "context_tokens": 8192,
+ "updated_at": "2026-11-25T20:01:19.154Z", "created_at": "2026-11-25T20:01:19.154Z",
+ "messages": [],
+ "usage": {"prompt_tokens": 0, "generation_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "requests": 0},
+ "state": null}
+```
+
+A summary (`GET /sessions`) has `id`, `etag`, `tier`, `n_messages`, `n_tokens`, `context_tokens`,
+`updated_at`. `n_tokens` counts the tokens of the rendered conversation, end-of-turn markers included;
+`kv_tokens` how many of them the KV state covers (the last sampled token is not fed before the next
+turn, so `kv_tokens` is below `n_tokens` after a turn). `state` describes a serialized state that
+exists, in RAM (tier `memory`) or in `state.bin` (tier `disk`, or a copy on disk that is kept while the
+session is live): `{"bytes": ..., "sha256": ...}`.
+
+**Continuation.**
+
+```json
+{"etag": "<the session's etag>", "messages": [{"role": "user", "content": "..."}],
+ "max_tokens": 512, "temperature": 0, "top_p": 1, "top_k": 40, "seed": 0}
+```
+
+Only `messages` is required: a non-empty array of OpenAI chat messages, text only (`content` is a
+string, an array of `{"type": "text", "text": ...}` parts, or `null` for an assistant message;
+`tool_calls` on assistant messages, `tool_call_id` on tool messages, `name` anywhere). Unknown members
+of a message are allowed, stored, echoed and **hashed**. Everything else in a message is a 422, and so
+are unknown fields of the request body, wrong types (`1.0` and `"8"` are not integers) and values out
+of range (`max_tokens` 1..32768, `temperature` 0..2, `0 < top_p <= 1`, `top_k` 1..65536, `seed`
+0..2^32-1). A 422 lists every problem: `details: [{"field": "messages[2].content[1].type", "code":
+"part_type", "message": "..."}]`. `temperature` 0 is greedy; the other parameters apply only when it
+is above 0. A request is validated as a whole before anything happens.
+
+The response:
+
+```json
+{"etag": "<new etag>", "message": {"role": "assistant", "content": "..."},
+ "usage": {"prompt_tokens": 1531, "generation_tokens": 32, "total_tokens": 1563},
+ "context_tokens": 8192,
+ "diagnostics": {"state_source": "moved", "cached_tokens": 1500, "grown": false, "grow_by_copy": false,
+                 "prefix_mismatch": false, "evicted": [], "stop_reason": "length",
+                 "timings_ms": {"seat": 180.2, "prefill": 310.4, "generate": 1180.9, "total": 1181.3}}}
+```
+
+`state_source` says where the KV state of the prompt came from: `reused` (the session was in VRAM),
+`moved` (a saved state was loaded and validated) or `reprefilled` (it had to be rebuilt from the stored
+tokens). `cached_tokens` is the number of prompt tokens that were not processed again. `usage` counts
+the whole prompt, cached tokens included. The timings are cumulative milliseconds.
+
+**Preconditions.** The etag is required, in the body or as `If-Match: "<etag>"` (strong comparison;
+`*` matches; weak tags never match; several field lines are one list). Both may be sent; they must
+agree. None: **428**. One that does not hold: **412**, and nothing changes: there is no repair path,
+the only way out is `DELETE` and a new session. A malformed `If-Match` is 400.
+
+**Capacity.** A continuation needs room for the prompt, `max_tokens` generated tokens and the
+end-of-turn marker. When the session has less, its capacity is doubled (by copying the state into the
+new context when moves are allowed, otherwise by feeding the tokens again) as long as that stays
+within `--max-context-tokens`; beyond it: **409 `context_overflow`**, nothing changes.
+
+## The etag, exactly as implemented
+
+The etag of a session is a pure function of its messages. The same history has the same etags in every
+session, before and after a restart, after `DELETE` and `PUT`.
+
+```
+stream = "kvstore-etag-v1" || SUM over the messages m, in order:  u64_be(len(canonical(m))) || canonical(m)
+etag   = lowercase hex of SHA-256(stream)          after the last message
+```
+
+`u64_be` is an unsigned 64-bit integer, big-endian (8 bytes). `canonical(m)` is the canonical JSON of
+the message, produced by `nlohmann::ordered_json(message).dump()`:
+
+* object members sorted by unsigned byte-wise lexicographic order of the keys, at every level
+  (so U+007F precedes U+0080, and `"Z"` precedes `"a"`);
+* compact: no whitespace; `ensure_ascii` is off, non-ASCII characters stay raw UTF-8;
+* escaping: `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`; every other control character (U+0000 to U+001F)
+  as `\u00xx` with lowercase hex; U+007F and above are not escaped;
+* integers (int64 and uint64) as integers; other numbers in the library's shortest round-trip form
+  (`1.5`, `1000.0` for `1e3`, `1e+20`); `null`, `true`, `false` as such.
+
+The value is the message as the library parsed it: the order of members and the whitespace of the
+request do not matter. Two bodies that differ only there have the same etag. A body with invalid
+UTF-8, or a member named twice in one object, is refused with 400 (the library would otherwise keep
+the last of the two, and two different requests would hash the same).
+
+The hash is progressive. With every message the server updates a streaming SHA-256 state and stores
+**that state** with the session, so a continuation never needs the earlier messages for the etag. The
+state is 112 bytes: the 8 hash words as big-endian u32 (32 bytes), the partial block (64), its length
+(1), 7 zero bytes, and the number of bytes hashed so far as a big-endian u64 (8); it is kept in
+`meta.json` as `hash_state`, base64. The etag after a message is the finalization of a *copy* of that
+state (`Sha256::digest()` leaves the stream intact). The SHA-256 is this project's own (FIPS 180-4),
+because an OpenSSL context cannot be serialized; the tests check it against the NIST vectors, the
+block boundaries, and OpenSSL on random inputs, that streaming equals one-shot for 1000 random
+frames, and that a state serialized after k messages and restored gives the same etags as an
+uninterrupted stream.
+
+In HTTP the etag appears as a strong entity tag: `ETag: "<etag>"` on responses, `If-Match: "<etag>"`.
+
+## Tiers
+
+| tier | what exists | how it gets there |
+|---|---|---|
+| `vram` | a live llama.cpp context holding the state, ready to continue | a continuation, or `PATCH {"tier": "vram"}` |
+| `memory` | the serialized state in host RAM, no GPU context | `PATCH {"tier": "memory"}`, or an LRU eviction |
+| `disk` | the serialized state in `state.bin`, nothing large in RAM | `PATCH {"tier": "disk"}`, or the shutdown |
+| `none` | no state: never built, or lost | a damaged state, a crash, another engine's record |
+
+A session without tokens has no state and nothing to restore: its tier is `vram`, it holds no context
+until its first continuation, and every `PATCH` on it is a no-op.
+
+* `PATCH` to the current tier is a no-op. Tiers never change the record (messages, tokens, etag).
+* **`PATCH vram`** creates the context, then loads the parked state when moves are allowed and a valid
+  one exists, else feeds the stored tokens again. The state is verified before and after the load: its
+  size and SHA-256 against the record, its layout (it must hold exactly the tokens the record says the
+  state covers), and the positions the context reports afterwards. Any mismatch discards it.
+* **A continuation promotes the session itself**: a session in `memory`, `disk` or `none` gets a
+  context, its state loaded (or rebuilt) and continues; afterwards it is in `vram`. One call per turn.
+  `diagnostics.state_source` is `moved` when a saved state was loaded for the call, `reused` when the
+  session was already in VRAM, `reprefilled` when the state had to be rebuilt.
+* **VRAM.** When a context does not fit, the least recently used sessions that hold a context are
+  demoted to `memory` one by one (`diagnostics.evicted` lists them) until it does. With `--evict
+  never`, or when nothing can be demoted: **409 `vram_full`**, and the request changes nothing.
+* **Growth.** The state is copied into the doubled context (`grown: true, grow_by_copy: true,
+  state_source: "moved"`). Without room for both contexts, or with `--state-moves off`, the tokens are
+  fed again into the new one (`grow_by_copy: false, state_source: "reprefilled"`).
+* **A copy on disk outlives a promotion** until the tokens change: `disk -> vram` keeps `state.bin`
+  (and `state` in the resource), so a crash right after still finds the state. The next continuation
+  removes it, as it belongs to an earlier turn.
+
+The conservative mode, `--state-moves off`, never loads a saved state: every promotion feeds the
+stored tokens again. It is always correct and slower; the record is the same either way.
+
+## What is hashed, what is stored, what is trusted
+
+* **The record is the authority** (`meta.json`): the messages exactly as received, the etag and the
+  hash state, the token ids of the rendered conversation, how many of them the state covers
+  (`held_tokens`), the usage, the capacity, and a description of a serialized state when one exists.
+  It is written atomically after every mutation: temporary file, `fsync`, `rename`, `fsync` of the
+  directory. The same for `state.bin`.
+* **The KV state is a cache.** It is never needed for correctness: without it, or when it fails its
+  verification, the tokens are fed again and the response says so.
+* **At startup** every record is read strictly (schema version, types, ranges) and its etag is
+  recomputed from its messages; a record that does not reproduce is skipped with a log line. A
+  `state.bin` is accepted when its size and SHA-256 match the record, otherwise the session is `none`
+  and the file is removed. A session last written by another engine or model keeps its messages and
+  loses its tokens and state.
+* **A crash** (`SIGKILL`) loses what was in VRAM or RAM: those sessions come back as `none`, with
+  their records intact, and rebuild on the next turn. A graceful stop loses nothing.
+
+### Storage layout
+
+```
+<data>/.lock                     the directory lock (one server per data directory)
+<data>/sessions/<id>/meta.json   the record, always
+<data>/sessions/<id>/state.bin   the serialized state while one is parked on disk or kept as a copy
+```
+
+`meta.json` (version 1): `version`, `id`, `created_at`, `updated_at`, `context_tokens`, `messages`,
+`tokens`, `held_tokens` (how many tokens the state covers; `tokens[held_tokens..]` are fed first next
+time), `hash_state` (base64, 112 bytes), `etag`, `usage`, `tier` (informative on disk: the live tier is
+derived again at startup), `state` (`{"bytes", "sha256"}` or `null`) and `engine` (the model backend's
+tag). Ids are 128 random bits in hex.
+
+## How it works
+
+**Locks.** Three, always taken in this order:
+
+* `engine_mutex_`: one mutating operation at a time. Every call into the model backend happens under
+  it, so the backend never sees two calls at once.
+* one mutex per session: readers (`GET`) take it shared, the operation that changes the session takes
+  it unique while it touches the session's fields, and releases it during long engine work (a
+  generation). A `GET` never waits for a generation: it returns the state before the turn.
+* `registry_mutex_`: the id to session map only.
+
+No exception leaves an HTTP handler: expected failures are `ApiError` (status, code, message,
+details), anything else is logged and answered as 500 with a generic message.
+
+**A turn.** (1) Preconditions, then a snapshot of the record: nothing has changed before this point.
+(2) The whole conversation is rendered with the model's chat template and tokenized, and the needed
+capacity is computed; too much is 409 before anything happens. (3) A context of that capacity is
+obtained: reused, grown, or created and either filled from a parked state or left empty. (4) The
+rendered tokens must extend the stored tokens; when they do, only `tokens[held..]` are fed, else
+everything is fed again (`prefix_mismatch`). (5) Generation. The last sampled token, the end of the
+turn, is **not** fed: it stays pending, so the next turn always has a token to feed after a restore. A
+saved state carries no logits, and a recurrent state cannot be rolled back; this is the only way a
+restored context ever gets logits. (6) The conversation with the reply is rendered again to learn the
+tokens of the end-of-turn marker. (7) Commit: the record is written first, then the session.
+
+If anything fails after the engine was touched, the record is untouched and the live context is
+released: the session keeps what it had on disk or in RAM, or becomes `none` and rebuilds.
+
+**The model backend** (`src/llama_engine.cpp`). The model is loaded once (`n_gpu_layers = 99`,
+`split_mode = layer`, `tensor_split = 0.235 / 0.765`, flash attention auto = on) and shared. Every
+session has its own context with a single sequence (`n_seq_max = 1`): a state only loads into a
+context with the same number of KV streams, and two sequences in one context are not bit-identical for
+this model. Context parameters where the library defaults are wrong for this model: `swa_full = false`
+(the default costs four times the VRAM) and `kv_unified = false`.
+
+The conversation is rendered by the Jinja engine of the tree's common library
+(`common_chat_templates_apply`, linked from `libllama-common`): `llama_chat_apply_template()` of
+libllama cannot apply this model's template (it answers -1; it only knows a fixed list). The engine
+returns the prompt in parts, template text and request text; each part is tokenized on its own, and
+special tokens inside request text are never parsed. Assistant tool calls and names are passed to the
+template; the text parts of a content array are joined.
+
+**The state layout** (`src/state_layout.{h,cpp}`) is the one model-specific assumption, kept in one
+place: the reader must consume a state to its exact end, and it refuses cell extensions, cells shared
+by several sequences, rollback snapshots and transposed tensors. At startup the engine writes the
+state of one token, parses it, validates it and loads it into a fresh context; when that fails, no
+state is ever trusted in this run (every promotion re-prefills) and the log says so.
+
+### Micro-batch: the trade-off
+
+The VRAM of a context is dominated by its compute buffers, which scale with the micro-batch, not by
+the KV cache. Measured for this model (GPU0 + GPU1, above the weights; from
+`results/agent-store-test.md`, section 6):
+
+| n_ctx | micro-batch 512 (library default) | 256 | 64 (this server's default) | 16 |
+|---:|---:|---:|---:|---:|
+| 2048 | 672 + 1434 MiB | 392 + 774 | 200 + 294 | 152 + 174 |
+| 8192 | 1512 + 1760 | 860 + 984 | 388 + 420 | 270 + 278 |
+| 32768 | 4488 + 4736 | 2540 + 2664 | 1096 + 1128 | 736 + 744 |
+| 65536 | does not fit | 4780 + 4904 | 2040 + 2072 | 1356 + 1364 |
+
+With about 6.5 GiB free on the second GPU, the default micro-batch allows three 8192-token sessions,
+micro-batch 64 about fifteen. What a smaller micro-batch costs in prompt-processing speed is measured
+by `tests/run-gpu.sh sweep`; the numbers are in `results/kv-server.md`.
+
+## Limitations
+
+* **Logits after a restore.** State moves preserve the state exactly, but above the sliding window
+  (1024 tokens) a restored context attends a different number of padded rows, which changes the kernel's
+  summation order by about 1e-7; a close expert-routing decision can lift that to differences of 1e-3
+  to a few units in single logits (`results/agent-store-test.md`, section 3). In every test the greedy
+  tokens stayed identical. Do not read a logit difference above 1024 tokens as a lost state;
+  `--state-moves off` avoids the path altogether. Bit-identical below 1025 tokens.
+* One generation at a time: the engine mutex serialises all GPU work. Reads are never blocked by it.
+* Growth copies the state through `llama_state_seq_get_data` / `set_data`. `llama_memory_seq_cp` is not
+  a cross-context call in this tree (it works inside one memory and a single-sequence context has no
+  second sequence to copy to).
+* Generation stops at the model's end-of-generation token or at `max_tokens`. There is no streaming,
+  no tool calling during generation, no stop strings, no grammar.
+* The etag covers the messages only: sampling parameters, `max_tokens` included, are not part of it.
+* `412` is final by design: there is no way to adopt a stale etag.
+* A session in `vram` holds a context; sessions in `memory` hold host RAM (about 0.2 to 0.3 GiB for a
+  few thousand tokens at f16). Nothing limits the number of sessions: watch `--evict` and the data
+  directory.
+* The fake engine is a test double: byte tokens, a fixed chat layout, deterministic replies.
