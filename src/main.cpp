@@ -58,6 +58,7 @@ struct Options {
     bool batching = false;
     int slots = 4;
     uint32_t slot_context_tokens = 16384;
+    bool kv_unified = false;
     std::optional<bool> canonical_given;
 };
 
@@ -89,6 +90,7 @@ void usage(std::ostream & out) {
            "                             batch). off (default): one context per session, evaluated in turn\n"
            "  --slots N                  with --batching on: sessions that are live at once (default 4)\n"
            "  --slot-context-tokens N    with --batching on: the largest context_tokens of a session (default 16384)\n"
+           "  --kv-unified on|off        with --batching on: one pool of KV cells for all sessions (default off: one stream each)\n"
            "  --fake-step-us N           fake engine: every evaluation takes this long (test hook)\n"
            "  --debug-feed on|off        test hook: one log line per evaluation (tokens, positions, state size)\n"
            "  --debug-verify-state on|off test hook: every loaded state is read back and compared with what was set\n"
@@ -171,6 +173,8 @@ Options parse_options(int argc, char ** argv) {
             o.batching = parse_switch(value(), arg);
         } else if (arg == "--slots") {
             o.slots = int(parse_int(value(), arg, 1, 64));
+        } else if (arg == "--kv-unified") {
+            o.kv_unified = parse_switch(value(), arg);
         } else if (arg == "--slot-context-tokens") {
             o.slot_context_tokens = uint32_t(parse_int(value(), arg, 1024, 1 << 24));
         } else if (arg == "--fake-step-us") {
@@ -229,6 +233,7 @@ std::unique_ptr<Engine> make_engine(const Options & o) {
     cfg.batching = o.batching;
     cfg.slots = uint32_t(o.slots);
     cfg.slot_context_tokens = o.slot_context_tokens;
+    cfg.kv_unified = o.kv_unified;
     return make_llama_engine(cfg);
 }
 

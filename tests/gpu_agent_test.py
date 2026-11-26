@@ -267,7 +267,7 @@ def passage(i, chars):
 
 def stage_bench():
     s, c = server()
-    chars_per_token = 1.0 if FAKE else 4.3
+    chars_per_token = 1.0 if FAKE else 3.7
     out = {"tag": TAG, "flags": FLAGS, "depth": DEPTH, "tokens": TOKENS, "tool": TOOL, "context": CONTEXT, "fill": [], "decode": [], "agentic": []}
     sessions = [c.put_session(CONTEXT).json["id"] for _ in range(4)]
     etags = [T.EMPTY_ETAG] * 4

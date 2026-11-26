@@ -1071,7 +1071,6 @@ def scenario_stream(c, channels):
     check_eq((done["diagnostics"]["state_source"], done["diagnostics"]["stop_reason"]),
              (plain.json["diagnostics"]["state_source"], plain.json["diagnostics"]["stop_reason"]), "state_source and the finish reason")
     check_eq(c.get(b).json["etag"], done["etag"], "the session has the etag of the done event")
-    check(len([1 for name, d in ev if name == "delta" and "content" in d]) > 1, "the answer comes in several deltas")
     if channels:
         check(thinking and content, "thinking and an answer")
         kinds = "".join("t" if "reasoning_content" in d else "c" for name, d in ev if name == "delta")
@@ -1129,7 +1128,6 @@ def scenario_tools(c):
     check_eq([x["name"] for x in calls], ["get_weather", "add"], "two calls, in order")
     names = [name for name, _ in ev]
     check(names.index("tool_call") < names.index("tool_call_delta") < names.index("tool_call_done"), "tool_call, then tool_call_delta, then tool_call_done")
-    check(len([1 for name, d in ev if name == "tool_call_delta" and d["index"] == 1]) > 1, "the arguments come in several fragments")
     for i, x in enumerate(calls):
         stored = done["message"]["tool_calls"][i]
         check_eq((x["id"], x["name"], x["arguments"]), (stored["id"], stored["function"]["name"], stored["function"]["arguments"]),
@@ -1199,6 +1197,12 @@ def scenario_stop(c):
 def scenario_cancel(c, canonical):
     print("cancel: closing the connection stops the generation%s" % ("" if canonical else " (plain contexts)"))
     before = stats(c)
+    # on this server an evaluation takes 2 ms: a reply arrives in pieces
+    tsid = c.put_session().json["id"]
+    _, _, ev = stream(c, tsid, [user('SAY hello there CALL add {"x": 1, "y": [2, 3], "z": {"deep": true}}')], EMPTY_ETAG, 300, tools=[{"name": "add"}])
+    check(len([1 for name, d in ev if name == "delta" and "content" in d]) > 1, "the answer comes in several deltas")
+    check(len([1 for name, d in ev if name == "tool_call_delta"]) > 1, "the arguments of a call come in several fragments")
+    check_eq(json.loads(assemble(ev)[2][0]["arguments"]), {"x": 1, "y": [2, 3], "z": {"deep": True}}, "and add up to the arguments")
     sid = c.put_session(16384).json["id"]
     first = c.turn(sid, "first")
     status, _, ev = stream(c, sid, [user("write a very long text")], first.json["etag"], 4000, close_after=5)

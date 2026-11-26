@@ -94,16 +94,46 @@ case "$STAGE" in
     run kv-main python3 tests/gpu_test.py main
     ;;
   agent) run kv-agent python3 tests/gpu_agent_test.py agent ;;
-  bench-4k-serial)    KV_BENCH_DEPTH=4096  KV_BENCH_CONTEXT=8192  KV_BENCH_TAG=4k-serial    KV_SERVER_FLAGS="" run kv-bench-4k-serial python3 tests/gpu_agent_test.py bench ;;
-  bench-4k-plain)     KV_BENCH_DEPTH=4096  KV_BENCH_CONTEXT=8192  KV_BENCH_TAG=4k-plain     KV_SERVER_FLAGS="--canonical-state off" run kv-bench-4k-plain python3 tests/gpu_agent_test.py bench ;;
-  bench-4k-batching)  KV_BENCH_DEPTH=4096  KV_BENCH_CONTEXT=8192  KV_BENCH_TAG=4k-batching  KV_SERVER_FLAGS="--batching on --slots 4 --slot-context-tokens 8192" run kv-bench-4k-batching python3 tests/gpu_agent_test.py bench ;;
-  bench-16k-serial)   KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=24576 KV_BENCH_TAG=16k-serial   KV_SERVER_FLAGS="" run kv-bench-16k-serial python3 tests/gpu_agent_test.py bench ;;
-  bench-16k-plain)    KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=24576 KV_BENCH_TAG=16k-plain    KV_SERVER_FLAGS="--canonical-state off" run kv-bench-16k-plain python3 tests/gpu_agent_test.py bench ;;
-  bench-16k-batching) KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=24576 KV_BENCH_TAG=16k-batching KV_SERVER_FLAGS="--batching on --slots 4 --slot-context-tokens 24576" run kv-bench-16k-batching python3 tests/gpu_agent_test.py bench ;;
+  v2a)
+    # one lock for the three runs at 4,000 tokens (about 7 minutes)
+    KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-serial   KV_SERVER_FLAGS="" run kv-bench-4k-serial python3 tests/gpu_agent_test.py bench
+    KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-plain    KV_SERVER_FLAGS="--canonical-state off" run kv-bench-4k-plain python3 tests/gpu_agent_test.py bench
+    KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-batching KV_SERVER_FLAGS="--batching on --slots 4 --slot-context-tokens 16384" run kv-bench-4k-batching python3 tests/gpu_agent_test.py bench
+    ;;
+  v2c)
+    # the micro-batch: prompt processing against VRAM, one context per session
+    KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-serial-ub256 KV_SERVER_FLAGS="--ubatch 256" run kv-bench-4k-serial-ub256 python3 tests/gpu_agent_test.py bench
+    KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-batching-unified KV_SERVER_FLAGS="--batching on --kv-unified on --slots 4 --slot-context-tokens 16384" run kv-bench-4k-batching-unified python3 tests/gpu_agent_test.py bench
+    ;;
+  v2d)
+    # the library alone at a depth of 4,096 tokens: the contexts in turn, one thread each, one batch (streams of their own, one pool)
+    B="$HERE/bin/kv-sched-bench --model $ROOT/models/inkling-2-mini/Inkling-2-Mini-IQ4_NL.gguf --depth 4096 --tokens 96"
+    run sched-rr-1 $B --mode rr --streams 1
+    run sched-rr-2 $B --mode rr --streams 2
+    run sched-threads-2 $B --mode threads --streams 2
+    run sched-threads-4 $B --mode threads --streams 4
+    run sched-batch-2 $B --mode batch --streams 2
+    run sched-batch-4 $B --mode batch --streams 4
+    run sched-batch-2-unified $B --mode batch --streams 2 --kv-unified 1
+    run sched-batch-4-unified $B --mode batch --streams 4 --kv-unified 1
+    ;;
+  v2b)
+    # one lock for the two runs at 16,000 tokens and the main stage with the default settings (about 12 minutes)
+    KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=32768 KV_BENCH_TAG=16k-serial   KV_SERVER_FLAGS="" run kv-bench-16k-serial python3 tests/gpu_agent_test.py bench
+    KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=32768 KV_BENCH_TAG=16k-batching KV_SERVER_FLAGS="--batching on --slots 4 --slot-context-tokens 32768" run kv-bench-16k-batching python3 tests/gpu_agent_test.py bench
+    run kv-main python3 tests/gpu_test.py main
+    KV_AB_CHARS=6000 KV_AB_TAG=canon-default KV_SERVER_FLAGS="--debug-feed on --debug-verify-state on" run kv-ab-canon-default python3 tests/gpu_test.py ab
+    ;;
+  bench-4k-serial)    KV_BENCH_DEPTH=4096  KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-serial    KV_SERVER_FLAGS="" run kv-bench-4k-serial python3 tests/gpu_agent_test.py bench ;;
+  bench-4k-plain)     KV_BENCH_DEPTH=4096  KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-plain     KV_SERVER_FLAGS="--canonical-state off" run kv-bench-4k-plain python3 tests/gpu_agent_test.py bench ;;
+  bench-4k-batching)  KV_BENCH_DEPTH=4096  KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-batching  KV_SERVER_FLAGS="--batching on --slots 4 --slot-context-tokens 16384" run kv-bench-4k-batching python3 tests/gpu_agent_test.py bench ;;
+  bench-16k-serial)   KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=32768 KV_BENCH_TAG=16k-serial   KV_SERVER_FLAGS="" run kv-bench-16k-serial python3 tests/gpu_agent_test.py bench ;;
+  bench-16k-plain)    KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=32768 KV_BENCH_TAG=16k-plain    KV_SERVER_FLAGS="--canonical-state off" run kv-bench-16k-plain python3 tests/gpu_agent_test.py bench ;;
+  bench-16k-batching) KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=32768 KV_BENCH_TAG=16k-batching KV_SERVER_FLAGS="--batching on --slots 4 --slot-context-tokens 32768" run kv-bench-16k-batching python3 tests/gpu_agent_test.py bench ;;
   all)
     run kv-smoke python3 tests/gpu_test.py smoke
     run kv-main  python3 tests/gpu_test.py main
     run kv-sweep python3 tests/gpu_test.py sweep
     ;;
-  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|all]" >&2; exit 2 ;;
+  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|all]" >&2; exit 2 ;;
 esac

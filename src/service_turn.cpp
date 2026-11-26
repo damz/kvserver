@@ -583,8 +583,10 @@ bool Service::round() {
     }
 
     // 3. One evaluation: a token of every turn that is generating, and a chunk of a prompt. With an
-    //    engine that evaluates one context at a time, one prompt per round takes its chunk, in rotation,
-    //    so a long prompt delays the others by one chunk per token and not by its whole length.
+    //    engine that evaluates one context at a time, one prompt per round takes its chunk: a long prompt
+    //    delays the turns that generate by one chunk per token and not by its whole length. Among several
+    //    prompts the one of the highest priority with the least left to process goes first: a short
+    //    prompt does not wait behind a long one, and rotating them would make every one of them late.
     struct Item {
         WorkPtr w;
         Feed feed;
@@ -607,10 +609,18 @@ bool Service::round() {
         }
     }
     if (!prompts.empty()) {
-        const size_t first = engine_.batches() ? 0 : prefill_turn_++ % prompts.size();
+        const auto left = [](const WorkPtr & w) { return w->prompt.tokens.size() - w->next; };
+        size_t first = 0;
+        for (size_t i = 1; i < prompts.size(); i++) {
+            const Priority a = prompts[i]->turn->request().priority;
+            const Priority b = prompts[first]->turn->request().priority;
+            if (a > b || (a == b && left(prompts[i]) < left(prompts[first]))) {
+                first = i;
+            }
+        }
         const size_t count = engine_.batches() ? prompts.size() : 1;
         for (size_t i = 0; i < count; i++) {
-            const WorkPtr & w = prompts[first + i];
+            const WorkPtr & w = prompts[engine_.batches() ? i : first];
             const size_t n = std::min<size_t>(chunk(), w->prompt.tokens.size() - w->next);
             items.push_back(Item{w, Feed{w->s->ctx, w->prompt.tokens.data() + w->next, n, w->next + n == w->prompt.tokens.size()}});
         }

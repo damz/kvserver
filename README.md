@@ -318,8 +318,10 @@ order. `temperature` 0 selects the most probable token.
 
 One engine thread makes every call into the model. It advances all active turns in rounds: per round,
 one token for every turn that is generating, and one chunk (`--prefill-chunk`, by default the
-micro-batch) of one prompt, in rotation among the turns that still have a prompt to process. A long
-prompt therefore delays the others by one chunk per token instead of stalling them, and a request for
+micro-batch) of one prompt. A long prompt therefore delays the turns that generate by one chunk per
+token instead of stalling them. Among several prompts, the one with the least left to process (of the
+highest priority) goes first: a short prompt does not wait behind a long one, and rotating them would
+delay all of them. A request for
 another session (a `PATCH`, a `GET /stats`) waits for one round at most. At most `--max-active` turns
 are active; the others wait in order of priority (`X-Priority: low|normal|high`), then of arrival. A
 `low` turn takes every other round while a higher one is active.

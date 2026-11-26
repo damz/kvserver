@@ -24,6 +24,8 @@ struct LlamaEngineConfig {
     bool batching = false;
     uint32_t slots = 4;
     uint32_t slot_context_tokens = 16384;
+    // With batching: one pool of KV cells for all sequences (the library's kv_unified) instead of one stream per sequence.
+    bool kv_unified = false;
     // Loads the vocabulary and the chat template only: no weights, no GPU, no context. For the offline
     // tests of rendering and parsing (kv-offline-tests).
     bool vocab_only = false;

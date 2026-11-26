@@ -430,7 +430,7 @@ ContextPtr LlamaEngine::new_context(uint32_t n_ctx, uint32_t n_seq) {
     p.type_v = GGML_TYPE_F16;
     p.offload_kqv = true;
     p.swa_full = false;
-    p.kv_unified = false;
+    p.kv_unified = cfg_.batching && cfg_.kv_unified;
     p.no_perf = true;
     return ContextPtr(llama_init_from_model(model_.get(), p));
 }

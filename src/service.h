@@ -251,7 +251,6 @@ private:
     std::atomic<bool> stopping_{false};
     std::chrono::steady_clock::time_point stop_at_;
     uint64_t rounds_ = 0;
-    size_t prefill_turn_ = 0;   // rotates the prompt chunks between the turns that have one
 
     struct Counters {
         uint64_t turns = 0, failed = 0, cancelled = 0;
