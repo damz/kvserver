@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -60,6 +61,7 @@ struct Options {
     uint32_t slot_context_tokens = 16384;
     bool kv_unified = false;
     int vram_reserve_mib = 512;
+    bool fused_visit = true;
     std::optional<bool> canonical_given;
 };
 
@@ -91,6 +93,8 @@ void usage(std::ostream & out) {
            "                             batch). off (default): one context per session, evaluated in turn\n"
            "  --slots N                  with --batching on: sessions that are live at once (default 4)\n"
            "  --slot-context-tokens N    with --batching on: the largest context_tokens of a session (default 16384)\n"
+           "  --fused-visit on|off       off: the kernels of the fused layer visit are not used. Slower decoding (13 to 16 %),\n"
+           "                             and the same tokens give the same logits whatever memory the context got (default on)\n"
            "  --vram-reserve-mb N        VRAM that stays free on every GPU when a context is created (default 512); a context\n"
            "                             that would leave less is refused with 409 vram_full\n"
            "  --kv-unified on|off        with --batching on: one pool of KV cells for all sessions (default off: one stream each)\n"
@@ -176,6 +180,8 @@ Options parse_options(int argc, char ** argv) {
             o.batching = parse_switch(value(), arg);
         } else if (arg == "--slots") {
             o.slots = int(parse_int(value(), arg, 1, 64));
+        } else if (arg == "--fused-visit") {
+            o.fused_visit = parse_switch(value(), arg);
         } else if (arg == "--vram-reserve-mb") {
             o.vram_reserve_mib = int(parse_int(value(), arg, 0, 1 << 20));
         } else if (arg == "--kv-unified") {
@@ -240,6 +246,12 @@ std::unique_ptr<Engine> make_engine(const Options & o) {
     cfg.slot_context_tokens = o.slot_context_tokens;
     cfg.kv_unified = o.kv_unified;
     cfg.vram_reserve_bytes = size_t(o.vram_reserve_mib) << 20;
+    if (!o.fused_visit) {
+        // The CUDA backend reads the list of the fusions to leave out from the environment, at its first evaluation.
+        const char * set = std::getenv("GGML_CUDA_FUSION_DISABLE");
+        const std::string list = set && *set ? std::string(set) + ",visit" : "visit";
+        setenv("GGML_CUDA_FUSION_DISABLE", list.c_str(), 1);
+    }
     return make_llama_engine(cfg);
 }
 

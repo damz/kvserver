@@ -61,6 +61,13 @@ about 0.4 GiB of VRAM on each GPU, of 24,576 tokens about 0.9 GiB; a state is 16
 token; `PATCH vram` from memory or disk takes about one second for a few thousand tokens; rebuilding from
 tokens costs what the prompt cost.
 
+Speed on 2 x RTX A4000, default flags: prompt processing 500 to 530 tok/s (a tool result of 2,000
+tokens takes 4 s before the first token); decoding 58 tok/s for one session, and the same total
+shared between the sessions that generate at once (28 each for two, 14 each for four). The first
+token of a turn that adds a short message comes after 0.4 s at 4,000 tokens of history and 0.8 s at
+18,000. A turn after tool results reuses the whole history from the KV state (534 of 556 prompt tokens
+in the test with two tools).
+
 ## A turn
 
 ```
@@ -163,8 +170,11 @@ and then fails with 412, because the etag moved.
 - `GET /stats`: `turns.active`, `turns.queued`, `limits`, `sessions.by_tier`,
   `memory.vram_free_bytes`, `memory.vram_contexts_bytes`, `memory.ram_states_bytes`,
   `memory.disk_states_bytes`, `tokens.cache_hit_rate`, `throughput`, `states_lost`.
-- With the default flags a reply at temperature 0 does not depend on what else runs or where the
-  state was parked. `--batching on` gives more tokens per second in total and removes that guarantee.
+- A reply at temperature 0 does not depend on what else runs or where the state was parked when the
+  server runs with `--fused-visit off` (13 to 16 % slower decoding) and the default
+  `--canonical-state on`. With the default kernels a reply can differ between two runs of the same
+  conversation. `--batching on --kv-unified on` gives more tokens per second in total for two or more
+  sessions (78 against 55 for four) and makes a reply depend on what shares the batch.
 
 ## Recommended lifecycle for an agent
 

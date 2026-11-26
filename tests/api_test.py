@@ -292,7 +292,7 @@ def scenario_openapi(c):
     matches(r.json, schemas["ContinuationResponse"], "continuation")
     matches(r.json["diagnostics"]["timings_ms"], schemas["Timings"], "timings")
     matches(c.patch(sid, "disk").json, schemas["Session"], "session on disk")
-    is_error(c.get(sid[:-1] + "0"), 404, "session_not_found")
+    is_error(c.get(sid[:-1] + ("1" if sid.endswith("0") else "0")), 404, "session_not_found")
     is_error(c.call("PATCH", "/sessions/" + sid, {"tier": "gpu"}), 422, "validation_failed")
     error = c.call("PATCH", "/sessions/" + sid, {"tier": "gpu"}).json
     matches(error, schemas["Error"], "error")

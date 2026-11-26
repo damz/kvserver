@@ -139,6 +139,29 @@ case "$STAGE" in
     run kv-main python3 tests/gpu_test.py main
     GGML_CUDA_FUSION_DISABLE=visit run kv-main-novisit python3 tests/gpu_test.py main
     ;;
+  v2h)
+    # one batch, a stream per sequence, with 16,384 tokens of capacity per sequence as in the server
+    B="$HERE/bin/kv-sched-bench --model $ROOT/models/inkling-2-mini/Inkling-2-Mini-IQ4_NL.gguf --depth 4096 --tokens 96 --mode batch --ctx 16384"
+    run sched-batch-2-ctx16k $B --streams 2 --seqs 4
+    run sched-batch-4-ctx16k $B --streams 4
+    ;;
+  v2i)
+    # does a context compute the same in memory that another context used before? One stream, 64 tokens,
+    # after a context of the same size held 1,400 other tokens and was freed; with and without the fused visit
+    B="$HERE/bin/kv-sched-bench --model $ROOT/models/inkling-2-mini/Inkling-2-Mini-IQ4_NL.gguf --depth 1500 --tokens 64 --mode rr --streams 1"
+    run sched-warm-none $B
+    run sched-warm-1400 $B --warm 1400
+    run sched-warm-1400-again $B --warm 1400
+    run sched-warm-700 $B --warm 700
+    GGML_CUDA_FUSION_DISABLE=visit run sched-warm-1400-novisit $B --warm 1400
+    ;;
+  v2j)
+    # the default server and the server without the fused visit: the main stage, the A/B across tiers, and the speed
+    KV_SERVER_FLAGS="--fused-visit off" run kv-main-exact python3 tests/gpu_test.py main
+    KV_AB_CHARS=6000 KV_AB_TAG=canon-exact KV_SERVER_FLAGS="--debug-feed on --debug-verify-state on --fused-visit off" run kv-ab-canon-exact python3 tests/gpu_test.py ab
+    KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-exact KV_SERVER_FLAGS="--fused-visit off" run kv-bench-4k-exact python3 tests/gpu_agent_test.py bench
+    KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=12288 KV_BENCH_TAG=4k-serial-ub256 KV_SERVER_FLAGS="--ubatch 256" run kv-bench-4k-serial-ub256 python3 tests/gpu_agent_test.py bench
+    ;;
   v2b)
     # one lock for the two runs at 16,000 tokens and the main stage with the default settings (about 12 minutes)
     KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=32768 KV_BENCH_TAG=16k-serial   KV_SERVER_FLAGS="" run kv-bench-16k-serial python3 tests/gpu_agent_test.py bench
@@ -157,5 +180,5 @@ case "$STAGE" in
     run kv-main  python3 tests/gpu_test.py main
     run kv-sweep python3 tests/gpu_test.py sweep
     ;;
-  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|all]" >&2; exit 2 ;;
+  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|v2h|v2i|v2j|all]" >&2; exit 2 ;;
 esac

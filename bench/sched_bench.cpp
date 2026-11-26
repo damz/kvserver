@@ -40,6 +40,8 @@ struct Options {
     int threads = 16;
     int random = 0;     // 1: random tokens and no read of the logits, as llama-bench does
     int fa = -1;        // flash attention: -1 auto, 0 off, 1 on
+    int warm = 0;       // before the streams: a context of the same size holds this many other tokens, decodes 16, and is freed
+    int ctx = 0;        // tokens of context per stream (0: depth + tokens + 1024, rounded up to 256)
     int stagger = 0;    // stream i holds depth - i * stagger tokens
     int seqs = 0;       // mode batch: sequences of the shared context (0: one per stream); the others stay empty
     int extra_at = -1;  // mode rr: after this many decode steps another context is created (and never used)
@@ -72,6 +74,8 @@ Options parse(int argc, char ** argv) {
         else if (k == "--fa") o.fa = std::stoi(v);
         else if (k == "--extra-at") o.extra_at = std::stoi(v);
         else if (k == "--stagger") o.stagger = std::stoi(v);
+        else if (k == "--ctx") o.ctx = std::stoi(v);
+        else if (k == "--warm") o.warm = std::stoi(v);
         else if (k == "--seqs") o.seqs = std::stoi(v);
         else die("unknown option " + k);
     }
@@ -180,7 +184,7 @@ int main(int argc, char ** argv) {
     all.resize(size_t(n_all));
 
     const bool shared = o.mode == "batch";
-    const uint32_t per_stream = uint32_t((o.depth + o.tokens + 1024 + 255) / 256 * 256);
+    const uint32_t per_stream = o.ctx > 0 ? uint32_t(o.ctx) : uint32_t((o.depth + o.tokens + 1024 + 255) / 256 * 256);
     const auto make = [&](uint32_t n_ctx, uint32_t n_seq) {
         llama_context_params p = llama_context_default_params();
         p.n_ctx = n_ctx;
@@ -202,6 +206,21 @@ int main(int argc, char ** argv) {
         }
         return ctx;
     };
+
+    if (o.warm > 0) {
+        // the memory of this context is free again when the streams are created: they can get it, with its contents
+        Stream w;
+        w.ctx = make(per_stream, 1);
+        w.batch = llama_batch_ext_init(w.ctx);
+        w.prompt.assign(all.begin() + 2991, all.begin() + 2991 + o.warm);
+        prefill(w, std::max(o.batch, o.ubatch), n_vocab);
+        for (int k = 0; k < 16; k++) {
+            step_alone(w, n_vocab, false);
+        }
+        llama_synchronize(w.ctx);
+        llama_batch_ext_free(w.batch);
+        llama_free(w.ctx);
+    }
 
     std::vector<Stream> streams(size_t(o.streams));
     const uint32_t n_seq = uint32_t(std::max(o.seqs, o.streams));

@@ -55,6 +55,9 @@ curl -s -X PATCH localhost:8080/sessions/6148f314... -H 'Content-Type: applicati
 | `--prefill-chunk N` | `0` (the micro-batch) | prompt tokens per evaluation while other turns wait |
 | `--batching on\|off` | `off` | `on`: one context with one sequence per live session, all active turns in one evaluation (see "Several turns at once") |
 | `--slots N`, `--slot-context-tokens N` | `4`, `16384` | with `--batching on`: sessions in vram at once, and the largest `context_tokens` |
+| `--kv-unified on\|off` | `off` | with `--batching on`: one pool of KV cells for all sessions, not one stream each. The mode that gains throughput with the number of sessions |
+| `--fused-visit on\|off` | `on` | `off`: the fused layer visit of the kernels is not used (sets `GGML_CUDA_FUSION_DISABLE=visit`). Decoding is 13 to 16 % slower, and replies are bit-identical across runs and state moves (see "Exact replies") |
+| `--vram-reserve-mb N` | `512` | VRAM that stays free on every GPU when a context is created; a context that would leave less is refused with 409 `vram_full`. An evaluation allocates work buffers, and the library aborts the process when that fails |
 | `--canonical-state on\|off` | `on` (`off` with `--batching on`) | every turn continues from a restored state, so the reply does not depend on where the state was parked (one save and load of the state per turn) |
 | `--state-moves on\|off` | `on` | `off`: never trust a saved state; `PATCH vram` always processes the tokens again |
 | `--max-context-tokens N` | `65536` | the upper bound of `context_tokens` |
@@ -330,12 +333,29 @@ are active; the others wait in order of priority (`X-Priority: low|normal|high`)
 |---|---|---|
 | model contexts | one per session in `vram`, one sequence each | one for all, `--slots` sequences of `--slot-context-tokens` |
 | a round | one evaluation per active turn, one after the other | one evaluation for all active turns |
-| a reply at temperature 0 | the same as when the session runs alone | depends on what shares the batch (near-tie tokens flip) |
+| a reply at temperature 0 | the same as when the session runs alone, with `--fused-visit off` (see "Exact replies") | depends on what shares the batch (near-tie tokens flip) |
 | the fused layer visit of the kernels | used (one token per evaluation) | not used when two or more turns share a batch |
 | `context_tokens` | any, per session; resizable | at most `--slot-context-tokens` |
 | `--canonical-state` default | `on` | `off` |
 
-Measured throughput for both: `../../results/kv-server.md`.
+Measured throughput for both: `../../results/kv-server.md`. On this tree `--batching on` with a stream
+per session is slower than the default for two and four sessions; `--batching on --kv-unified on`
+is the mode that gains with the number of sessions (78 tok/s in total for four, against 55).
+
+### Exact replies
+
+Two things decide whether the same conversation gives the same reply at temperature 0:
+
+* `--canonical-state on` (default) removes the difference between a live context and a restored one.
+* `--fused-visit off` removes a difference that the fused layer visit of the kernels adds: with it
+  (the default, 13 to 16 % faster), the same tokens in a context that was created after another one was
+  freed can give other logits (differences of about 1 on single logits, and a changed reply in some
+  turns). `tests/run-gpu.sh main` fails 4 to 6 of its 241 checks with the fused visit and none
+  without it.
+
+For bit-identical replies across runs, tiers and restarts: `--fused-visit off` with the default
+`--canonical-state on`. For speed: the defaults, or `--canonical-state off` on top (first token about
+240 ms earlier at 4,000 tokens, 650 ms at 18,000).
 
 Speculative decoding with the DSpark drafter is not part of the scheduler (see the results file for
 the reasons and the figures).
