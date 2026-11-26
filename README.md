@@ -517,6 +517,39 @@ fork is not possible: it needs no second context.
 
 Costs of these calls, measured: `../../results/kv-server.md`.
 
+## Long contexts
+
+`--max-context-tokens N` sets the upper bound of `context_tokens` (default 65536; the flag accepts up
+to 16,777,216). What was checked for conversations of 200,000 to 400,000 tokens and contexts up to a
+million:
+
+* **Indexes.** Tokens and positions are 32-bit signed in the library and here; counts and byte sizes
+  are 64-bit. Nothing counts in 16 bits. The unit test `long_contexts_and_the_share_of_one_session`
+  runs a conversation of 600,000 tokens in a context of 1,000,000 on the fake engine: turns, a move to
+  memory and back, checkpoints, an ephemeral turn.
+* **Request bodies.** A replay of a conversation costs about 4 bytes of JSON per token: 1.2 MB for
+  300,000 tokens, far below the 64 MiB of `--max-body-mb`. At most 65,536 messages per request.
+* **The record.** `meta.json` holds the token ids as a JSON array and is rewritten at every committed
+  turn: about 7 bytes per token (2.8 MB at 400,000 tokens).
+* **State sizes.** 164 MiB plus 32 KiB per token: 3.2 GiB at 100,000 tokens, 6.3 GiB at 200,000, 9.3
+  GiB at 300,000, 12.4 GiB at 400,000. A state is one buffer in host RAM while it is saved, loaded or
+  parked in `memory`, and one file in `disk`. `PATCH memory` and `PATCH disk` hash it (SHA-256).
+  Every turn under `--canonical-state on` holds one such buffer while it runs, and so does an
+  ephemeral turn.
+* **Checkpoints.** Bounded by `--checkpoints`, `--checkpoint-session-share` and
+  `--checkpoint-budget-mb` (see "Checkpoints"). With the defaults (3, 50 %, 16 GiB) a session keeps
+  the checkpoints that fit into 8 GiB: at 200,000 tokens the one of its last turn, at 300,000 none.
+  Without a checkpoint `PUT messages` empties the context and the next continuation processes the
+  conversation again; an ephemeral turn does not need one (it keeps its own state while it runs).
+  Raise the budget on a host that has the RAM.
+* **VRAM** is the limit that binds. A context costs about 190 MiB plus 29 KiB per token on the fuller
+  GPU of this host (micro-batch 64, F16 cache). With the q8 model 8.5 GiB are free there: contexts up
+  to 250,000 tokens fit, 300,000 do not (409 `vram_full`). Measured figures, growth included:
+  `../../results/kv-server.md`.
+* **Growth.** `PATCH context_tokens` on a session in `vram` holds the old and the new context for a
+  moment. When the two do not fit: `PATCH memory`, `PATCH context_tokens` (the record only), `PATCH
+  vram` (one context).
+
 ## Several turns at once
 
 One engine thread makes every call into the model. It advances all active turns in rounds: per round,

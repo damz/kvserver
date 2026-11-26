@@ -102,7 +102,7 @@ class Client:
         if data is not None:
             # putrequest()/endheaders() do not frame the body themselves, request() would
             hdrs.append(("Content-Length", str(len(data))))
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=getattr(self, "timeout", 120))
         try:
             # header by header: a field may appear more than once (two If-Match lines are one list)
             conn.putrequest(method, path)

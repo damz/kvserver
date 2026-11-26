@@ -515,6 +515,7 @@ def stage_long():
     KV_BENCH_DEPTH tokens in a context of KV_BENCH_CONTEXT: turn, ephemeral turn, PUT messages, parking."""
     s, c = server()
     part = os.environ.get("KV_LONG_PART", "sizes")
+    c.timeout = 3600   # a prompt of 150,000 tokens takes five minutes
     out = {"tag": TAG, "flags": FLAGS, "part": part, "model": MODEL}
 
     def timed(method, path, body=None):
