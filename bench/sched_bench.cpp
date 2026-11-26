@@ -40,6 +40,9 @@ struct Options {
     int threads = 16;
     int random = 0;     // 1: random tokens and no read of the logits, as llama-bench does
     int fa = -1;        // flash attention: -1 auto, 0 off, 1 on
+    int stagger = 0;    // stream i holds depth - i * stagger tokens
+    int seqs = 0;       // mode batch: sequences of the shared context (0: one per stream); the others stay empty
+    int extra_at = -1;  // mode rr: after this many decode steps another context is created (and never used)
 };
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -67,6 +70,9 @@ Options parse(int argc, char ** argv) {
         else if (k == "--threads") o.threads = std::stoi(v);
         else if (k == "--random") o.random = std::stoi(v);
         else if (k == "--fa") o.fa = std::stoi(v);
+        else if (k == "--extra-at") o.extra_at = std::stoi(v);
+        else if (k == "--stagger") o.stagger = std::stoi(v);
+        else if (k == "--seqs") o.seqs = std::stoi(v);
         else die("unknown option " + k);
     }
     if (o.model.empty() || (o.mode != "rr" && o.mode != "threads" && o.mode != "batch") || o.streams < 1) {
@@ -83,6 +89,7 @@ struct Stream {
     std::vector<llama_token> out;
     llama_pos pos = 0;
     llama_token last = 0;
+    std::vector<double> sums;   // per decode step: a weighted sum of the logits, to compare two runs
 };
 
 llama_token argmax(const float * logits, int32_t n_vocab) {
@@ -131,7 +138,13 @@ void step_alone(Stream & s, int32_t n_vocab, bool random) {
         llama_synchronize(s.ctx);
         s.last = llama_token(std::rand() % n_vocab);
     } else {
-        s.last = argmax(llama_get_logits_ith(s.ctx, -1), n_vocab);
+        const float * logits = llama_get_logits_ith(s.ctx, -1);
+        double sum = 0.0;
+        for (int32_t i = 0; i < n_vocab; i++) {
+            sum += double(logits[i]) * double(i % 7 + 1);
+        }
+        s.sums.push_back(sum);
+        s.last = argmax(logits, n_vocab);
     }
     s.out.push_back(s.last);
 }
@@ -191,14 +204,15 @@ int main(int argc, char ** argv) {
     };
 
     std::vector<Stream> streams(size_t(o.streams));
-    llama_context * common = shared ? make(per_stream * uint32_t(o.streams), uint32_t(o.streams)) : nullptr;
+    const uint32_t n_seq = uint32_t(std::max(o.seqs, o.streams));
+    llama_context * common = shared ? make(per_stream * n_seq, n_seq) : nullptr;
     llama_batch_ext * common_batch = shared ? llama_batch_ext_init(common) : nullptr;
     for (int i = 0; i < o.streams; i++) {
         Stream & s = streams[size_t(i)];
         s.ctx = shared ? common : make(per_stream, 1);
         s.batch = shared ? common_batch : llama_batch_ext_init(s.ctx);
         s.seq = shared ? i : 0;
-        s.prompt.assign(all.begin() + 997 * i, all.begin() + 997 * i + o.depth);
+        s.prompt.assign(all.begin() + 997 * i, all.begin() + 997 * i + o.depth - i * o.stagger);
     }
 
     // prefill, one stream after the other
@@ -212,8 +226,14 @@ int main(int argc, char ** argv) {
     // decode
     const int steps = o.tokens - 1;
     const double t1 = now();
+    llama_context * extra = nullptr;
+    double t_extra = 0.0;
     if (o.mode == "rr") {
         for (int k = 0; k < steps; k++) {
+            if (k == o.extra_at) {
+                extra = make(per_stream, 1);
+                t_extra = now() - t1;
+            }
             for (Stream & s : streams) {
                 step_alone(s, n_vocab, o.random != 0);
             }
@@ -260,7 +280,14 @@ int main(int argc, char ** argv) {
         }
         std::printf("]");
     }
+    std::printf("],\"extra_at\":%d,\"seconds_before_extra\":%.3f,\"logit_sums\":[", o.extra_at, t_extra);
+    for (size_t j = 0; j < streams[0].sums.size(); j++) {
+        std::printf("%s%.6f", j ? "," : "", streams[0].sums[j]);
+    }
     std::printf("],\"graphs_reused\":%d}\n", llama_perf_context(streams[0].ctx).n_reused);
+    if (extra) {
+        llama_free(extra);
+    }
     std::fflush(stdout);
 
     for (Stream & s : streams) {

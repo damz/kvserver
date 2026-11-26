@@ -102,7 +102,7 @@ case "$STAGE" in
     ;;
   v2c)
     # the micro-batch: prompt processing against VRAM, one context per session
-    KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-serial-ub256 KV_SERVER_FLAGS="--ubatch 256" run kv-bench-4k-serial-ub256 python3 tests/gpu_agent_test.py bench
+    KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=12288 KV_BENCH_TAG=4k-serial-ub256 KV_SERVER_FLAGS="--ubatch 256" run kv-bench-4k-serial-ub256 python3 tests/gpu_agent_test.py bench
     KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-batching-unified KV_SERVER_FLAGS="--batching on --kv-unified on --slots 4 --slot-context-tokens 16384" run kv-bench-4k-batching-unified python3 tests/gpu_agent_test.py bench
     ;;
   v2d)
@@ -116,6 +116,28 @@ case "$STAGE" in
     run sched-batch-4 $B --mode batch --streams 4
     run sched-batch-2-unified $B --mode batch --streams 2 --kv-unified 1
     run sched-batch-4-unified $B --mode batch --streams 4 --kv-unified 1
+    ;;
+  v2e)
+    # does a context that is created later change what an existing context computes? One stream, 64 tokens;
+    # with and without a second context created after 24 steps; then the same without the fused visit
+    B="$HERE/bin/kv-sched-bench --model $ROOT/models/inkling-2-mini/Inkling-2-Mini-IQ4_NL.gguf --depth 1500 --tokens 64 --mode rr --streams 1"
+    run sched-extra-none $B
+    run sched-extra-24 $B --extra-at 24
+    GGML_CUDA_FUSION_DISABLE=visit run sched-extra-none-novisit $B
+    GGML_CUDA_FUSION_DISABLE=visit run sched-extra-24-novisit $B --extra-at 24
+    ;;
+  v2f)
+    # one batch for sequences that do not hold the same number of tokens, and with empty sequences beside them
+    B="$HERE/bin/kv-sched-bench --model $ROOT/models/inkling-2-mini/Inkling-2-Mini-IQ4_NL.gguf --depth 4096 --tokens 96 --mode batch"
+    run sched-batch-2-stagger $B --streams 2 --stagger 700
+    run sched-batch-4-stagger $B --streams 4 --stagger 700
+    run sched-batch-2-of-4 $B --streams 2 --seqs 4
+    run sched-batch-1-of-4 $B --streams 1 --seqs 4
+    ;;
+  v2g)
+    # the main stage twice: with the fused layer visit, and without it
+    run kv-main python3 tests/gpu_test.py main
+    GGML_CUDA_FUSION_DISABLE=visit run kv-main-novisit python3 tests/gpu_test.py main
     ;;
   v2b)
     # one lock for the two runs at 16,000 tokens and the main stage with the default settings (about 12 minutes)
@@ -135,5 +157,5 @@ case "$STAGE" in
     run kv-main  python3 tests/gpu_test.py main
     run kv-sweep python3 tests/gpu_test.py sweep
     ;;
-  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|all]" >&2; exit 2 ;;
+  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|all]" >&2; exit 2 ;;
 esac

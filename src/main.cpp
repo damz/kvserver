@@ -59,6 +59,7 @@ struct Options {
     int slots = 4;
     uint32_t slot_context_tokens = 16384;
     bool kv_unified = false;
+    int vram_reserve_mib = 512;
     std::optional<bool> canonical_given;
 };
 
@@ -90,6 +91,8 @@ void usage(std::ostream & out) {
            "                             batch). off (default): one context per session, evaluated in turn\n"
            "  --slots N                  with --batching on: sessions that are live at once (default 4)\n"
            "  --slot-context-tokens N    with --batching on: the largest context_tokens of a session (default 16384)\n"
+           "  --vram-reserve-mb N        VRAM that stays free on every GPU when a context is created (default 512); a context\n"
+           "                             that would leave less is refused with 409 vram_full\n"
            "  --kv-unified on|off        with --batching on: one pool of KV cells for all sessions (default off: one stream each)\n"
            "  --fake-step-us N           fake engine: every evaluation takes this long (test hook)\n"
            "  --debug-feed on|off        test hook: one log line per evaluation (tokens, positions, state size)\n"
@@ -173,6 +176,8 @@ Options parse_options(int argc, char ** argv) {
             o.batching = parse_switch(value(), arg);
         } else if (arg == "--slots") {
             o.slots = int(parse_int(value(), arg, 1, 64));
+        } else if (arg == "--vram-reserve-mb") {
+            o.vram_reserve_mib = int(parse_int(value(), arg, 0, 1 << 20));
         } else if (arg == "--kv-unified") {
             o.kv_unified = parse_switch(value(), arg);
         } else if (arg == "--slot-context-tokens") {
@@ -234,6 +239,7 @@ std::unique_ptr<Engine> make_engine(const Options & o) {
     cfg.slots = uint32_t(o.slots);
     cfg.slot_context_tokens = o.slot_context_tokens;
     cfg.kv_unified = o.kv_unified;
+    cfg.vram_reserve_bytes = size_t(o.vram_reserve_mib) << 20;
     return make_llama_engine(cfg);
 }
 

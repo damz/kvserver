@@ -478,6 +478,14 @@ ContextId LlamaEngine::create_context(uint32_t n_ctx) {
         cost[d] = before[d] > after[d] ? before[d] - after[d] : 0;
     }
     learn(cost, n_ctx);
+    for (size_t d = 0; d < after.size(); d++) {
+        if (after[d] < cfg_.vram_reserve_bytes) {
+            // the context fits, the evaluations in it would not: the library aborts on a failed allocation
+            log_line("a context of " + std::to_string(n_ctx) + " tokens would leave " + std::to_string(after[d] >> 20) + " MiB on device " +
+                     std::to_string(d) + ", less than the reserve of " + std::to_string(cfg_.vram_reserve_bytes >> 20) + " MiB: refused");
+            throw EngineException(EngineError::no_memory, "llama: the context would leave less VRAM than the reserve");
+        }
+    }
     if (device_ >= 0) {
         ctx.bytes = cost[size_t(device_)];
     }

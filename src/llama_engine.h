@@ -19,6 +19,9 @@ struct LlamaEngineConfig {
     // and about 0.4 GiB with 64 (results/agent-store-test.md, section 6). Small = more sessions.
     uint32_t n_ubatch = 64;
     uint32_t max_context_tokens = 65536;
+    // VRAM that has to stay free on every device after a context is created: an evaluation allocates
+    // more (work buffers of the kernels), and the library aborts the process when that fails.
+    size_t vram_reserve_bytes = size_t(512) << 20;
     // true: one context holds every live session as a sequence of its own (`slots` of them, each with
     // `slot_context_tokens` of capacity), and one evaluation serves all of them. false: one context per session.
     bool batching = false;
