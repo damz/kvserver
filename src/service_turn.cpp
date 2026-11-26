@@ -260,9 +260,13 @@ Service::StartOutcome Service::start(Work & w) {
                 engine_.context_holds(s.ctx, w.held_before)) {
                 w.pre_state = state;
                 w.source = StateSource::moved;
-                // the state of the end of the last turn: what a conversation that drops this turn goes back to
-                const std::unique_lock lk(s.mutex);
-                add_checkpoint(s, w.held_before, state);
+                // The state of the end of the last turn: what a conversation that drops this turn goes back
+                // to. An ephemeral turn drops itself, and its state would only push an older checkpoint
+                // out of the session's share.
+                if (r.commit) {
+                    const std::unique_lock lk(s.mutex);
+                    add_checkpoint(s, w.held_before, state);
+                }
             } else {
                 log_line("session " + s.data.id + ": its state did not survive the round trip in its own context (" + why +
                          "); the context is rebuilt from the tokens");

@@ -508,7 +508,7 @@ fork is not possible: it needs no second context.
   and another continuation for the session waits (its etag still holds afterwards).
 * A cancellation (`DELETE .../continuation`, a closed connection, a shutdown) rolls back in the same
   way; the partial reply is returned with `stop_reason: "cancelled"`.
-* The state of the start stays as a checkpoint (it is one anyway).
+* It leaves no checkpoint and drops none.
 * Cost over a normal turn: one load of the state at the end (the save at the start is the round trip
   of every turn). Host RAM while it runs: one serialized state.
 * On an empty session the turn leaves an empty session, without a context. 400

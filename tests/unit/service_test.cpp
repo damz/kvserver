@@ -1688,7 +1688,7 @@ KV_TEST(ephemeral_turn_leaves_the_session_as_it_was) {
         KV_CHECK_EQ(side.at("kv_tokens"), before.at("kv_tokens"));
         KV_CHECK_EQ(side.at("tier"), Json("vram"));
         const Json after = f.get(id);
-        KV_CHECK_EQ(without_checkpoints(after), without_checkpoints(before));
+        KV_CHECK_EQ(after, before);   // the checkpoints as well: the turn adds none and drops none
         KV_CHECK(f.service->session_tokens(id) == tokens_before);
         KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), before.at("kv_tokens").get<size_t>()));
         KV_CHECK_EQ(f.engine->live_samplers(), size_t(0));
