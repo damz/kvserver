@@ -61,6 +61,7 @@ struct Options {
     uint32_t slot_context_tokens = 16384;
     bool kv_unified = false;
     int vram_reserve_mib = 512;
+    int max_body_mib = 64;
     bool fused_visit = true;
     std::optional<bool> canonical_given;
 };
@@ -82,6 +83,7 @@ void usage(std::ostream & out) {
            "  --ubatch N                 micro-batch of the model, 8..2048 (default 64): small = far less VRAM per\n"
            "                             context and more sessions, large = faster prompt processing\n"
            "  --max-active N             turns that are evaluated at once, 1..64 (default 4); the others wait\n"
+           "  --max-body-mb N            largest request body (default 64); beyond: 413 payload_too_large\n"
            "  --max-queue N              turns that may wait (default 64); beyond: 429 queue_full\n"
            "  --queue-timeout S          a turn that waited this long fails with 503 overloaded (default 120)\n"
            "  --prefill-chunk N          prompt tokens per evaluation while other turns wait (default 0: the micro-batch)\n"
@@ -180,6 +182,8 @@ Options parse_options(int argc, char ** argv) {
             o.batching = parse_switch(value(), arg);
         } else if (arg == "--slots") {
             o.slots = int(parse_int(value(), arg, 1, 64));
+        } else if (arg == "--max-body-mb") {
+            o.max_body_mib = int(parse_int(value(), arg, 1, 4096));
         } else if (arg == "--fused-visit") {
             o.fused_visit = parse_switch(value(), arg);
         } else if (arg == "--vram-reserve-mb") {
@@ -281,6 +285,7 @@ int run(const Options & o) {
     HttpConfig http_config;
     http_config.host = o.host;
     http_config.port = o.port;
+    http_config.max_body_bytes = size_t(o.max_body_mib) << 20;
     HttpServer http(service, http_config);
 
     // The watcher thread turns a signal into http.stop(). It also ends when run() has returned

@@ -15,7 +15,7 @@ namespace kv {
 struct HttpConfig {
     std::string host = "127.0.0.1";
     int port = 8080;
-    size_t max_body_bytes = size_t(4) << 20;    // larger bodies are answered with 413
+    size_t max_body_bytes = size_t(64) << 20;   // larger bodies are answered with 413 (--max-body-mb)
 };
 
 class HttpServer {

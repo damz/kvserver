@@ -16,7 +16,7 @@ struct Limits {
     uint32_t min_context_tokens = 1024;
     uint32_t max_context_tokens = 65536;
     int32_t max_tokens_limit = 32768;
-    size_t max_messages = 4096;
+    size_t max_messages = 65536;
 };
 
 // Collects the problems of one request. The typed getters return false (and record an issue) when the
