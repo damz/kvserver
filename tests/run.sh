@@ -3,7 +3,7 @@
 # model backend (the vocabulary of the model only, no weights) and the end-to-end HTTP API test against
 # the fake engine.
 #
-#   tests/run.sh            unit tests (release and ASan/UBSan) and the API test (ASan/UBSan server)
+#   tests/run.sh            unit tests (release and ASan/UBSan), the offline test, and the API test (ASan/UBSan server)
 #   tests/run.sh unit       unit tests only, both configurations, and the offline test
 #   tests/run.sh api        the API test only
 #   tests/run.sh build      build both configurations, run nothing

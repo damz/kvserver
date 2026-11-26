@@ -50,7 +50,7 @@ curl -s -X PATCH localhost:8080/sessions/6148f314... -H 'Content-Type: applicati
 | `--evict lru\|never` | `lru` | `never`: answer 409 `vram_full` instead of demoting the least recently used session |
 | `--max-context-tokens N` | `65536` | a session never grows beyond this (also the upper bound of `context_tokens`) |
 | `--ubatch N` | `64` | micro-batch of the model: 64 = little VRAM per context, 512 = faster prompt processing (trade-off below) |
-| `--canonical-state on\|off` | `on` | every turn continues from a restored state, so the reply does not depend on where the state was parked (one state copy per turn; see "Logits after a restore") |
+| `--canonical-state on\|off` | `on` | every turn continues from a restored state, so the reply does not depend on where the state was parked (the state is saved and loaded back once per turn; see "Logits after a restore") |
 | `--threads N` | `16` | CPU threads of the model, at most 16 |
 | `--fake-vram-mb N` | `4096` | the fake engine's emulated VRAM |
 | `--fake-corrupt-states on\|off`, `--fake-channels on\|off` | `off` | fake engine test hooks: saved states fail validation; half of every reply is thinking |
@@ -65,23 +65,26 @@ that is not on disk is written there, exit code 0.
 ## Tests
 
 ```sh
-tools/kv-server/tests/run.sh          # no model, no GPU: unit tests in two build configurations and the HTTP API test
+tools/kv-server/tests/run.sh          # no GPU: unit tests in two build configurations, the offline test (the
+                                     # model's vocabulary) and the HTTP API test
 flock /home/damz/Optimize/.gpu.lock tools/kv-server/tests/run-gpu.sh all    # Stage 2 on the GPUs (one job)
 ```
 
 * `tests/run.sh` builds `build/` (release) and `build-asan/` (ASan + UBSan) and runs
-  * `kv-unit-tests`: 45 tests, 3,407 checks, in both configurations: SHA-256 against the NIST
+  * `kv-unit-tests`: 45 tests, 3,422 checks, in both configurations: SHA-256 against the NIST
     vectors, the block boundaries and OpenSSL; the etag stream against a hand-assembled byte stream,
     streaming against one-shot, the persisted hash state; canonical JSON; the validation layer; the two
     header tokenizers; the record on disk; the state layout reader; the whole service against the fake
-    engine (tiers, preconditions, growth, eviction, restarts, lost and invalid states, the etag chain).
+    engine (tiers, preconditions, growth, eviction, restarts, lost and invalid states, the etag chain,
+     the canonical round trip and what happens when it fails).
   * `tests/api_test.py`: 1,015 checks over real HTTP against the fake engine, stdlib only. The etags are
     compared with a Python re-implementation of the definition (`hashlib`), and every field of the
     responses with `openapi.json`.
 * `tests/run-gpu.sh` runs `tests/gpu_test.py` against the real model: stage `main` is the six
-  measurements (a) to (f) of the brief, `diag` the A/B test of the after-move differences (a never-moved
-  session against one moved through memory and one through disk, below and above the sliding window,
-  at several micro-batches, with `--state-moves off`), `diag2` the same with `--canonical-state on`.
+  measurements (a) to (f) of the brief; `diag`, `plain` and `diag2` are the A/B test of the
+  after-move differences (a never-moved session against one moved through memory and one through disk,
+  below and above the sliding window, at several micro-batches, with `--state-moves off`, with
+  `--canonical-state on`); `final` is the main stage with the default settings.
   `KV_FAKE=1` runs the same script against the fake engine as a dry run (215 checks, with and without
   the canonical default).
   Measurements land in `results/raw/kv-server/stage2-*.json`; `tests/ab_table.py` turns the A/B logs
@@ -89,7 +92,7 @@ flock /home/damz/Optimize/.gpu.lock tools/kv-server/tests/run-gpu.sh all    # St
 * `bin/kv-offline-tests` (part of `tests/run.sh`): the real engine on the vocabulary of the model
   alone, no weights and no GPU, in a few seconds: the rendering of a prompt, the prompt of the next
   turn against the full rendering, the closing rule, and the model's parser on every shape of reply
-  (6 tests, 56 checks).
+  (6 tests, 58 checks).
 
 ## API
 
@@ -165,7 +168,10 @@ this form, and a client may send an assistant message with `reasoning_content` i
 `state_source` says where the KV state of the prompt came from: `reused` (the session was in VRAM),
 `moved` (a saved state was loaded and validated) or `reprefilled` (it had to be rebuilt from the stored
 tokens). `cached_tokens` is the number of prompt tokens that were not processed again. `usage` counts
-the whole prompt, cached tokens included. The timings are cumulative milliseconds.
+the whole prompt, cached tokens included. The timings are milliseconds from the start of the request:
+`seat` when the session had its context (with the default: after the round trip of its state),
+`prefill` when the new prompt tokens were processed (inside the generation call), `generate` when
+generation ended, `total` for the whole request.
 
 **Preconditions.** The etag is required, in the body or as `If-Match: "<etag>"` (strong comparison;
 `*` matches; weak tags never match; several field lines are one list). Both may be sent; they must
@@ -321,10 +327,11 @@ in the rendering is its end-of-turn marker (minus what the model already sampled
 messages and the generation prompt; the reply is found in the rendering by its thinking and its text.
 Without stored tokens (a new session), or when the template does not render the reply's text, the
 whole conversation is rendered; that stream must then extend the stored tokens, else everything is
-fed again (`prefix_mismatch`). (3) A context of that capacity is obtained. With the default the session is parked in
-memory first if it is live, so that what follows is the same for every session: a new context, filled
-from the parked state, or left empty when it has to be rebuilt. With `--canonical-state off` a session
-that has a large enough context simply keeps it. (4) The tokens the state does not cover yet are fed.
+fed again (`prefix_mismatch`). (3) A context of that capacity is obtained. A session without one
+gets one, and its parked state is loaded into it (or it is left empty when the tokens have to be fed
+again). With the default a session that is already live makes a round trip with its state first, in
+its own context: saved, context cleared, loaded back. With `--canonical-state off` a live session that
+has a large enough context simply keeps it. (4) The tokens the state does not cover yet are fed.
 (5) Generation. The last sampled token is **not** fed when the turn ends at `max_tokens`: it stays
 pending, so the next turn always has something to feed after a restore. A saved state carries no
 logits, and a recurrent state cannot be rolled back. (6) Commit: the record is written first, then
@@ -366,10 +373,9 @@ the KV cache. Measured for this model (GPU0 + GPU1, above the weights; from
 | 32768 | 4488 + 4736 | 2540 + 2664 | 1096 + 1128 | 736 + 744 |
 | 65536 | does not fit | 4780 + 4904 | 2040 + 2072 | 1356 + 1364 |
 
-With about 6.5 GiB free on the second GPU, the default micro-batch allows three 8192-token sessions,
-micro-batch 64 about fifteen. Measured by this server (`tests/run-gpu.sh`, one first prompt of 4428
-tokens per micro-batch):
-
+With about 6.5 GiB free on the second GPU, micro-batch 512 allows three 8192-token sessions,
+micro-batch 64 about fifteen. Prompt-processing speed and the VRAM of the context, measured by this
+server (`tests/run-gpu.sh`, one first prompt of 4428 tokens per micro-batch):
 
 | micro-batch | prompt processing | decode (8 tokens) | VRAM of an 8192-token context |
 |---:|---:|---:|---|
@@ -378,37 +384,36 @@ tokens per micro-batch):
 | 256 | 620 tok/s | 29.9 tok/s | 860 + 984 MiB |
 | 512 (library default) | 735 to 745 tok/s (library-level measurement) | | 1512 + 1760 MiB |
 
-Micro-batch 256 processes prompts 1.5 times faster than 64 for 2.3 times the VRAM. The micro-batch
-also changes how far a parked session can differ from a never-parked one (next section), but not
-monotonically, so it is not a knob for that.
-
-
-The micro-batch also sets how far a moved session can differ from a never-moved one above the sliding
-window: see the next section.
+Micro-batch 256 processes prompts 1.5 times faster than 64 for 2.3 times the VRAM. With
+`--canonical-state off`, the micro-batch also changes how far a parked session can differ from a
+never-parked one above the sliding window (next section), but not monotonically, so it is not a knob
+for that.
 
 ## Limitations
 
-* **Above the sliding window, a restored context and a live one are not bit-identical.** A live
-  context keeps the window cells that have fallen out of the window (as many as the micro-batch); a
-  saved state does not contain them, so a restored context sums a different number of rows in the
-  attention kernel (about 1e-7 relative), and the expert routing amplifies that. Measured with the
-  A/B test (`tests/run-gpu.sh diag`, three sessions with identical messages, 1626 tokens, replies of
-  64 tokens, first-token logits of the moved sessions against the never-moved one): mean abs
-  difference 0.149 with one follow-up question and 0.588 with another, both at micro-batch 64; 0.29
-  at 256 and 512; 0.35 at 16. With 0.149 and 0.588 the replies stayed identical, with 0.29 and the
-  second question at 0.588 (stage (b) of the full run) they diverged after 47 to 166 characters.
-  Below the sliding window (576 tokens) every move is bit-identical: 0.0 over 64 tokens. The restore
-  path of this server is exact in both cases: the same tokens at the same positions are evaluated,
-  and every loaded state reads back byte-identical.
+* **With `--canonical-state off`, a restored context and a live one are not bit-identical above the
+  sliding window (1024 tokens).** A live context keeps the masked cells of its last micro-batch in
+  the sliding-window cache; a saved state does not contain them, so a restored context sums a
+  different number of rows in the attention kernel, and the routing between the model's experts
+  amplifies that. Measured with the A/B test (stages `diag` and `plain`: three sessions with identical
+  messages, 1626 tokens, replies of 64 tokens, first-token logits of a session moved through memory or
+  disk against a never-moved one). Mean abs difference 0.149 with one follow-up question and 0.588
+  with another, both at micro-batch 64; 0.29 at 256 and 512; 0.35 at 16. How much depends on what is
+  processed after the move, not on the server: the same move gives 0.149 or 0.588. The reply stayed
+  identical with 0.149, 0.295 and 0.352, and diverged with 0.588 (from character 75 of 257) and with
+  0.292 and 0.478 (from character 166 of 276). Below the sliding window (576 tokens) every move is
+  bit-identical: 0.0 over 64 tokens. The restore path of this server is exact in both cases: the same
+  tokens at the same positions are evaluated, and every loaded state reads back byte-identical.
+  `--state-moves off` is worse than either (mean 0.478): a re-prefill processes the prefix in
+  multi-token micro-batches, so it is not token-exact either.
 * **`--canonical-state` (on by default) removes the difference.** Every turn continues from a restored
-  state: a session that is live is parked in memory at the start of the turn and promoted again, like
-  any parked session. A reply then never depends on where its state was: measured 0.0 and identical
-  replies for both questions above. It costs one state copy per turn (about CANON_COST_MS at 1626
-  tokens, a few hundred milliseconds more at 4500) and reports `state_source: "moved"` for every turn
-  but the first. With `--canonical-state off` a session that stays in vram keeps its context and
-  reports `reused`; a session parked in memory or on disk then continues slightly differently above
-  1024 tokens. `--state-moves off` is worse than either (mean 0.478): a re-prefill processes the
-  prefix in multi-token micro-batches, so it is not token-exact either.
+  state, so no reply depends on where its state was before. A session that is live makes a round trip
+  with its state at the start of the turn, in its own context: saved, context cleared, loaded back.
+  When the context has to grow, or the round trip fails, the state goes through memory instead and the
+  session is promoted like any parked one. Measured 0.0 and identical replies for both questions, and
+  the round trip equals the restore into a fresh context exactly. It costs one save and load of the
+  state per turn: 0.20 to 0.22 s at 1600 to 1700 tokens, 0.28 to 0.29 s at 4500, under 50 ms below
+  100. It reports `state_source: "moved"` for every turn but the first.
 
 * The stored token ids are the prefix of the next prompt as they are. The record is protected by the
   etag check for the messages; token ids edited outside the server are not noticed.

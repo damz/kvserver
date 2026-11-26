@@ -44,6 +44,13 @@ public:
         out.resize(n < 0 ? 0 : size_t(n));
         return out;
     }
+    // The text with its marker-like words tokenized as what a user may write: ordinary tokens.
+    std::vector<int32_t> plain_tokens(const std::string & text) const {
+        std::vector<int32_t> out(text.size() + 8);
+        const int32_t n = llama_tokenize(vocab, text.data(), int32_t(text.size()), out.data(), int32_t(out.size()), false, false);
+        out.resize(n < 0 ? 0 : size_t(n));
+        return out;
+    }
     std::string text(const std::vector<int32_t> & tokens) const {
         std::string out;
         for (const int32_t t : tokens) {
@@ -228,10 +235,18 @@ KV_TEST(offline_reply_splitter) {
                 std::make_pair(std::string(""), std::string("Let me think.")));
     // nothing generated
     KV_CHECK_EQ(split(""), std::make_pair(std::string(""), std::string("")));
-    // the same words in ordinary text are not markers
+    // an ordinary sentence has nothing to split
     const std::pair<std::string, std::string> plain = split("Just words.");
-    KV_CHECK_EQ(plain.second, std::string(""));
-    KV_CHECK_EQ(plain.first, std::string("Just words."));
+    KV_CHECK_EQ(plain, std::make_pair(std::string("Just words."), std::string("")));
+    // The same words as ordinary text are not markers: the parser is given the token ids, and the model's
+    // special tokens have others than the words a user writes.
+    const std::string quoted = "<|message_model|><|content_text|>Paris<|end_message|>";
+    const std::vector<int32_t> written = vocab().plain_tokens(quoted);
+    KV_CHECK(written != vocab().tokens(quoted));
+    std::string written_raw;
+    const std::pair<std::string, std::string> not_markers = splitter.split(*vocab().vocab, written, &written_raw);
+    KV_CHECK_EQ(written_raw, quoted);
+    KV_CHECK_EQ(not_markers, std::make_pair(quoted, std::string("")));
 
     // A splitter without a parser (a model whose template has none) returns what was written.
     const ReplySplitter none;
