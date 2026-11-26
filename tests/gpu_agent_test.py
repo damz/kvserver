@@ -203,8 +203,11 @@ def stage_agent():
                   "an array of objects: attendees")
             out["nested"] = args
         rsid = c.put_session().json["id"]
-        req = c.cont(rsid, [T.user("Hello there.")], T.EMPTY_ETAG, 300, tools=TOOLS, tool_choice="required")
+        req = c.cont(rsid, [T.user("Hello there. I am in Paris.")], T.EMPTY_ETAG, 800, tools=TOOLS, tool_choice="required")
+        print("    required: stop_reason %s, %d tokens, message %s" %
+              (req.json["diagnostics"]["stop_reason"], req.json["usage"]["generation_tokens"], json.dumps(req.json["message"])[:500]))
         check(len(req.json["message"].get("tool_calls", [])) >= 1, "tool_choice required: a call although the message asks for none")
+        out["required"] = {"message": req.json["message"], "stop_reason": req.json["diagnostics"]["stop_reason"]}
         osid = c.put_session().json["id"]
         non = c.cont(osid, [T.user("What is the weather in Paris? Use the tool.")], T.EMPTY_ETAG, 300, tools=TOOLS, tool_choice="none")
         check("tool_calls" not in non.json["message"], "tool_choice none: no call")

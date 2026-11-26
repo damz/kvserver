@@ -19,6 +19,9 @@ option(KV_WITH_LLAMA "Build the real engine against llama.cpp" ON)
 option(KV_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 set(KV_LLAMA_TREE "/home/damz/Optimize/llama.cpp-serve" CACHE PATH "llama.cpp tree: branch visit-fused (prefill-depth + fused visit), build-cuda")
 
+# The tree is a cache variable: a build directory configured earlier keeps the tree it was configured with.
+message(STATUS "kv-server: llama.cpp tree ${KV_LLAMA_TREE}")
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
