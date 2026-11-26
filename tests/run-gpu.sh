@@ -14,6 +14,14 @@
 #                              real turn for the channel parsing; then the full main stage with plain contexts
 #   tests/run-gpu.sh final     the full main stage with the default settings (--canonical-state on), and the
 #                              A/B test once more with them (the per-turn cost of the state copy is in the timings)
+#   tests/run-gpu.sh agent     what an agent client needs, on the real model (tests/gpu_agent_test.py): the streamed
+#                              continuation, tools (several, parallel, nested JSON, the turn after the results),
+#                              stop, seed, cancellation, not_resident and context_full
+#   tests/run-gpu.sh bench-4k-serial | bench-4k-plain | bench-4k-batching | bench-16k-serial | bench-16k-plain |
+#                    bench-16k-batching
+#                              throughput of 1, 2 and 4 sessions at a depth of about 4,000 or 16,000 tokens: one
+#                              context per session (serial: the default; plain: --canonical-state off), or one
+#                              batch for all (--batching on)
 #   tests/run-gpu.sh diag      the A/B test of the after-move differences (tests/gpu_test.py, stage ab):
 #                              a never-moved session against one moved through memory and one through disk,
 #                              below the sliding window first, then at micro-batches 64 / 256 / 512, then
@@ -85,10 +93,17 @@ case "$STAGE" in
     KV_AB_CHARS=6000 KV_AB_TAG=canon-default KV_SERVER_FLAGS="$H" run kv-ab-canon-default python3 tests/gpu_test.py ab
     run kv-main python3 tests/gpu_test.py main
     ;;
+  agent) run kv-agent python3 tests/gpu_agent_test.py agent ;;
+  bench-4k-serial)    KV_BENCH_DEPTH=4096  KV_BENCH_CONTEXT=8192  KV_BENCH_TAG=4k-serial    KV_SERVER_FLAGS="" run kv-bench-4k-serial python3 tests/gpu_agent_test.py bench ;;
+  bench-4k-plain)     KV_BENCH_DEPTH=4096  KV_BENCH_CONTEXT=8192  KV_BENCH_TAG=4k-plain     KV_SERVER_FLAGS="--canonical-state off" run kv-bench-4k-plain python3 tests/gpu_agent_test.py bench ;;
+  bench-4k-batching)  KV_BENCH_DEPTH=4096  KV_BENCH_CONTEXT=8192  KV_BENCH_TAG=4k-batching  KV_SERVER_FLAGS="--batching on --slots 4 --slot-context-tokens 8192" run kv-bench-4k-batching python3 tests/gpu_agent_test.py bench ;;
+  bench-16k-serial)   KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=24576 KV_BENCH_TAG=16k-serial   KV_SERVER_FLAGS="" run kv-bench-16k-serial python3 tests/gpu_agent_test.py bench ;;
+  bench-16k-plain)    KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=24576 KV_BENCH_TAG=16k-plain    KV_SERVER_FLAGS="--canonical-state off" run kv-bench-16k-plain python3 tests/gpu_agent_test.py bench ;;
+  bench-16k-batching) KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=24576 KV_BENCH_TAG=16k-batching KV_SERVER_FLAGS="--batching on --slots 4 --slot-context-tokens 24576" run kv-bench-16k-batching python3 tests/gpu_agent_test.py bench ;;
   all)
     run kv-smoke python3 tests/gpu_test.py smoke
     run kv-main  python3 tests/gpu_test.py main
     run kv-sweep python3 tests/gpu_test.py sweep
     ;;
-  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|all]" >&2; exit 2 ;;
+  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|all]" >&2; exit 2 ;;
 esac

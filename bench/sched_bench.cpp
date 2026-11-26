@@ -36,6 +36,10 @@ struct Options {
     int ubatch = 64;
     int batch = 2048;
     int swa_full = 0;   // 1: the sliding-window cache keeps every token (the library default)
+    int kv_unified = 0;
+    int threads = 16;
+    int random = 0;     // 1: random tokens and no read of the logits, as llama-bench does
+    int fa = -1;        // flash attention: -1 auto, 0 off, 1 on
 };
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -59,6 +63,10 @@ Options parse(int argc, char ** argv) {
         else if (k == "--ubatch") o.ubatch = std::stoi(v);
         else if (k == "--batch") o.batch = std::stoi(v);
         else if (k == "--swa-full") o.swa_full = std::stoi(v);
+        else if (k == "--kv-unified") o.kv_unified = std::stoi(v);
+        else if (k == "--threads") o.threads = std::stoi(v);
+        else if (k == "--random") o.random = std::stoi(v);
+        else if (k == "--fa") o.fa = std::stoi(v);
         else die("unknown option " + k);
     }
     if (o.model.empty() || (o.mode != "rr" && o.mode != "threads" && o.mode != "batch") || o.streams < 1) {
@@ -114,12 +122,17 @@ void prefill(Stream & s, int n_batch, int32_t n_vocab) {
     s.out.push_back(s.last);
 }
 
-void step_alone(Stream & s, int32_t n_vocab) {
+void step_alone(Stream & s, int32_t n_vocab, bool random) {
     llama_batch_ext_clear(s.batch);
     add(s.batch, s.seq, s.last, s.pos, true);
     process(s.ctx, s.batch);
     s.pos += 1;
-    s.last = argmax(llama_get_logits_ith(s.ctx, -1), n_vocab);
+    if (random) {
+        llama_synchronize(s.ctx);
+        s.last = llama_token(std::rand() % n_vocab);
+    } else {
+        s.last = argmax(llama_get_logits_ith(s.ctx, -1), n_vocab);
+    }
     s.out.push_back(s.last);
 }
 
@@ -161,15 +174,15 @@ int main(int argc, char ** argv) {
         p.n_batch = uint32_t(std::max(o.batch, o.ubatch));
         p.n_ubatch = uint32_t(o.ubatch);
         p.n_seq_max = n_seq;
-        p.n_threads = 16;
-        p.n_threads_batch = 16;
-        p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        p.n_threads = o.threads;
+        p.n_threads_batch = o.threads;
+        p.flash_attn_type = llama_flash_attn_type(o.fa);
         p.type_k = GGML_TYPE_F16;
         p.type_v = GGML_TYPE_F16;
         p.offload_kqv = true;
         p.swa_full = o.swa_full != 0;
-        p.kv_unified = false;
-        p.no_perf = true;
+        p.kv_unified = o.kv_unified != 0;
+        p.no_perf = false;
         llama_context * ctx = llama_init_from_model(model, p);
         if (!ctx) {
             die("the context could not be created");
@@ -202,7 +215,7 @@ int main(int argc, char ** argv) {
     if (o.mode == "rr") {
         for (int k = 0; k < steps; k++) {
             for (Stream & s : streams) {
-                step_alone(s, n_vocab);
+                step_alone(s, n_vocab, o.random != 0);
             }
         }
     } else if (o.mode == "threads") {
@@ -210,7 +223,7 @@ int main(int argc, char ** argv) {
         for (Stream & s : streams) {
             workers.emplace_back([&s, steps, n_vocab] {
                 for (int k = 0; k < steps; k++) {
-                    step_alone(s, n_vocab);
+                    step_alone(s, n_vocab, false);
                 }
             });
         }
@@ -236,9 +249,9 @@ int main(int argc, char ** argv) {
     const double t_decode = now() - t1;
 
     const double aggregate = double(steps) * o.streams / t_decode;
-    std::printf("{\"mode\":\"%s\",\"streams\":%d,\"depth\":%d,\"tokens\":%d,\"ubatch\":%d,\"swa_full\":%d,\"n_ctx_per_stream\":%u,"
+    std::printf("{\"mode\":\"%s\",\"streams\":%d,\"depth\":%d,\"tokens\":%d,\"ubatch\":%d,\"swa_full\":%d,\"kv_unified\":%d,\"threads\":%d,\"random\":%d,\"fa\":%d,\"n_ctx_per_stream\":%u,"
                 "\"prefill_tok_s\":%.1f,\"decode_aggregate_tok_s\":%.2f,\"decode_per_stream_tok_s\":%.2f,\"first_tokens\":[",
-                o.mode.c_str(), o.streams, o.depth, o.tokens, o.ubatch, o.swa_full, per_stream, double(o.depth) * o.streams / t_prefill,
+                o.mode.c_str(), o.streams, o.depth, o.tokens, o.ubatch, o.swa_full, o.kv_unified, o.threads, o.random, o.fa, per_stream, double(o.depth) * o.streams / t_prefill,
                 aggregate, aggregate / o.streams);
     for (size_t i = 0; i < streams.size(); i++) {
         std::printf("%s[", i ? "," : "");
@@ -247,7 +260,7 @@ int main(int argc, char ** argv) {
         }
         std::printf("]");
     }
-    std::printf("]}\n");
+    std::printf("],\"graphs_reused\":%d}\n", llama_perf_context(streams[0].ctx).n_reused);
     std::fflush(stdout);
 
     for (Stream & s : streams) {

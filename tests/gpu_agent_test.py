@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""What an agent client needs, on the real model: the streamed continuation, tool calls, stop strings,
+cancellation, the manual lifecycle, and the throughput of several sessions at once.
+
+    tests/run-gpu.sh agent           correctness: stream, thinking, tools (several, parallel, nested JSON, the turn
+                                     after the results), stop, seed, cancellation, not_resident / context_full
+    tests/run-gpu.sh bench-<depth>-<mode>
+                                     throughput of 1, 2 and 4 sessions at once at a depth of about 4,000 or 16,000 tokens
+
+Stage `bench`, per server configuration (KV_SERVER_FLAGS, KV_BENCH_TAG):
+  fill     four sessions get a prompt of KV_BENCH_DEPTH tokens, one after the other: prompt processing alone
+  decode   1, 2 and 4 of them generate KV_BENCH_TOKENS tokens at once: time to the first token, tokens per second
+           of each stream and in total
+  agentic  1, 2 and 4 of them take a turn "tool result of about KV_BENCH_TOOL tokens, then a reply": the prompt of
+           one session is processed while the others generate
+
+Results: results/raw/kv-server/agent-<stage>-<tag>.json. KV_FAKE=1 runs the script against the fake engine.
+"""
+import http.client
+import json
+import os
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import api_test as T  # noqa: E402
+
+check, check_eq = T.check, T.check_eq
+OPT = "/home/damz/Optimize"
+FAKE = os.environ.get("KV_FAKE") == "1"
+T.BIN = os.environ.get("KV_SERVER_BIN", os.path.join(os.path.dirname(HERE), "bin", "kv-server"))
+MODEL = os.environ.get("KV_MODEL", OPT + "/models/inkling-2-mini/Inkling-2-Mini-IQ4_NL.gguf")
+PORT = int(os.environ.get("KV_TEST_PORT", "18620"))
+DATA = os.environ.get("KV_TEST_DATA", "/tmp/damz-kvserver/gpu-agent" if FAKE else "/mnt/nvme/optimize/kv-server-data/stage2")
+RESULTS = os.environ.get("KV_RESULTS", "/tmp/damz-kvserver/results" if FAKE else OPT + "/results/raw/kv-server")
+TEXT = open(os.environ.get("KV_TEXT", OPT + "/bench/ppl-text.txt"), encoding="utf-8").read()
+FLAGS = os.environ.get("KV_SERVER_FLAGS", "").split()
+TAG = os.environ.get("KV_BENCH_TAG", "default")
+DEPTH = int(os.environ.get("KV_BENCH_DEPTH", "4096"))
+TOKENS = int(os.environ.get("KV_BENCH_TOKENS", "96"))
+TOOL = int(os.environ.get("KV_BENCH_TOOL", "2000"))
+CONTEXT = int(os.environ.get("KV_BENCH_CONTEXT", "8192"))
+T.DATA_PARENT = DATA
+
+TOOLS = [
+    {"name": "get_weather", "description": "Get the current weather of a city.",
+     "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}},
+    {"name": "get_time", "description": "Get the current local time of a city.",
+     "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}},
+    {"name": "create_event", "description": "Create a calendar event.",
+     "parameters": {"type": "object", "required": ["title", "when", "attendees"], "properties": {
+         "title": {"type": "string"},
+         "when": {"type": "object", "required": ["date", "start"], "properties": {"date": {"type": "string"}, "start": {"type": "string"},
+                                                                                 "duration_minutes": {"type": "integer"}}},
+         "attendees": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "optional": {"type": "boolean"}}}}}}},
+]
+
+
+def server():
+    flags = list(FLAGS)
+    if not FAKE:
+        flags = ["--model", MODEL] + flags
+    else:
+        flags += ["--fake-vram-mib", "1000000"]
+    s = T.Server("agent", PORT, *flags, engine="fake" if FAKE else "llama").start()
+    c = T.Client(s.port)
+    c.server = s
+    return s, c
+
+
+def timed_stream(c, sid, messages, etag, max_tokens, **extra):
+    """A streamed continuation with client-side times. Returns a dict: the events, what they add up to, the
+    time to the first event of the reply (ttft_ms) and the tokens per second from there to the end."""
+    body = {"messages": messages, "max_tokens": max_tokens, "stream": True, "etag": etag}
+    body.update(extra)
+    data = json.dumps(body).encode("utf-8")
+    conn = http.client.HTTPConnection("127.0.0.1", c.port, timeout=1800)
+    t0 = time.time()
+    first = None
+    events = []
+    try:
+        conn.putrequest("POST", "/sessions/%s/continuation" % sid)
+        for name, value in (("Content-Type", "application/json"), ("Content-Length", str(len(data)))):
+            conn.putheader(name, value)
+        conn.endheaders(data)
+        r = conn.getresponse()
+        if r.status != 200:
+            raise SystemExit("request failed: %d %s" % (r.status, r.read().decode("utf-8")[:400]))
+        name = None
+        while True:
+            line = r.readline()
+            if not line:
+                break
+            line = line.decode("utf-8").rstrip("\r\n")
+            if line.startswith("event: "):
+                name = line[7:]
+            elif line.startswith("data: "):
+                events.append((name, json.loads(line[6:])))
+                if first is None and name in ("delta", "tool_call"):
+                    first = time.time()
+                if name in ("done", "error"):
+                    break
+    finally:
+        conn.close()
+    end = time.time()
+    content, thinking, calls, done = T.assemble(events)
+    if done is None:
+        raise SystemExit("the stream ended without done: %r" % (events[-1],))
+    generated = done["usage"]["generation_tokens"]
+    first = first or end
+    return {"events": events, "content": content, "thinking": thinking, "calls": calls, "done": done, "t0": t0, "first": first, "end": end,
+            "ttft_ms": round((first - t0) * 1000, 1), "stream_tok_s": round((generated - 1) / max(end - first, 1e-3), 1) if generated > 1 else 0.0}
+
+
+def free(c, *ids):
+    """The sessions a section is done with are deleted: nothing is evicted for the next section."""
+    for sid in ids:
+        c.call("DELETE", "/sessions/" + sid)
+
+
+# ---- correctness ------------------------------------------------------------------------------------------------------
+def stage_agent():
+    s, c = server()
+    out = {"flags": FLAGS}
+    try:
+        print("agent: a streamed turn against the same turn without stream")
+        a, b = c.put_session().json["id"], c.put_session().json["id"]
+        ask = [{"role": "system", "content": "You are a concise assistant."}, T.user("What is the capital of France? Answer in one word.")]
+        plain = c.cont(a, ask, T.EMPTY_ETAG, 256)
+        check_eq(plain.status, 200, "status " + plain.describe())
+        m = plain.json["message"]
+        st = timed_stream(c, b, ask, T.EMPTY_ETAG, 256)
+        print("    answer %r, thinking %d chars; stream: first token after %.0f ms, %.1f tok/s" %
+              (m["content"], len(m.get("reasoning_content", "")), st["ttft_ms"], st["stream_tok_s"]))
+        check("Paris" in m["content"], "the answer names Paris")
+        check("<|" not in m["content"] and "<|" not in m.get("reasoning_content", ""), "no marker of the model in the reply")
+        check_eq(st["done"]["message"], m, "the stream ends with the message of the plain turn (greedy)")
+        check_eq((st["content"], st["thinking"]), (m["content"], m.get("reasoning_content", "")), "the deltas add up to the answer and to the thinking")
+        check_eq(st["done"]["etag"], plain.json["etag"], "the same etag")
+        kinds = "".join("t" if "reasoning_content" in d else "c" for name, d in st["events"] if name == "delta")
+        check(kinds.lstrip("t").count("t") == 0 and "t" in kinds and "c" in kinds, "thinking deltas first, then answer deltas")
+        out["stream"] = {"message": m, "ttft_ms": st["ttft_ms"], "stream_tok_s": st["stream_tok_s"], "usage": st["done"]["usage"],
+                         "timings_ms": st["done"]["diagnostics"]["timings_ms"]}
+        second = timed_stream(c, b, [T.user("And of Italy? One word.")], st["done"]["etag"], 256)
+        check("Rome" in second["content"], "the second turn names Rome: %r" % second["content"])
+        check_eq(second["events"][0][1]["cached_tokens"], c.get(a).json["kv_tokens"], "start reports the tokens reused from the KV state")
+        free(c, a, b)
+
+        print("agent: tools; several calls; the turn after the results")
+        tsid = c.put_session().json["id"]
+        tool_ask = [T.user("What is the weather in Paris and what time is it there right now? Use the tools.")]
+        t1 = timed_stream(c, tsid, tool_ask, T.EMPTY_ETAG, 400, tools=TOOLS)
+        d1 = t1["done"]
+        print("    stop_reason %s; calls %s; thinking %d chars" %
+              (d1["diagnostics"]["stop_reason"], [(x["name"], x["arguments"]) for x in t1["calls"]], len(t1["thinking"])))
+        check_eq(d1["diagnostics"]["stop_reason"], "tool_calls", "the model ends its turn with tool calls")
+        check_eq((d1["diagnostics"]["malformed_tool_calls"], d1["diagnostics"]["unparsed"]), ([], False), "nothing malformed")
+        stored = d1["message"].get("tool_calls", [])
+        names = sorted(x["function"]["name"] for x in stored)
+        check(names in (["get_time", "get_weather"], ["get_weather"], ["get_time"]), "the calls name the tools: %s" % names)
+        check(len(stored) == 2, "two calls in one turn (parallel tool calls): %d" % len(stored))
+        for i, x in enumerate(t1["calls"]):
+            check_eq((x["id"], x["name"], x["arguments"]), (stored[i]["id"], stored[i]["function"]["name"], stored[i]["function"]["arguments"]),
+                     "call %d: the events add up to the stored call" % i)
+            check("Paris" in json.loads(x["arguments"]).get("city", ""), "call %d: the city is the argument" % i)
+            check(x["done"] and x["done"]["valid"], "call %d: tool_call_done, valid" % i)
+        order = [name for name, _ in t1["events"] if name.startswith("tool_call")]
+        check(order[:2] == ["tool_call", "tool_call_delta"] and order[-1] == "tool_call_done", "tool_call, tool_call_delta ..., tool_call_done: %s" % order[:6])
+        check_eq(d1["etag"], T.etag_of(tool_ask + [d1["message"]]), "the etag covers the calls")
+        before = c.get(tsid).json
+        results = [{"role": "tool", "tool_call_id": x["id"], "content": "18 degrees Celsius, light rain" if x["function"]["name"] == "get_weather" else "14:35"}
+                   for x in stored]
+        t2 = timed_stream(c, tsid, results, d1["etag"], 400, tools=TOOLS)
+        d2 = t2["done"]
+        new_tokens = d2["usage"]["prompt_tokens"] - d2["usage"]["cached_tokens"]
+        print("    after the results: %r; %d of %d prompt tokens reused, %d new, first token after %.0f ms" %
+              (t2["content"][:160], d2["usage"]["cached_tokens"], d2["usage"]["prompt_tokens"], new_tokens, t2["ttft_ms"]))
+        check_eq((d2["usage"]["cached_tokens"], d2["diagnostics"]["prefix_mismatch"]), (before["kv_tokens"], False),
+                 "the tool results are processed on top of the KV state: everything before them is reused")
+        check(new_tokens < 80, "only the results are new prompt tokens (%d)" % new_tokens)
+        check(d2["diagnostics"]["stop_reason"] == "stop" and "18" in t2["content"] and "14:35" in t2["content"], "the final answer uses both results")
+        check_eq(d2["etag"], T.etag_of(tool_ask + [d1["message"]] + results + [d2["message"]]), "the etag covers the results")
+        replay = c.put_session().json["id"]
+        r3 = c.cont(replay, tool_ask + [d1["message"]] + results, T.EMPTY_ETAG, 400, tools=TOOLS)
+        check_eq(r3.json["etag"], T.etag_of(tool_ask + [d1["message"]] + results + [r3.json["message"]]), "a replayed history with calls and results is accepted and hashed")
+        out["tools"] = {"calls": stored, "ttft_ms": t1["ttft_ms"], "answer": t2["content"], "result_turn": {
+            "prompt_tokens": d2["usage"]["prompt_tokens"], "cached_tokens": d2["usage"]["cached_tokens"], "new_tokens": new_tokens,
+            "ttft_ms": t2["ttft_ms"], "timings_ms": d2["diagnostics"]["timings_ms"]}, "replay_answer": r3.json["message"]["content"]}
+
+        free(c, tsid, replay)
+        print("agent: nested JSON arguments; tool_choice")
+        nsid = c.put_session().json["id"]
+        n1 = c.cont(nsid, [T.user("Create a calendar event titled Review on 2026-12-01 at 10:00 for 45 minutes with Ana and, optionally, Ben.")],
+                    T.EMPTY_ETAG, 500, tools=TOOLS)
+        calls = n1.json["message"].get("tool_calls", [])
+        print("    %s" % json.dumps(calls)[:400])
+        if check(len(calls) == 1 and calls[0]["function"]["name"] == "create_event", "the model calls create_event"):
+            args = json.loads(calls[0]["function"]["arguments"])
+            check(isinstance(args.get("when"), dict) and args["when"].get("date") == "2026-12-01", "a nested object: when.date")
+            check(isinstance(args.get("attendees"), list) and len(args["attendees"]) == 2 and all(isinstance(x, dict) for x in args["attendees"]),
+                  "an array of objects: attendees")
+            out["nested"] = args
+        rsid = c.put_session().json["id"]
+        req = c.cont(rsid, [T.user("Hello there.")], T.EMPTY_ETAG, 300, tools=TOOLS, tool_choice="required")
+        check(len(req.json["message"].get("tool_calls", [])) >= 1, "tool_choice required: a call although the message asks for none")
+        osid = c.put_session().json["id"]
+        non = c.cont(osid, [T.user("What is the weather in Paris? Use the tool.")], T.EMPTY_ETAG, 300, tools=TOOLS, tool_choice="none")
+        check("tool_calls" not in non.json["message"], "tool_choice none: no call")
+
+        free(c, nsid, rsid, osid)
+        print("agent: a stop string, a seed")
+        ssid = c.put_session().json["id"]
+        sr = c.cont(ssid, [T.user("Count from one to ten in words, separated by commas.")], T.EMPTY_ETAG, 400, stop=["five"])
+        sc = sr.json["message"]["content"]
+        print("    %r (stop_reason %s)" % (sc, sr.json["diagnostics"]["stop_reason"]))
+        check("five" not in sc and "four" in sc and sr.json["diagnostics"]["stop_reason"] == "stop", "the answer ends before the stop string")
+        seeded = []
+        for seed in (7, 7, 8):
+            sid = c.put_session().json["id"]
+            seeded.append(c.cont(sid, [T.user("Write one sentence about the sea.")], T.EMPTY_ETAG, 160, temperature=0.9, top_p=0.95, top_k=50,
+                                 min_p=0.02, seed=seed, frequency_penalty=0.2, presence_penalty=0.2).json["message"]["content"])
+            free(c, sid)
+        check(seeded[0] == seeded[1] and seeded[0] != seeded[2], "the same seed gives the same reply, another seed another one")
+        out["sampling"] = {"stop": sc, "seed7": seeded[0], "seed8": seeded[2]}
+
+        free(c, ssid)
+        print("agent: closing the connection cancels; the session stays consistent")
+        csid = c.put_session().json["id"]
+        first = c.cont(csid, [T.user("Hello.")], T.EMPTY_ETAG, 64)
+        status, _, ev = T.stream(c, csid, [T.user("Write a long essay about rivers.")], first.json["etag"], 3000, close_after=12)
+        T.wait_idle(c, timeout=30)
+        g = c.get(csid).json
+        check_eq((g["tier"], g["busy"], g["n_messages"]), ("vram", False, 4), "in vram, free, with the partial reply")
+        check(g["etag"] == T.etag_of(g["messages"]) and g["etag"] != first.json["etag"], "the etag covers the partial reply")
+        check(g["usage"]["generation_tokens"] < 1500, "generation stopped early (%d tokens)" % g["usage"]["generation_tokens"])
+        nxt = c.cont(csid, [T.user("In one word: what was that about?")], g["etag"], 200)
+        check_eq((nxt.status, nxt.json["diagnostics"]["cached_tokens"]), (200, g["kv_tokens"]), "the next turn continues from the state, cached")
+        out["cancel"] = {"generated": g["usage"]["generation_tokens"], "next": nxt.json["message"]["content"]}
+
+        print("agent: the lifecycle is manual")
+        c.patch(csid, "memory")
+        T.is_error(c.cont(csid, [T.user("x")], c.get(csid).json["etag"], 8), 409, "not_resident")
+        check_eq(c.patch(csid, "vram").json["tier"], "vram", "PATCH vram")
+        small = c.put_session(1024).json["id"]
+        e = T.is_error(c.cont(small, [T.user(TEXT[:6000])], T.EMPTY_ETAG, 64), 409, "context_full")
+        needed = int(e["details"][0]["message"])
+        check_eq(c.resize(small, max(needed, 2048)).status, 200, "PATCH context_tokens %d" % max(needed, 2048))
+        check_eq(c.cont(small, [T.user(TEXT[:6000])], T.EMPTY_ETAG, 64).status, 200, "then the turn fits")
+        out["stats"] = T.stats(c)
+        print("    stats: %s" % json.dumps({k: out["stats"][k] for k in ("state_source", "tokens", "throughput")}))
+        check_eq(s.stop(), 0, "exit code")
+    finally:
+        s.close()
+    return out
+
+
+# ---- throughput -------------------------------------------------------------------------------------------------------
+def passage(i, chars):
+    start = (i * 2500) % max(1, len(TEXT) - chars)
+    return TEXT[start:start + chars]
+
+
+def stage_bench():
+    s, c = server()
+    chars_per_token = 1.0 if FAKE else 4.3
+    out = {"tag": TAG, "flags": FLAGS, "depth": DEPTH, "tokens": TOKENS, "tool": TOOL, "context": CONTEXT, "fill": [], "decode": [], "agentic": []}
+    sessions = [c.put_session(CONTEXT).json["id"] for _ in range(4)]
+    etags = [T.EMPTY_ETAG] * 4
+    try:
+        print("bench %s: fill four sessions to about %d tokens" % (TAG, DEPTH))
+        for i, sid in enumerate(sessions):
+            st = timed_stream(c, sid, [T.user(passage(i, int(DEPTH * chars_per_token)) + "\n\nSummarize the text above in one sentence.")], etags[i], 24)
+            etags[i] = st["done"]["etag"]
+            tm = st["done"]["diagnostics"]["timings_ms"]
+            row = {"session": i, "prompt_tokens": st["done"]["usage"]["prompt_tokens"], "prefill_ms": round(tm["prefill"] - tm["seat"], 1),
+                   "prefill_tok_s": round(st["done"]["usage"]["prompt_tokens"] / max(tm["prefill"] - tm["seat"], 1e-3) * 1000, 1)}
+            out["fill"].append(row)
+            print("    session %d: %d prompt tokens in %.0f ms: %.0f tok/s" % (i, row["prompt_tokens"], row["prefill_ms"], row["prefill_tok_s"]))
+
+        def turn(i, text, results, max_tokens):
+            st = timed_stream(c, sessions[i], [T.user(text)], etags[i], max_tokens)
+            etags[i] = st["done"]["etag"]
+            done = st["done"]
+            tm = done["diagnostics"]["timings_ms"]
+            results[i] = {"session": i, "state_source": done["diagnostics"]["state_source"], "prompt_tokens": done["usage"]["prompt_tokens"],
+                          "cached_tokens": done["usage"]["cached_tokens"], "generation_tokens": done["usage"]["generation_tokens"],
+                          "seat_ms": tm["seat"], "prefill_ms": tm["prefill"], "generate_ms": tm["generate"], "ttft_ms": st["ttft_ms"],
+                          "stream_tok_s": st["stream_tok_s"], "t0": st["t0"], "first": st["first"], "end": st["end"],
+                          "stop_reason": done["diagnostics"]["stop_reason"]}
+
+        def together(n, text_of, max_tokens):
+            results = {}
+            threads = [threading.Thread(target=turn, args=(i, text_of(i), results, max_tokens)) for i in range(n)]
+            for t in threads:
+                t.start()
+                time.sleep(0.02)
+            for t in threads:
+                t.join()
+            return [results[i] for i in range(n)]
+
+        for n in (1, 2, 4):
+            rows = together(n, lambda i: "Continue with more detail about the text, at length.", TOKENS)
+            per_stream = [r["generation_tokens"] / max(r["generate_ms"] - r["prefill_ms"], 1e-3) * 1000 for r in rows]
+            window = max(r["end"] for r in rows) - min(r["first"] for r in rows)
+            total = sum(r["generation_tokens"] for r in rows)
+            entry = {"streams": n, "per_stream_tok_s": [round(x, 1) for x in per_stream], "mean_per_stream_tok_s": round(sum(per_stream) / n, 1),
+                     "aggregate_tok_s": round(total / max(window, 1e-3), 1), "ttft_ms": [r["ttft_ms"] for r in rows],
+                     "seat_ms": [r["seat_ms"] for r in rows], "tokens": total, "rows": rows}
+            out["decode"].append(entry)
+            check(all(r["cached_tokens"] > 0 for r in rows), "decode %d: every turn continued from its state" % n)
+            print("    decode, %d at once: per stream %s tok/s, total %.1f tok/s (%d tokens); first token after %s ms" %
+                  (n, entry["per_stream_tok_s"], entry["aggregate_tok_s"], total, entry["ttft_ms"]))
+
+        for n in (1, 2, 4):
+            rows = together(n, lambda i: "Tool result:\n" + passage(i + 7, int(TOOL * chars_per_token)) + "\n\nWhat does this add? Answer at length.", TOKENS)
+            new_tokens = [r["prompt_tokens"] - r["cached_tokens"] for r in rows]
+            wall = max(r["end"] for r in rows) - min(r["t0"] for r in rows)
+            total_out = sum(r["generation_tokens"] for r in rows)
+            entry = {"streams": n, "new_prompt_tokens": new_tokens,
+                     "prefill_tok_s": [round(nt / max(r["prefill_ms"] - r["seat_ms"], 1e-3) * 1000, 1) for nt, r in zip(new_tokens, rows)],
+                     "decode_tok_s": [round(r["generation_tokens"] / max(r["generate_ms"] - r["prefill_ms"], 1e-3) * 1000, 1) for r in rows],
+                     "ttft_ms": [r["ttft_ms"] for r in rows], "turn_s": [round(r["end"] - r["t0"], 2) for r in rows], "wall_s": round(wall, 2),
+                     "aggregate_out_tok_s": round(total_out / max(wall, 1e-3), 1),
+                     "aggregate_in_tok_s": round(sum(new_tokens) / max(wall, 1e-3), 1), "rows": rows}
+            out["agentic"].append(entry)
+            print("    agentic, %d at once: %s new prompt tokens; prefill %s tok/s; decode %s tok/s; first token after %s ms; turn %s s; "
+                  "total %.1f out + %.0f in tok/s" % (n, new_tokens, entry["prefill_tok_s"], entry["decode_tok_s"], entry["ttft_ms"], entry["turn_s"],
+                                                     entry["aggregate_out_tok_s"], entry["aggregate_in_tok_s"]))
+        out["stats"] = T.stats(c)
+        check_eq(s.stop(), 0, "exit code")
+    finally:
+        s.close()
+    return out
+
+
+def main():
+    stage = sys.argv[1] if len(sys.argv) > 1 else "agent"
+    os.makedirs(RESULTS, exist_ok=True)
+    os.makedirs(T.DATA_PARENT, exist_ok=True)
+    result = stage_agent() if stage == "agent" else stage_bench()
+    name = "agent-%s-%s%s.json" % (stage, TAG, "-fake" if FAKE else "")
+    with open(os.path.join(RESULTS, name), "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=1)
+    print("%d checks, %d failed; results in %s" % (T.checks, len(T.failures), os.path.join(RESULTS, name)))
+    for f in T.failures:
+        print("  - " + f[:300])
+    return 1 if T.failures else 0
+
+
+if __name__ == "__main__":
+    import atexit
+    import subprocess
+    atexit.register(lambda: subprocess.run(["pkill", "-P", str(os.getpid()), "-x", "kv-server"]))
+    sys.exit(main())

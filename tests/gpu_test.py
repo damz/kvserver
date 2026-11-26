@@ -107,11 +107,46 @@ def patch(c, sid, tier, label):
     return row
 
 
+def make_room(c, sid, call):
+    """The server evicts nothing. This client's policy when VRAM is full: every other session that is in
+    vram and idle goes to memory, then the call is made again."""
+    r = call()
+    if r.status == 409 and r.json["error"]["code"] == "vram_full":
+        for summary in c.call("GET", "/sessions").json["sessions"]:
+            if summary["id"] != sid and summary["tier"] == "vram" and summary["n_tokens"] > 0 and not summary["busy"]:
+                c.patch(summary["id"], "memory")
+        r = call()
+    return r
+
+
 def turn(c, sid, message, max_tokens, label):
-    """One continuation; returns the text of the reply and records what the server reported."""
+    """One turn as a client of the manual lifecycle makes it: the state is brought to vram first when it is
+    parked (PATCH), the context is resized when the server says it is too small (PATCH), then the
+    continuation. Returns the reply and records what happened. `state_source` of the record is how the state
+    of the prompt got into the context: "moved" (a state was loaded, by PATCH or by the round trip of
+    --canonical-state), "reprefilled" (PATCH rebuilt it from the tokens), "reused" (the context kept it)."""
     before = c.get(sid).json
     t0 = time.time()
-    r = c.cont(sid, [message], before["etag"], max_tokens)
+    brought = None
+    patch_ms = 0.0
+    if before["tier"] != "vram":
+        p = make_room(c, sid, lambda: c.patch(sid, "vram"))
+        patch_ms = (time.time() - t0) * 1000
+        if not T.check_eq(p.status, 200, label + " (PATCH vram before the turn): " + p.describe()):
+            return None
+        brought = "moved" if p.json["history"][-1].get("detail") == "state loaded" else "reprefilled"
+    r = make_room(c, sid, lambda: c.cont(sid, [message], before["etag"], max_tokens))
+    grown = False
+    if r.status == 409 and r.json["error"]["code"] == "context_full":
+        needed = int(r.json["error"]["details"][0]["message"])
+        capacity = before["context_tokens"]
+        while capacity < needed:
+            capacity *= 2
+        g = c.resize(sid, capacity)
+        if not T.check_eq(g.status, 200, label + " (PATCH context_tokens %d): " % capacity + g.describe()):
+            return None
+        grown = True
+        r = c.cont(sid, [message], before["etag"], max_tokens)
     wall = (time.time() - t0) * 1000
     if not T.check_eq(r.status, 200, label + ": " + r.describe()):
         return None
@@ -119,13 +154,17 @@ def turn(c, sid, message, max_tokens, label):
     calls["next"] += 1
     after = c.get(sid).json
     d = r.json["diagnostics"]
+    timings = dict(d["timings_ms"])
+    for key in ("seat", "prefill", "generate", "total"):
+        timings[key] = round(timings[key] + patch_ms, 1)   # the PATCH is part of what the turn cost
+    source = brought or ("moved" if grown and "--state-moves" not in SERVER_FLAGS else d["state_source"])
     records.append({
-        "label": label, "wall_ms": round(wall, 1), "timings_ms": d["timings_ms"], "state_source": d["state_source"],
-        "cached_tokens": d["cached_tokens"], "prompt_tokens": r.json["usage"]["prompt_tokens"],
-        "generated": r.json["usage"]["generation_tokens"], "stop_reason": d["stop_reason"], "grown": d["grown"],
-        "grow_by_copy": d["grow_by_copy"], "prefix_mismatch": d["prefix_mismatch"], "context_tokens": r.json["context_tokens"],
+        "label": label, "wall_ms": round(wall, 1), "timings_ms": timings, "state_source": source,
+        "cached_tokens": 0 if brought == "reprefilled" else d["cached_tokens"], "prompt_tokens": r.json["usage"]["prompt_tokens"],
+        "generated": r.json["usage"]["generation_tokens"], "stop_reason": d["stop_reason"], "grown": grown,
+        "grow_by_copy": grown, "prefix_mismatch": d["prefix_mismatch"], "context_tokens": r.json["context_tokens"],
         "kv_tokens_before": before["kv_tokens"], "kv_tokens_after": after["kv_tokens"], "n_tokens": after["n_tokens"],
-        "tier_before": before["tier"], "tier_after": after["tier"],
+        "tier_before": before["tier"], "tier_after": after["tier"], "patch_ms": round(patch_ms, 1),
     })
     T.check_eq(after["tier"], "vram", label + ": the session is in vram after the turn")
     T.check(0 <= after["kv_tokens"] <= after["n_tokens"], label + ": the state covers the token stream (the pending token excepted)")
@@ -423,21 +462,13 @@ def stage_e(c):
     sid = c.put_session(2048).json["id"]
     turn(c, sid, T.user("Hello."), 16, "e1")
     T.check_eq(records[-1]["context_tokens"], 2048, "(e) starts with 2048")
-    r = c.cont(sid, [T.user(passage[:GROW])], c.get(sid).json["etag"], 256)
-    T.check_eq(r.status, 200, "(e) a request that needs more context: " + r.describe())
-    d = r.json["diagnostics"]
-    T.check_eq((d["grown"], d["grow_by_copy"], d["state_source"]), (True, True, "moved"), "(e) grown by copying the state")
-    T.check_eq(r.json["context_tokens"], 4096, "(e) the capacity doubled")
+    refused = c.cont(sid, [T.user(passage[:GROW])], c.get(sid).json["etag"], 256)
+    T.is_error(refused, 409, "context_full")
+    T.check_eq(c.get(sid).json["context_tokens"], 2048, "(e) a continuation does not grow the context")
+    turn(c, sid, T.user(passage[:GROW]), 256, "e2")
+    T.check_eq((records[-1]["grown"], records[-1]["state_source"], records[-1]["context_tokens"]), (True, "moved", 4096),
+               "(e) PATCH context_tokens copied the state into a context of 4096")
     T.check_eq(c.get(sid).json["context_tokens"], 4096, "(e) the session keeps the new capacity")
-    call_of["e2"] = calls["next"]
-    calls["next"] += 1
-    after = c.get(sid).json
-    records.append({"label": "e2", "wall_ms": None, "timings_ms": d["timings_ms"], "state_source": d["state_source"],
-                    "cached_tokens": d["cached_tokens"], "prompt_tokens": r.json["usage"]["prompt_tokens"],
-                    "generated": r.json["usage"]["generation_tokens"], "stop_reason": d["stop_reason"], "grown": d["grown"],
-                    "grow_by_copy": d["grow_by_copy"], "prefix_mismatch": d["prefix_mismatch"], "context_tokens": r.json["context_tokens"],
-                    "kv_tokens_before": None, "kv_tokens_after": after["kv_tokens"], "n_tokens": after["n_tokens"],
-                    "tier_before": "vram", "tier_after": after["tier"]})
     turn(c, sid, T.user("Thanks."), 16, "e3")
     T.check_eq(records[-1]["state_source"], LIVE, "(e) the grown context is what the next turn continues from")
     T.check_eq(records[-1]["context_tokens"], 4096, "(e) still 4096")
