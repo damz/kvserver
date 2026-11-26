@@ -40,6 +40,7 @@ public:
     bool state_matches(const std::vector<uint8_t> & state, size_t n_tokens, std::string & why) override;
     bool load_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) override;
     bool context_holds(ContextId ctx, size_t n_tokens) override;
+    bool reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) override;
 
     Generation continue_generation(ContextId ctx, const std::vector<Token> & new_tokens, const GenParams & params) override;
 
@@ -49,6 +50,9 @@ public:
     // test hook, as if the chat layout had changed: the next continue_prompt() does not find the reply, and the
     // full rendering that follows renders every assistant message differently from what was sampled
     void lose_the_reply() { lose_reply_ = true; garble_ = true; }
+    // test hook: the next reload_state() empties the context and fails, as if what was loaded back did not
+    // fit it; the service then promotes the session from memory instead
+    void break_reload() { break_reload_ = true; }
     static std::vector<Token> tokenize(std::string_view text);
     static std::string detokenize(const std::vector<Token> & tokens);
 
@@ -66,6 +70,7 @@ private:
     ContextId next_id_ = 1;
     bool lose_reply_ = false;
     bool garble_ = false;
+    bool break_reload_ = false;
 };
 
 }   // namespace kv

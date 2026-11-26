@@ -704,10 +704,16 @@ KV_TEST(service_canonical_state) {
     const char * texts[] = {"one", "two", "three"};
     const char * expected[] = {"reused", "moved", "moved"};
     for (size_t i = 0; i < 3; i++) {
+        const std::vector<ContextId> before = f.engine->live_ids();
         const Json r = f.turn(id, texts[i]);
         KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json(expected[i]));
         KV_CHECK_EQ(std::make_pair(r.at("diagnostics").at("grown"), r.at("diagnostics").at("grow_by_copy")), std::make_pair(Json(false), Json(false)));
         reference.turn(ref, texts[i]);
+        if (i > 0) {
+            // the round trip happens in the session's own context: the reply is the one of the reference
+            KV_CHECK_EQ(f.engine->live_ids(), before);
+            KV_CHECK_EQ(r.at("message"), reference.get(ref).at("messages").back());
+        }
     }
     KV_CHECK_EQ(f.get(id).at("etag"), reference.get(ref).at("etag"));
     KV_CHECK_EQ(f.get(id).at("n_tokens"), reference.get(ref).at("n_tokens"));
@@ -715,6 +721,26 @@ KV_TEST(service_canonical_state) {
     // parked sessions are restored as everywhere else
     f.patch(id, Tier::memory);
     KV_CHECK_EQ(f.turn(id, "four").at("diagnostics").at("state_source"), Json("moved"));
+    KV_CHECK_EQ(f.get(id).at("tier"), Json("vram"));
+    reference.turn(ref, "four");
+    // When the round trip fails in the session's own context, the state goes through memory: the session
+    // is promoted again into a new context, with the same reply and record as when nothing failed.
+    {
+        const std::vector<ContextId> before = f.engine->live_ids();
+        f.engine->break_reload();
+        const Json r = f.turn(id, "five");
+        KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("moved"));
+        KV_CHECK_EQ(r.at("message"), reference.turn(ref, "five").at("message"));
+        KV_CHECK_EQ(f.get(id).at("etag"), reference.get(ref).at("etag"));
+        KV_CHECK_EQ(f.get(id).at("tier"), Json("vram"));
+        KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
+        KV_CHECK(f.engine->live_ids() != before);
+        KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), size_t(f.get(id).at("kv_tokens").get<int>())));
+        // the next turn makes its round trip in that context
+        KV_CHECK_EQ(f.turn(id, "six").at("diagnostics").at("state_source"), Json("moved"));
+        KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
+        KV_CHECK_EQ(f.get(id).at("etag"), reference.turn(ref, "six").at("etag"));
+    }
     // growth still works: by copy from the old context into the larger one
     Fixture g(4096, true, EvictPolicy::lru, 65536, false, false, true);
     const std::string gid = g.put(1024);

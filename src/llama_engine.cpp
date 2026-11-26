@@ -132,6 +132,7 @@ public:
     bool state_matches(const std::vector<uint8_t> & state, size_t n_tokens, std::string & why) override;
     bool load_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) override;
     bool context_holds(ContextId ctx, size_t n_tokens) override;
+    bool reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) override;
     Generation continue_generation(ContextId ctx, const std::vector<Token> & new_tokens, const GenParams & params) override;
     // the parser of the model's output, from the prompt applied last
     const ReplySplitter & splitter() const { return splitter_; }
@@ -498,6 +499,14 @@ bool LlamaEngine::load_state(ContextId ctx, const std::vector<uint8_t> & state, 
                  "; the sequence now holds " + std::to_string(llama_memory_seq_pos_max(llama_get_memory(ll), 0) + 1) + " tokens");
     }
     return true;
+}
+
+bool LlamaEngine::reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) {
+    llama_context * ll = at(ctx).ll.get();
+    // llama_memory_clear() resets every cell and the head of every stream: what is loaded next starts at
+    // cell 0 in the order it was saved, exactly as in a context that was just created.
+    llama_memory_clear(llama_get_memory(ll), true);
+    return load_state(ctx, state, why);
 }
 
 bool LlamaEngine::context_holds(ContextId ctx, size_t n_tokens) {

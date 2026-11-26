@@ -91,6 +91,10 @@ public:
     virtual bool load_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) = 0;
     // true when the live sequence of the context holds exactly n_tokens tokens.
     virtual bool context_holds(ContextId ctx, size_t n_tokens) = 0;
+    // Empties the context and loads `state` into it. Afterwards the context is what a fresh one would be
+    // after load_state(): the cells start again at the beginning of the cache. The service calls it only
+    // after state_matches().
+    virtual bool reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) = 0;
 
     // ---- generation ----
     // Feeds `new_tokens` after the sequence (positions continue where the sequence ends), then

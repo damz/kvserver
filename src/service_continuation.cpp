@@ -27,20 +27,28 @@ bool starts_with(const std::vector<Token> & longer, const std::vector<Token> & p
 //
 // A live context and a restored one do not compute exactly the same above the sliding window: the
 // live one keeps masked cells of the window that a saved state does not contain, and the attention
-// kernel sums a different number of rows. With --canonical-state on (the default) a session that is
-// already live is parked in memory at the start of every turn and promoted again like any parked
-// session: every turn then continues from a restored state, so no reply depends on where its state
-// was before. Parking first needs one context, not two, and no digest: the state goes straight from
-// the context to the new one.
+// kernel sums a different number of rows. With --canonical-state on (the default) the state of a
+// session that is already live makes a round trip at the start of every turn, in its own context: every
+// turn then continues from a restored state, so no reply depends on where its state was before. When
+// the context has to grow, or the round trip fails, the state goes through memory instead and the
+// session is promoted like any parked one.
 StateSource Service::seat(Session & s, uint32_t capacity, std::vector<std::string> & evicted, bool & grown, bool & grow_by_copy) {
     const size_t n = s.data.held;   // what a restored state has to hold
     ContextId old = s.ctx;
     if (old && cfg_.canonical_state && cfg_.state_moves && n > 0) {
         grown = engine_.context_capacity(old) < capacity;
-        s.blob = engine_.save_state(old);
+        std::vector<uint8_t> state = engine_.save_state(old);
+        std::string why;
+        if (!grown && engine_.state_matches(state, n, why) && engine_.reload_state(old, state, why) && engine_.context_holds(old, n)) {
+            return StateSource::moved;
+        }
+        if (!grown) {
+            log_line("session " + s.data.id + ": its state did not survive the round trip in its own context (" + why +
+                     "); it is promoted again from memory");
+        }
+        s.blob = std::move(state);
         s.data.state.reset();
         discard_context(s);
-        old = 0;
         try {
             return seat_parked(s, capacity, evicted, grown, grow_by_copy);
         } catch (...) {

@@ -299,6 +299,16 @@ bool FakeEngine::load_state(ContextId ctx, const std::vector<uint8_t> & state, s
     return true;
 }
 
+bool FakeEngine::reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) {
+    at(ctx).tokens.clear();
+    if (break_reload_) {
+        break_reload_ = false;
+        why = "test hook: the state did not load back into the emptied context";
+        return false;
+    }
+    return load_state(ctx, state, why);
+}
+
 bool FakeEngine::context_holds(ContextId ctx, size_t n_tokens) { return at(ctx).tokens.size() == n_tokens; }
 
 Generation FakeEngine::continue_generation(ContextId ctx, const std::vector<Token> & new_tokens, const GenParams & params) {
