@@ -197,10 +197,11 @@ case "$STAGE" in
     KV_AB_TAG=fused KV_SERVER_FLAGS="--debug-feed on --debug-verify-state on" run kv-ephemeral-fused python3 tests/gpu_test.py ephemeral
     ;;
   deep)
-    # one job of the fill of a session to KV_DEEP_TARGET tokens (default 300000), at most KV_DEEP_BUDGET_S of
+    # one job of the fill of a session to KV_DEEP_TARGET tokens (default 298000, in a context of 300000), at most KV_DEEP_BUDGET_S of
     # filling per job; run it again until the job reports the measurements at the target
     n=$(ls "$OUT" | grep -c '^kv-deep-.*\.log$')
     KV_MODEL=/mnt/nvme/optimize/models/variants/Inkling-2-Mini-a1-q8.gguf KV_BENCH_TAG=deep \
+      KV_DEEP_TARGET="${KV_DEEP_TARGET:-298000}" KV_DEEP_CAPACITIES="${KV_DEEP_CAPACITIES:-100000,200000,300000}" \
       KV_SERVER_FLAGS="--max-context-tokens 400000 --fused-visit off" run "kv-deep-$((n + 1))" timeout -s INT 590 python3 tests/gpu_agent_test.py deep
     ;;
   deep-reset) ;;

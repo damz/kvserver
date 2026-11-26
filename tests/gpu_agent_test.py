@@ -530,7 +530,7 @@ def stage_long():
         if part == "sizes":
             out["capacity"] = []
             base = memory()
-            for n in (65536, 100000, 150000, 200000, 250000, 300000, 400000):
+            for n in (65536, 100000, 150000, 200000, 250000, 275000, 300000, 350000, 400000):
                 sid = c.put_session(n).json["id"]
                 r, ms = timed("POST", "/sessions/%s/continuation" % sid, {"etag": T.EMPTY_ETAG, "messages": [T.user("Say hello.")], "max_tokens": 8})
                 m = memory()
@@ -624,7 +624,7 @@ def stage_long():
     return out
 
 
-DEEP_CAPACITIES = (100000, 200000, 300000, 400000)
+DEEP_CAPACITIES = tuple(int(n) for n in os.environ.get("KV_DEEP_CAPACITIES", "100000,200000,300000,400000").split(","))
 
 
 def stage_deep():
@@ -693,7 +693,9 @@ def stage_deep():
                 f.write(sid)
             print("deep: new session in a context of %d tokens" % DEEP_CAPACITIES[0])
         i = len(c.get(sid).json["messages"])
-        while time.time() - t_start < budget_s:
+        last_piece_s = 0.0
+        # a piece starts only when it ends inside the budget: the job also needs the shutdown, which writes the state
+        while time.time() - t_start + last_piece_s < budget_s:
             sess = c.get(sid).json
             if sess["n_tokens"] >= target:
                 break
@@ -716,6 +718,7 @@ def stage_deep():
             row = {"piece": i, "tokens_after": c.get(sid).json["n_tokens"], "fed": fed, "ms": ms, "prefill_ms": t["prefill"], "seat_ms": t["seat"],
                    "tok_s": round(fed / (t["prefill"] / 1000.0), 1) if t["prefill"] > 0 else None, "context_tokens": r.json["context_tokens"]}
             out["steps"].append(row)
+            last_piece_s = ms / 1000.0
             print("    piece %d: %d tokens fed at %s tok/s (seat %.0f ms); %d tokens in a context of %d" % (
                 i, fed, row["tok_s"], t["seat"], row["tokens_after"], row["context_tokens"]))
             i += 1
