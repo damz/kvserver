@@ -164,6 +164,7 @@ namespace {
 // What a prompt decides about the reply: carried from the rendering to the sampler.
 struct FakeConstraint {
     std::string forced;   // the reply is this text; empty: the words
+    bool no_thinking = false;   // the effort of the prompt is "none"
 };
 
 class FakeParser final : public ReplyParser {
@@ -234,6 +235,17 @@ std::string tools_header(const PromptOptions & options) {
     return out + kMarkers[4] + "\n";
 }
 
+// The fake layout writes the thinking effort as a system line before the conversation, like the tools.
+// "high" is its default: it writes nothing for it.
+std::string effort_header(const PromptOptions & options) {
+    if (options.effort.empty() || options.effort == "high") {
+        return {};
+    }
+    return std::string(kMarkers[0]) + "\neffort: " + options.effort + kMarkers[4] + "\n";
+}
+
+std::string options_header(const PromptOptions & options) { return tools_header(options) + effort_header(options); }
+
 }   // namespace
 
 // The script of the fake model, read from the last user message when the request has tools:
@@ -245,6 +257,7 @@ Prompt FakeEngine::prompt_of(std::vector<Token> tokens, const std::vector<Messag
     prompt.tokens = std::move(tokens);
     prompt.parser = std::make_shared<FakeParser>(cfg_.channels);
     auto constraint = std::make_shared<FakeConstraint>();
+    constraint->no_thinking = options.effort == "none";
     if (!options.tools.empty() && options.tool_choice != "none" && !messages.empty() && messages.back().role == Role::user) {
         std::string script = messages.back().text;
         std::string said;
@@ -281,7 +294,7 @@ Prompt FakeEngine::prompt_of(std::vector<Token> tokens, const std::vector<Messag
 Prompt FakeEngine::render_prompt(const std::vector<Message> & messages, const PromptOptions & options) {
     const bool garble = garble_;
     garble_ = false;
-    return prompt_of(tokenize(tools_header(options) + render(messages, true, garble)), messages, options);
+    return prompt_of(tokenize(options_header(options) + render(messages, true, garble)), messages, options);
 }
 
 std::optional<Prompt> FakeEngine::continue_prompt(const std::vector<Message> & messages, size_t last_reply, const std::vector<Token> & prefix,
@@ -310,9 +323,9 @@ std::optional<Prompt> FakeEngine::continue_prompt(const std::vector<Message> & m
     return prompt_of(std::move(out), messages, options);
 }
 
-// What the fake layout renders for the options: the header that names the tools.
+// What the fake layout renders for the options: the headers of the tools and of the thinking effort.
 std::string FakeEngine::prompt_key(const PromptOptions & options) {
-    const std::string header = tools_header(options);
+    const std::string header = options_header(options);
     return header.empty() ? std::string() : to_hex(sha256(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(header.data()), header.size())));
 }
 
@@ -482,7 +495,11 @@ SamplerId FakeEngine::create_sampler(const Prompt & prompt, const GenParams & pa
     Sampler s;
     s.params = params;
     if (prompt.constraint) {
-        s.forced = std::static_pointer_cast<const FakeConstraint>(prompt.constraint)->forced;
+        const auto constraint = std::static_pointer_cast<const FakeConstraint>(prompt.constraint);
+        s.forced = constraint->forced;
+        if (constraint->no_thinking) {
+            s.params.thinking_budget = 0;
+        }
     }
     const SamplerId id = next_sampler_++;
     samplers_.emplace(id, std::move(s));
@@ -578,6 +595,10 @@ std::vector<Token> FakeEngine::plan(const Ctx & c, const Sampler & s) const {
         for (size_t i = 0; i < text.size(); i++) {
             if (text[i] == ' ' && spaces++ == half) {
                 out[i] = Token(kMarkerBase + kAnswer);
+                // the thinking is the tokens before the marker: at most the budget of them is written
+                if (params.thinking_budget && size_t(*params.thinking_budget) < i) {
+                    out.erase(out.begin() + *params.thinking_budget, out.begin() + std::ptrdiff_t(i));
+                }
                 break;
             }
         }

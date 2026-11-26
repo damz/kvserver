@@ -1214,6 +1214,56 @@ KV_TEST(turns_tool_calls) {
     KV_CHECK_EQ(choice.at("diagnostics").at("cached_tokens"), same.at("kv_tokens"));
 }
 
+KV_TEST(turns_thinking_effort_and_budget) {
+    Fixture f([](Fixture & x) {
+        x.engine_config.channels = true;
+        x.engine_config.vram_bytes = size_t(64) << 30;
+    });
+    const auto ask = [&](const std::string & id, const std::function<void(TurnRequest &)> & change) {
+        return Fixture::wait(f.submit(id, {user("Explain the tides in detail.")}, 80, change));
+    };
+    // without a limit the fake model thinks for half of its words
+    const Json free_reply = ask(f.put(), nullptr);
+    const size_t free_thinking = free_reply.at("usage").at("reasoning_tokens").get<size_t>();
+    KV_CHECK(free_thinking > 8);
+
+    // a budget: the thinking stops there, the answer is the one of the free reply
+    const Json limited = ask(f.put(), [](TurnRequest & r) { r.gen.thinking_budget = 5; });
+    KV_CHECK_EQ(limited.at("usage").at("reasoning_tokens"), Json(5));
+    KV_CHECK_EQ(limited.at("message").at("reasoning_content"), Json(text_of(free_reply.at("message").at("reasoning_content")).substr(0, 5)));
+    KV_CHECK_EQ(limited.at("message").at("content"), free_reply.at("message").at("content"));
+    // a budget larger than what the model thinks changes nothing
+    KV_CHECK_EQ(ask(f.put(), [](TurnRequest & r) { r.gen.thinking_budget = 4000; }).at("message"), free_reply.at("message"));
+    // budget 0: no thinking at all, and no member for it
+    const Json none = ask(f.put(), [](TurnRequest & r) { r.gen.thinking_budget = 0; });
+    KV_CHECK_EQ(none.at("usage").at("reasoning_tokens"), Json(0));
+    KV_CHECK(!none.at("message").contains("reasoning_content"));
+    KV_CHECK_EQ(none.at("message").at("content"), free_reply.at("message").at("content"));
+
+    // the effort is part of the prompt: "none" gives a reply without thinking
+    const std::string id = f.put();
+    const Json quiet = ask(id, [](TurnRequest & r) { r.options.effort = "none"; });
+    KV_CHECK_EQ(quiet.at("usage").at("reasoning_tokens"), Json(0));
+    KV_CHECK(FakeEngine::detokenize(f.service->session_tokens(id)).find("effort: none") != std::string::npos);
+    // the same effort on the next turn continues from the state
+    const Json again = Fixture::wait(f.submit(id, {user("go on")}, 20, [](TurnRequest & r) { r.options.effort = "none"; }));
+    KV_CHECK_EQ(again.at("diagnostics").at("prefix_mismatch"), Json(false));
+    KV_CHECK_EQ(again.at("diagnostics").at("cached_tokens"), quiet.at("kv_tokens"));
+    // another effort renders another prompt: everything is processed again
+    const Json louder = Fixture::wait(f.submit(id, {user("and more")}, 20, [](TurnRequest & r) { r.options.effort = "low"; }));
+    KV_CHECK_EQ(louder.at("diagnostics").at("prefix_mismatch"), Json(true));
+    KV_CHECK_EQ(louder.at("diagnostics").at("cached_tokens"), Json(0));
+    // "high" is what the layout renders without the member: the two are one prompt
+    const std::string plain = f.put();
+    ask(plain, nullptr);
+    const Json high = Fixture::wait(f.submit(plain, {user("go on")}, 20, [](TurnRequest & r) { r.options.effort = "high"; }));
+    KV_CHECK_EQ(high.at("diagnostics").at("prefix_mismatch"), Json(false));
+    // a budget is not part of the prompt: it changes from turn to turn at no cost
+    const Json budget_turn = Fixture::wait(f.submit(plain, {user("and then")}, 60, [](TurnRequest & r) { r.gen.thinking_budget = 2; }));
+    KV_CHECK_EQ(budget_turn.at("diagnostics").at("prefix_mismatch"), Json(false));
+    KV_CHECK(budget_turn.at("usage").at("reasoning_tokens").get<int>() <= 2);
+}
+
 KV_TEST(turns_request_validation) {
     const Limits limits;
     const auto issues = [&](const char * body) {
@@ -1231,6 +1281,10 @@ KV_TEST(turns_request_validation) {
     KV_CHECK_EQ(issues(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"description":"d"},{"name":""},{"name":"a","function":{}},{"name":"a"}]})"),
                 std::vector<std::string>({"tools[0].name:required", "tools[1].name:empty", "tools[2].function:unknown_field", "tools[3].name:duplicate"}));
     KV_CHECK_EQ(issues(R"({"messages":[{"role":"user","content":"x"}],"tool_choice":"required"})"), std::vector<std::string>({"tool_choice:no_tools"}));
+    KV_CHECK_EQ(issues(R"({"messages":[{"role":"user","content":"x"}],"thinking":{"effort":"extreme","budget_tokens":-1,"mode":"on"}})"),
+                std::vector<std::string>({"thinking.mode:unknown_field", "thinking.effort:enum", "thinking.budget_tokens:range"}));
+    KV_CHECK_EQ(issues(R"({"messages":[{"role":"user","content":"x"}],"thinking":"off"})"), std::vector<std::string>({"thinking:type"}));
+    KV_CHECK_EQ(issues(R"({"messages":[{"role":"user","content":"x"}],"thinking":{"effort":"none","budget_tokens":0}})"), std::vector<std::string>());
     KV_CHECK_EQ(issues(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"name":"a"}],"tool_choice":"always","parallel_tool_calls":1})"),
                 std::vector<std::string>({"tool_choice:enum", "parallel_tool_calls:type"}));
     Validator v;

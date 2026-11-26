@@ -327,6 +327,18 @@ KV_TEST(offline_tools_are_rendered_and_parsed) {
         const std::string rendered = vocab().text(engine->render_prompt(ask, chosen).tokens);
         std::cout << "      prompt: " << rendered << "\n";
     }
+    // the thinking effort is a system line before the first message that is not a system message
+    for (const char * effort : {"none", "low", "high", "max"}) {
+        PromptOptions thinking;
+        thinking.effort = effort;
+        const std::string rendered = vocab().text(engine->render_prompt(ask, thinking).tokens);
+        const size_t at = rendered.find("Thinking effort level: ");
+        std::cout << "    effort " << effort << ": " << rendered.substr(at, rendered.find("<|end_message|>", at) - at) << "; "
+                  << (engine->prompt_key(thinking).empty() ? "the key of the default" : "a key of its own") << "\n";
+        KV_CHECK(at != std::string::npos);
+        KV_CHECK_EQ(engine->prompt_key(thinking).empty(), std::string(effort) == "high");
+    }
+    KV_CHECK(engine->thinking_budget_supported());
     PromptOptions serial = tools;
     serial.parallel_tool_calls = false;
     std::cout << "    parallel_tool_calls false: " << (engine->prompt_key(serial) == key ? "the key of true" : "a key of its own") << "\n";

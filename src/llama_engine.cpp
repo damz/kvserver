@@ -134,6 +134,7 @@ public:
                                           const PromptOptions & options) override;
     std::string prompt_key(const PromptOptions & options) override;
     bool is_end(Token token) const override { return llama_vocab_is_eog(vocab_, token); }
+    bool thinking_budget_supported() const override { return thinking_.known(); }
     uint32_t prefill_chunk() const override { return cfg_.n_ubatch; }
     bool batches() const override { return cfg_.batching; }
 
@@ -181,6 +182,9 @@ private:
     struct Sampler {
         common_sampler_ptr chain;
         bool first = true;   // the next sample() is the first of its generation
+        std::optional<int32_t> thinking_budget;
+        bool in_thinking = false;    // the last sampled marker opened a thinking block
+        int32_t thinking = 0;        // tokens sampled inside thinking blocks
     };
 
     Ctx & at(ContextId ctx);
@@ -735,6 +739,9 @@ std::shared_ptr<const common_chat_session> LlamaEngine::apply(const std::vector<
     inputs.tool_choice = options.tool_choice == "none" ? COMMON_CHAT_TOOL_CHOICE_NONE
                          : options.tool_choice == "required" ? COMMON_CHAT_TOOL_CHOICE_REQUIRED : COMMON_CHAT_TOOL_CHOICE_AUTO;
     inputs.parallel_tool_calls = options.parallel_tool_calls;
+    if (!options.effort.empty()) {
+        inputs.chat_template_kwargs["reasoning_effort"] = Json(options.effort).dump();   // template variables are JSON texts
+    }
     inputs.add_generation_prompt = with_generation_prompt;
     inputs.use_jinja = true;
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;   // the parser extracts the thinking blocks of the output
@@ -932,6 +939,7 @@ SamplerId LlamaEngine::create_sampler(const Prompt & prompt, const GenParams & p
         }
     }
     Sampler s;
+    s.thinking_budget = params.thinking_budget;
     try {
         s.chain.reset(common_sampler_init(model_.get(), sp));
     } catch (const std::exception & e) {
@@ -973,8 +981,28 @@ Token LlamaEngine::sample(ContextId ctx, SamplerId sampler) {
             }
         }
     }
-    const llama_token token = common_sampler_sample(s.chain.get(), c.ll, c.logits);
+    // The thinking budget. When it is spent: a block that is open is closed (its closing marker is the
+    // token, whatever the logits say), and the marker that opens a block cannot be sampled any more.
+    const bool spent = s.thinking_budget && thinking_.known() && s.thinking >= *s.thinking_budget;
+    llama_token token = 0;
+    if (spent && s.in_thinking) {
+        token = thinking_.close;
+    } else {
+        if (spent) {
+            if (float * logits = llama_get_logits_ith(c.ll, c.logits)) {
+                logits[thinking_.open] = -std::numeric_limits<float>::infinity();
+            }
+        }
+        token = common_sampler_sample(s.chain.get(), c.ll, c.logits);
+    }
     common_sampler_accept(s.chain.get(), token, true);
+    if (token == thinking_.open) {
+        s.in_thinking = true;
+    } else if (token == thinking_.close) {
+        s.in_thinking = false;
+    } else if (s.in_thinking) {
+        s.thinking++;
+    }
     return token;
 }
 

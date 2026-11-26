@@ -40,6 +40,7 @@ public:
                                           const PromptOptions & options) override;
     std::string prompt_key(const PromptOptions & options) override;
     bool is_end(Token token) const override;
+    bool thinking_budget_supported() const override { return true; }
     uint32_t prefill_chunk() const override { return cfg_.prefill_chunk; }
     bool batches() const override { return false; }
 

@@ -152,6 +152,10 @@ Service::StartOutcome Service::start(Work & w) {
         return StartOutcome::blocked;   // one turn at a time per session: it waits, and its precondition is checked then
     }
     Session & s = *found;
+    if (r.gen.thinking_budget && !engine_.thinking_budget_supported()) {
+        throw ApiError(400, "thinking_budget_not_supported",
+                       "this model's vocabulary does not have the markers of a thinking block as single tokens: thinking.budget_tokens cannot be enforced");
+    }
     // Preconditions. Nothing has been changed before this point.
     const bool in_body = r.etag.has_value();
     const bool in_header = r.if_match.has_value();

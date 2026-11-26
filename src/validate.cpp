@@ -226,7 +226,7 @@ ContinuationRequest validate_continuation(const Json & body, const Limits & limi
         return r;
     }
     v.reject_unknown(body, {"etag", "messages", "max_tokens", "temperature", "top_p", "top_k", "min_p", "seed", "frequency_penalty",
-                            "presence_penalty", "stop", "stream", "tools", "tool_choice", "parallel_tool_calls"}, "");
+                            "presence_penalty", "stop", "stream", "tools", "tool_choice", "parallel_tool_calls", "thinking"}, "");
 
     if (const Json * e = field(body, "etag")) {
         std::string s;
@@ -370,6 +370,25 @@ ContinuationRequest validate_continuation(const Json & body, const Limits & limi
             r.options.parallel_tool_calls = f->get<bool>();
         } else {
             v.fail("parallel_tool_calls", "type", "must be a boolean");
+        }
+    }
+    // thinking: {"effort": none|minimal|low|medium|high|max, "budget_tokens": integer}
+    if (const Json * f = field(body, "thinking")) {
+        if (v.is_object(*f, "thinking")) {
+            v.reject_unknown(*f, {"effort", "budget_tokens"}, "thinking");
+            if (const Json * e = field(*f, "effort")) {
+                static const char * const kEfforts[] = {"none", "minimal", "low", "medium", "high", "max"};
+                if (v.get_string(*e, "thinking.effort", r.options.effort) &&
+                    std::none_of(std::begin(kEfforts), std::end(kEfforts), [&](const char * known) { return r.options.effort == known; })) {
+                    v.fail("thinking.effort", "enum", "must be one of: none, minimal, low, medium, high, max");
+                }
+            }
+            if (const Json * b = field(*f, "budget_tokens")) {
+                int64_t budget = 0;
+                if (v.get_int(*b, "thinking.budget_tokens", 0, limits.max_tokens_limit, budget)) {
+                    g.thinking_budget = int32_t(budget);
+                }
+            }
         }
     }
     if (r.options.tools.empty() && (r.options.tool_choice == "required")) {

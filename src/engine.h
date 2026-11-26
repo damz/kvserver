@@ -96,6 +96,9 @@ public:
     // key the whole conversation is rendered and processed again. Empty for options that add nothing.
     virtual std::string prompt_key(const PromptOptions & options) = 0;
     virtual bool is_end(Token token) const = 0;         // the model's end-of-generation tokens
+    // false: the engine cannot tell where the model's thinking begins and ends, so it cannot enforce
+    // GenParams::thinking_budget.
+    virtual bool thinking_budget_supported() const = 0;
     // How many tokens of a prompt one evaluation should take while other sessions wait for their turn.
     virtual uint32_t prefill_chunk() const = 0;
     // true: decode() evaluates the contexts of one call in a single batch (their results then depend

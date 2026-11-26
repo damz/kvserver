@@ -324,6 +324,18 @@ def scenario_channels(c):
     check_eq(r.json["etag"], etag_of([first, message]), "the etag covers the message as it is stored")
     check_eq(r.json["usage"]["reasoning_tokens"], len(message["reasoning_content"]), "usage.reasoning_tokens counts the thinking")
     check_eq(c.get(sid).json["usage"]["reasoning_tokens"], len(message["reasoning_content"]), "and so does the usage of the session")
+    # thinking: a budget of tokens for one turn, and the effort of the prompt
+    def fresh(**extra):
+        return c.cont(c.put_session().json["id"], [first], EMPTY_ETAG, 40, **extra)
+    limited = fresh(thinking={"budget_tokens": 3})
+    check_eq((limited.json["usage"]["reasoning_tokens"], limited.json["message"]["reasoning_content"], limited.json["message"]["content"]),
+             (3, message["reasoning_content"][:3], message["content"]), "thinking.budget_tokens: the thinking stops at the budget, the answer follows")
+    none = fresh(thinking={"budget_tokens": 0})
+    check_eq((none.json["usage"]["reasoning_tokens"], sorted(none.json["message"].keys())), (0, ["content", "role"]), "budget 0: no thinking")
+    quiet = fresh(thinking={"effort": "none"})
+    check_eq((quiet.status, quiet.json["usage"]["reasoning_tokens"]), (200, 0), "thinking.effort none: no thinking")
+    e = is_error(fresh(thinking={"effort": "loud"}), 422, "validation_failed")
+    check_eq([(d["field"], d["code"]) for d in e["details"]], [("thinking.effort", "enum")], "an unknown effort is refused")
     check_eq(c.get(sid).json["messages"], [first, message], "GET returns it as it was stored")
     second = user("Times ten?")
     r2 = c.cont(sid, [second], r.json["etag"], 40)

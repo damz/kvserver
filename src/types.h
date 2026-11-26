@@ -53,6 +53,9 @@ struct GenParams {
     double frequency_penalty = 0.0;
     double presence_penalty = 0.0;
     std::vector<std::string> stop;   // generation ends before the first of these appears in the answer
+    // The most tokens the reply may spend inside thinking blocks. When they are spent, an open block is
+    // closed and no other is opened. 0: the reply has no thinking. Not set: no limit.
+    std::optional<int32_t> thinking_budget;
 };
 
 // What, besides the messages, changes the prompt and the way the model's output is read: the tools.
@@ -62,6 +65,9 @@ struct PromptOptions {
     Json tools = Json::array();          // [{"name", "description", "parameters"}], as received
     std::string tool_choice = "auto";    // auto | none | required
     bool parallel_tool_calls = true;
+    // The thinking effort the template is rendered with: none | minimal | low | medium | high | max.
+    // Empty: the template's default.
+    std::string effort;
 };
 
 // What the model wrote, split by the model's own parser.
