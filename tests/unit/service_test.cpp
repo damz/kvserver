@@ -1203,6 +1203,15 @@ KV_TEST(turns_tool_calls) {
     }));
     KV_CHECK_EQ(same.at("diagnostics").at("prefix_mismatch"), Json(false));
     KV_CHECK(same.at("diagnostics").at("cached_tokens").get<int>() > 0);
+    // what does not change the rendering of the tools does not change the key: tool_choice,
+    // parallel_tool_calls, a member of a tool that the layout does not render
+    const Json choice = Fixture::wait(f.submit(id, {user("once more")}, 20, [](TurnRequest & r) {
+        r.options.tools = Json::parse(R"([{"name":"other","description":"not rendered by the fake layout"}])");
+        r.options.tool_choice = "none";
+        r.options.parallel_tool_calls = false;
+    }));
+    KV_CHECK_EQ(choice.at("diagnostics").at("prefix_mismatch"), Json(false));
+    KV_CHECK_EQ(choice.at("diagnostics").at("cached_tokens"), same.at("kv_tokens"));
 }
 
 KV_TEST(turns_request_validation) {
@@ -1239,5 +1248,4 @@ KV_TEST(turns_request_validation) {
     KV_CHECK_EQ(r.options.tool_choice, std::string("required"));
     KV_CHECK(!r.options.parallel_tool_calls);
     KV_CHECK_EQ(r.options.tools.size(), size_t(1));
-    KV_CHECK(r.options.key() != PromptOptions().key());
 }

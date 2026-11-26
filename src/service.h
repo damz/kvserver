@@ -186,6 +186,7 @@ private:
         std::chrono::steady_clock::time_point started_at;
         SessionPtr s;
         Prompt prompt;                 // tokens: the whole stream the context has to hold before sampling
+        std::string prompt_key;        // Engine::prompt_key() of the request's options
         size_t next = 0;               // prompt.tokens[next..] are still to be fed
         SamplerId sampler = 0;
         std::vector<Token> sampled;

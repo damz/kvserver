@@ -310,6 +310,12 @@ std::optional<Prompt> FakeEngine::continue_prompt(const std::vector<Message> & m
     return prompt_of(std::move(out), messages, options);
 }
 
+// What the fake layout renders for the options: the header that names the tools.
+std::string FakeEngine::prompt_key(const PromptOptions & options) {
+    const std::string header = tools_header(options);
+    return header.empty() ? std::string() : to_hex(sha256(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(header.data()), header.size())));
+}
+
 bool FakeEngine::is_end(Token token) const { return token == kEos; }
 
 

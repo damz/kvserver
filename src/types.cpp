@@ -31,12 +31,6 @@ const char * name(StateSource source) {
     return "?";
 }
 
-std::string PromptOptions::key() const {
-    const Json all{{"tools", tools}, {"tool_choice", tool_choice}, {"parallel_tool_calls", parallel_tool_calls}};
-    const std::string text = canonical_json(all);
-    return to_hex(sha256(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(text.data()), text.size())));
-}
-
 Json Issue::to_json() const {
     return Json{{"field", field}, {"code", code}, {"message", message}};
 }

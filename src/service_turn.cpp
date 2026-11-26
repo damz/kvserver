@@ -26,10 +26,6 @@ bool starts_with(const std::vector<Token> & longer, const std::vector<Token> & p
 
 ApiError cancelled_error() { return ApiError(499, "cancelled", "the request was cancelled before it produced a reply; the session is unchanged"); }
 
-// The key of the tools a session's tokens were rendered with. Tools are rendered into the prompt, so a
-// turn with other tools cannot continue from the session's state. No tools is the empty key.
-std::string tools_key(const PromptOptions & options) { return options.tools.empty() ? std::string() : options.key(); }
-
 }   // namespace
 
 bool cut_at_stop(std::string & text, const std::vector<std::string> & stop) {
@@ -189,7 +185,8 @@ Service::StartOutcome Service::start(Work & w) {
     // or when the tools of the request are not the ones the tokens were rendered with, the whole
     // conversation is rendered and tokenized.
     const std::vector<Token> & stored_tokens = s.data.tokens;
-    const bool same_tools = tools_key(r.options) == s.data.prompt_key;
+    const std::string prompt_key = engine_.prompt_key(r.options);
+    const bool same_tools = prompt_key == s.data.prompt_key;
     if (!stored_tokens.empty() && same_tools && stored_count > 0 && all[stored_count - 1].role == Role::assistant) {
         std::optional<Prompt> spliced = engine_.continue_prompt(all, stored_count - 1, stored_tokens, r.options);
         w.prompt = spliced ? std::move(*spliced) : engine_.render_prompt(all, r.options);
@@ -220,6 +217,7 @@ Service::StartOutcome Service::start(Work & w) {
     w.started_at = Clock::now();
     s.busy = true;
     w.held_before = s.data.held;
+    w.prompt_key = prompt_key;
     try {
         // A live context and a restored one do not compute exactly the same above the sliding window:
         // the live one keeps masked cells of the window that a saved state does not contain, and the
@@ -419,7 +417,7 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
             next_data.etag = hash.etag();
             next_data.tokens = std::move(stream);
             next_data.held = held;
-            next_data.prompt_key = tools_key(r.options);
+            next_data.prompt_key = w.prompt_key;
             next_data.last_stop_reason = reason;
             next_data.usage.prompt_tokens += int64_t(prompt_tokens);
             next_data.usage.generation_tokens += int64_t(w.sampled.size());

@@ -56,13 +56,12 @@ struct GenParams {
 };
 
 // What, besides the messages, changes the prompt and the way the model's output is read: the tools.
-// A session remembers key() of the options its tokens were rendered with; a turn with other options
-// cannot continue from its state.
+// A session remembers Engine::prompt_key() of the options its tokens were rendered with; a turn whose
+// options have another key cannot continue from its state.
 struct PromptOptions {
     Json tools = Json::array();          // [{"name", "description", "parameters"}], as received
     std::string tool_choice = "auto";    // auto | none | required
     bool parallel_tool_calls = true;
-    std::string key() const;             // SHA-256 (hex) of the canonical JSON of the options
 };
 
 // What the model wrote, split by the model's own parser.

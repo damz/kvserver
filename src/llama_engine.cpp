@@ -132,6 +132,7 @@ public:
     Prompt render_prompt(const std::vector<Message> & messages, const PromptOptions & options) override;
     std::optional<Prompt> continue_prompt(const std::vector<Message> & messages, size_t last_reply, const std::vector<Token> & prefix,
                                           const PromptOptions & options) override;
+    std::string prompt_key(const PromptOptions & options) override;
     bool is_end(Token token) const override { return llama_vocab_is_eog(vocab_, token); }
     uint32_t prefill_chunk() const override { return cfg_.n_ubatch; }
     bool batches() const override { return cfg_.batching; }
@@ -192,6 +193,7 @@ private:
     // Tokenizes the parts from `first` on: template text may contain special tokens, request text may not.
     std::vector<Token> tokenize_parts(const std::vector<common_chat_prompt_part> & rendered, size_t first) const;
     std::vector<Token> tokenize(std::string_view text, bool add_special, bool parse_special) const;
+    std::string probe_key(const PromptOptions & options) const;
     std::vector<size_t> free_per_device() const;
     void learn(const std::vector<size_t> & cost, uint32_t n_ctx);
     void check_state_layout();
@@ -203,6 +205,7 @@ private:
     common_chat_templates_ptr templates_;
     const llama_vocab * vocab_ = nullptr;
     std::string tag_;
+    std::string base_key_;   // probe_key() of the default options
     int32_t n_vocab_ = 0;
     ThinkingMarkers thinking_;
     int n_devices_ = 0;
@@ -254,6 +257,7 @@ LlamaEngine::LlamaEngine(const LlamaEngineConfig & config) : cfg_(config) {
         llama_backend_free();
         throw std::runtime_error("the chat template of the model could not be compiled");
     }
+    base_key_ = probe_key(PromptOptions{});
     n_devices_ = ggml_backend_cuda_get_device_count();
     tag_ = "llama-v1:" + basename_of(cfg_.model_path) + ":" + std::to_string(file_bytes(fs::path(cfg_.model_path)));
     log_line("model " + basename_of(cfg_.model_path) + " loaded in " + std::to_string(size_t((seconds() - t0) * 1000)) + " ms: " +
@@ -771,6 +775,30 @@ Prompt LlamaEngine::render_prompt(const std::vector<Message> & messages, const P
     std::shared_ptr<const common_chat_session> session = apply(messages, options, true);
     std::vector<Token> tokens = tokenize_parts(session->prompt().parts, 0);
     return prompt_of(std::move(tokens), std::move(session));
+}
+
+// The key of the options is the hash of what the template renders for a conversation of one user
+// message with them, without the generation prompt: the template decides what counts. For Inkling that
+// is the `tool_declare` block (per tool: description, name, parameters and type, keys sorted, the tools
+// in the order of the request), so the order of the tools and every byte of their descriptions and
+// schemas count, and the order of the members inside a tool does not.
+std::string LlamaEngine::probe_key(const PromptOptions & options) const {
+    Message probe;
+    probe.role = Role::user;
+    probe.text = "x";
+    Sha256 hash;
+    const std::shared_ptr<const common_chat_session> session = apply({probe}, options, false);
+    for (const common_chat_prompt_part & part : session->prompt().parts) {
+        hash.update(part.is_input ? std::string_view("\x01") : std::string_view("\x02"));
+        hash.update(std::to_string(part.text.size()) + ":");
+        hash.update(part.text);
+    }
+    return to_hex(hash.digest());
+}
+
+std::string LlamaEngine::prompt_key(const PromptOptions & options) {
+    const std::string key = probe_key(options);
+    return key == base_key_ ? std::string() : key;
 }
 
 namespace {

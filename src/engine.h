@@ -90,6 +90,11 @@ public:
     // found in the rendering.
     virtual std::optional<Prompt> continue_prompt(const std::vector<Message> & messages, size_t last_reply,
                                                   const std::vector<Token> & prefix, const PromptOptions & options) = 0;
+    // Identifies what the options put into the part of a prompt that a session keeps (for Inkling: the
+    // declaration of the tools at the start of the prompt). Two sets of options with the same key render
+    // every stored conversation to the same tokens, so a session continues from its state; with another
+    // key the whole conversation is rendered and processed again. Empty for options that add nothing.
+    virtual std::string prompt_key(const PromptOptions & options) = 0;
     virtual bool is_end(Token token) const = 0;         // the model's end-of-generation tokens
     // How many tokens of a prompt one evaluation should take while other sessions wait for their turn.
     virtual uint32_t prefill_chunk() const = 0;

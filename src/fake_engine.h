@@ -38,6 +38,7 @@ public:
     Prompt render_prompt(const std::vector<Message> & messages, const PromptOptions & options) override;
     std::optional<Prompt> continue_prompt(const std::vector<Message> & messages, size_t last_reply, const std::vector<Token> & prefix,
                                           const PromptOptions & options) override;
+    std::string prompt_key(const PromptOptions & options) override;
     bool is_end(Token token) const override;
     uint32_t prefill_chunk() const override { return cfg_.prefill_chunk; }
     bool batches() const override { return false; }

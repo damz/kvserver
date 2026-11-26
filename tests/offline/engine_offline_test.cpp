@@ -10,6 +10,7 @@
 #include "reply_split.h"
 #include "util.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 using namespace kv;
@@ -300,7 +301,42 @@ KV_TEST(offline_tools_are_rendered_and_parsed) {
     std::cout << "    prompt with tools: " << text << "\n";
     KV_CHECK(text.find("get_weather") != std::string::npos);            // the tool is in the prompt
     KV_CHECK(vocab().text(plain.tokens).find("get_weather") == std::string::npos);
-    KV_CHECK(tools.key() != PromptOptions().key());                     // and the options are another identity
+    // The key of the options follows what the template renders, nothing else.
+    KV_CHECK_EQ(engine->prompt_key({}), std::string());
+    const std::string key = engine->prompt_key(tools);
+    KV_CHECK(!key.empty());
+    PromptOptions reordered_members = tools;   // the members of a tool in another order, and a parameters schema with its keys in another order
+    reordered_members.tools = Json::parse(R"([{"parameters":{"required":["city"],"properties":{"city":{"type":"string"}},"type":"object"},
+                                               "description":"The weather of a city","name":"get_weather"},
+                                              {"name":"get_time","description":"The local time of a city",
+                                               "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}])");
+    KV_CHECK_EQ(engine->prompt_key(reordered_members), key);
+    PromptOptions reordered_tools = tools;     // the tools in another order
+    reordered_tools.tools = Json::array({tools.tools[1], tools.tools[0]});
+    KV_CHECK(engine->prompt_key(reordered_tools) != key);
+    PromptOptions other_description = tools;
+    other_description.tools[0]["description"] = "The weather of a city.";
+    KV_CHECK(engine->prompt_key(other_description) != key);
+    PromptOptions fewer = tools;
+    fewer.tools = Json::array({tools.tools[0]});
+    KV_CHECK(engine->prompt_key(fewer) != key);
+    for (const char * choice : {"none", "required"}) {
+        PromptOptions chosen = tools;
+        chosen.tool_choice = choice;
+        std::cout << "    tool_choice " << choice << ": " << (engine->prompt_key(chosen) == key ? "the key of auto" : engine->prompt_key(chosen).empty() ? "the key of no tools" : "a key of its own") << "\n";
+        const std::string rendered = vocab().text(engine->render_prompt(ask, chosen).tokens);
+        std::cout << "      prompt: " << rendered << "\n";
+    }
+    PromptOptions serial = tools;
+    serial.parallel_tool_calls = false;
+    std::cout << "    parallel_tool_calls false: " << (engine->prompt_key(serial) == key ? "the key of true" : "a key of its own") << "\n";
+    // the tools are the first thing in the prompt: a changed list changes the tokens from there on
+    const std::vector<Token> a = engine->render_prompt(ask, tools).tokens;
+    const std::vector<Token> b = engine->render_prompt(ask, fewer).tokens;
+    const size_t common = size_t(std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first - a.begin());
+    std::cout << "    one tool less: the first " << common << " of " << a.size() << " tokens are the same; the declaration ends at token "
+              << vocab().tokens(text.substr(0, text.find("<|end_message|>"))).size() << "\n";
+    KV_CHECK(common < a.size() / 2);
 
     // the model's call, as it writes it
     const char * call = "<|message_model|><|content_thinking|>I need the weather.<|end_message|>"
