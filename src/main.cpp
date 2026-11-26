@@ -16,6 +16,8 @@
 #include <optional>
 #include <thread>
 
+#include <unistd.h>
+
 #include "engine.h"
 #include "fake_engine.h"
 #include "http.h"
@@ -62,6 +64,7 @@ struct Options {
     bool kv_unified = false;
     int vram_reserve_mib = 512;
     int max_body_mib = 64;
+    fs::path pid_file;
     int checkpoints = 3;
     int64_t checkpoint_budget_mib = 16384;
     int checkpoint_interval = 0;
@@ -90,6 +93,7 @@ void usage(std::ostream & out) {
            "                             PUT messages goes back to the nearest one instead of processing everything again\n"
            "  --checkpoint-budget-mb N   RAM for the checkpoints of all sessions (default 16384); the oldest are dropped first\n"
            "  --checkpoint-interval N    also take a checkpoint every N tokens while a prompt is processed (default 0: no)\n"
+           "  --pid-file PATH            the process id is written there when the server is ready to listen, and removed at the end\n"
            "  --max-body-mb N            largest request body (default 64); beyond: 413 payload_too_large\n"
            "  --max-queue N              turns that may wait (default 64); beyond: 429 queue_full\n"
            "  --queue-timeout S          a turn that waited this long fails with 503 overloaded (default 120)\n"
@@ -195,6 +199,8 @@ Options parse_options(int argc, char ** argv) {
             o.checkpoint_budget_mib = parse_int(value(), arg, 0, int64_t(1) << 30);
         } else if (arg == "--checkpoint-interval") {
             o.checkpoint_interval = int(parse_int(value(), arg, 0, 1 << 20));
+        } else if (arg == "--pid-file") {
+            o.pid_file = value();
         } else if (arg == "--max-body-mb") {
             o.max_body_mib = int(parse_int(value(), arg, 1, 4096));
         } else if (arg == "--fused-visit") {
@@ -332,8 +338,15 @@ int run(const Options & o) {
     log_line("engine " + engine->tag() + ", " + std::to_string(service.session_count()) + " session(s) loaded, state moves " +
              (cfg.state_moves ? "on" : "off") + ", canonical state " + (cfg.canonical_state ? "on" : "off") + ", max active " + std::to_string(cfg.max_active) +
              ", max context " + std::to_string(cfg.limits.max_context_tokens) + " tokens");
+    if (!o.pid_file.empty()) {
+        const std::string pid = std::to_string(getpid()) + "\n";
+        write_file_atomic(o.pid_file, std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(pid.data()), pid.size()));
+    }
     const bool served = http.run();
     serving_done = true;
+    if (!o.pid_file.empty()) {
+        remove_file_if_exists(o.pid_file);
+    }
     watcher.join();
     service.shutdown();
     log_line("stopped");
