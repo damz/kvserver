@@ -1032,8 +1032,13 @@ KV_TEST(turns_cancellation_leaves_the_session_consistent) {
     const std::string gid = g.put(16384);
     g.turn(gid, "first");
     const Json g_before = g.get(gid);
+    const Json evaluations = g.service->stats().at("throughput").at("evaluations");
     const TurnPtr g_pre = g.submit(gid, {user(std::string(12000, 'q'))}, 8);
     g_pre->wait_started();
+    // a turn that is cancelled before its first evaluation leaves its context as it was: wait for one
+    while (g.service->stats().at("throughput").at("evaluations") == evaluations) {
+        std::this_thread::yield();
+    }
     g_pre->cancel();
     expect_error(499, "cancelled", [&] { Fixture::wait(g_pre); });
     KV_CHECK_EQ(g.tier(gid), std::string("none"));

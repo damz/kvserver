@@ -9,6 +9,8 @@ namespace kv {
 namespace {
 
 constexpr size_t kHistoryEntries = 32;
+// Retry-After of a refusal that another client's call can lift (a parked session, a finished turn).
+constexpr int kCapacityRetrySeconds = 1;
 
 Json messages_json(const std::vector<Json> & messages) {
     Json out = Json::array();
@@ -173,11 +175,13 @@ void Service::precondition_failed(bool disagree) {
 void Service::vram_full() {
     throw ApiError(409, "vram_full",
                    "not enough VRAM for the context. Nothing is evicted on behalf of a request: move another session out of vram "
-                   "(PATCH tier memory or disk), or delete one, and try again.");
+                   "(PATCH tier memory or disk), or delete one, and try again.")
+        .retry_after(kCapacityRetrySeconds);
 }
 
 void Service::session_busy(const std::string & id) {
-    throw ApiError(409, "session_busy", "session " + id + " has a generation in progress; wait for it or cancel it");
+    throw ApiError(409, "session_busy", "session " + id + " has a generation in progress; wait for it or cancel it")
+        .retry_after(kCapacityRetrySeconds);
 }
 
 Json Service::resource(const Session & s) const {
@@ -543,7 +547,8 @@ Json Service::patch_session(const std::string & id, const PatchSessionRequest & 
                         throw ApiError(409, "memory_full",
                                        "the state of " + std::to_string(bytes) + " bytes does not fit into the RAM budget (" +
                                            std::to_string(in_ram) + " of " + std::to_string(cfg_.memory_budget) +
-                                           " bytes in use). Nothing was changed: move a session to disk, or delete one.");
+                                           " bytes in use). Nothing was changed: move a session to disk, or delete one.")
+                            .retry_after(kCapacityRetrySeconds);
                     }
                     discard_context(*s);
                     break;
@@ -563,7 +568,8 @@ Json Service::patch_session(const std::string & id, const PatchSessionRequest & 
                             throw ApiError(409, "disk_full",
                                            "the state of " + std::to_string(bytes) + " bytes does not fit into the disk budget (" +
                                                std::to_string(on_disk) + " of " + std::to_string(cfg_.disk_budget) +
-                                               " bytes in use). Nothing was changed: delete a session.");
+                                               " bytes in use). Nothing was changed: delete a session.")
+                                .retry_after(kCapacityRetrySeconds);
                         }
                     }
                     ensure_on_disk(*s);

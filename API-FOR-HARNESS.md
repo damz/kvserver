@@ -4,7 +4,7 @@ One process serves one model (Inkling-2-Mini). A conversation is a **session**: 
 messages, its token stream and its KV state. The client owns the lifecycle of that state. Reference:
 `README.md`, `openapi.json`. This file is what a client author needs.
 
-JSON in and out, `Content-Type: application/json`, bodies up to 4 MiB, no authentication. Every error is
+JSON in and out, `Content-Type: application/json`, bodies up to 64 MiB (`--max-body-mb`; beyond: 413 `payload_too_large`), at most 65,536 messages per request, no authentication. Every error is
 `{"error": {"code", "message", "details": [{"field", "code", "message"}]}}`.
 
 ## Endpoints
@@ -32,7 +32,7 @@ changes nothing and says which call to make:
 | `context_full` | prompt + `max_tokens` + 16 does not fit (`details[0].message` is the number of tokens needed) | `PATCH {"context_tokens": N}` with N at least that number, or lower `max_tokens`, or compact |
 | `vram_full` | no room for a context (a first turn, `PATCH vram`, a resize) | park or delete another session (`PATCH {"tier": "memory"}` or `"disk"`), then repeat |
 | `memory_full`, `disk_full` | `PATCH memory` / `PATCH disk` beyond `--memory-budget-mb` / `--disk-budget-mb` | move or delete another session |
-| `session_busy` | `PATCH` while the session generates | wait, or `DELETE` |
+| `session_busy` | `PATCH` while the session generates | wait (`Retry-After`), or cancel the turn |
 | `context_too_small` | `PATCH context_tokens` below what the session holds | |
 | `state_lost` | `PATCH memory` found a damaged state file; the session is now in tier `none` | `PATCH {"tier": "vram"}` rebuilds the state from the stored tokens |
 
@@ -165,7 +165,7 @@ and then fails with 412, because the etag moved.
   their priority. A turn whose prompt is long is processed in chunks between the tokens of the
   others, so no stream stalls for a whole prompt.
 - 429 `queue_full` (more than `--max-queue` waiting) and 503 `overloaded` (waited longer than
-  `--queue-timeout`) and 503 `shutting_down` carry `Retry-After` in seconds. These three, and the 409s
+  `--queue-timeout`) and 503 `shutting_down` carry `Retry-After` in seconds, and so do 409 `vram_full`, `memory_full`, `disk_full` and `session_busy` (1 second: another client's call, or the end of the turn, lifts them). These, and the 409s
   of the table above after the stated move, are the retryable errors.
 - `GET /stats`: `turns.active`, `turns.queued`, `limits`, `sessions.by_tier`,
   `memory.vram_free_bytes`, `memory.vram_contexts_bytes`, `memory.ram_states_bytes`,

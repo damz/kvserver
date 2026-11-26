@@ -215,6 +215,10 @@ def files_of(server, sid):
     return sorted(os.listdir(session_dir(server, sid)))
 
 
+# the refusals that another client's call, or time, can lift
+RETRYABLE = ("vram_full", "memory_full", "disk_full", "session_busy", "queue_full", "overloaded", "shutting_down")
+
+
 def is_error(resp, status, code):
     ok = check_eq(resp.status, status, "%s (wanted %s); response %s" % ("status", code, resp.describe())) \
         & check(resp.error() is not None, "body is an error object; response " + resp.describe())
@@ -225,6 +229,8 @@ def is_error(resp, status, code):
         check(isinstance(e["details"], list), "error details is a list")
         check(all(isinstance(d, dict) for d in e["details"]), "error details are objects")
         check_eq(resp.header("Content-Type"), ["application/json"], "error Content-Type")
+        if code in RETRYABLE:
+            check(resp.header("Retry-After") and int(resp.header("Retry-After")[0]) > 0, code + " has Retry-After")
     return resp.error() if resp.error() else {}
 
 
@@ -591,9 +597,9 @@ def scenario_bad_requests(c):
     check_eq(c.get(sid).json["etag"], EMPTY_ETAG, "etag unchanged")
     check_eq(c.call("GET", "/sessions").status, 200, "the server is still serving")
 
-    # bodies over the limit
+    # a body of 5 MiB is read (the limit is 64 MiB): the answer is about its content
     big = dict(good, messages=[user("x" * (5 << 20))])
-    want(c.call("POST", path, big), 413, "payload_too_large")
+    want(c.call("POST", path, big), 409, "context_full")
 
     # a valid request with everything the API accepts in a message
     r = c.call("POST", path, {"etag": EMPTY_ETAG, "max_tokens": 4, "temperature": 0.7, "top_p": 0.9, "top_k": 40, "seed": 7, "messages": [
@@ -1448,6 +1454,13 @@ def main():
         is_error(s.patch(ids[4], "disk"), 409, "disk_full")
         check_eq(s.get(ids[4]).json, before, "disk_full changed nothing")
         check_eq(s.patch(ids[4], "memory").json["tier"], "memory", "RAM has room again")
+    if wants("body"):
+        print("body limit: --max-body-mb")
+        s = start("body", "--max-body-mb", "1", *roomy)
+        sid = s.put_session().json["id"]
+        r = s.cont(sid, [user("x" * (2 << 20))], EMPTY_ETAG, 8)
+        is_error(r, 413, "payload_too_large")
+        check_eq(s.cont(sid, [user("x" * 1000)], EMPTY_ETAG, 8).status, 200, "a body under the limit is served")
     if wants("shutdown"):
         sd = start("shutdown", "--fake-step-us", "2000", "--shutdown-grace", "1")
         scenario_shutdown(sd.server, sd)

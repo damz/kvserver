@@ -51,6 +51,7 @@ curl -s -X PATCH localhost:8080/sessions/6148f314... -H 'Content-Type: applicati
 | `--host H` `--port N` | `127.0.0.1:8080` | listen address; a port in use makes the server exit 1 |
 | `--max-active N` | `4` | turns that are evaluated at once; the others wait |
 | `--max-queue N` | `64` | turns that may wait; beyond: 429 `queue_full` |
+| `--max-body-mb N` | `64` | the largest request body; beyond: 413 `payload_too_large` |
 | `--queue-timeout S` | `120` | a turn that waited this long fails with 503 `overloaded` |
 | `--prefill-chunk N` | `0` (the micro-batch) | prompt tokens per evaluation while other turns wait |
 | `--batching on\|off` | `off` | `on`: one context with one sequence per live session, all active turns in one evaluation (see "Several turns at once") |
@@ -120,7 +121,7 @@ JSON in and out. Every error is `{"error": {"code": "...", "message": "...", "de
 
 A known path with another method is 405 with an `Allow` header; an unknown path is 404. Request bodies
 must be JSON (`Content-Type: application/json`, parameters and `+json` types allowed): otherwise 415.
-A body over 4 MiB is 413. Every response of a route has `X-Request-Id` (the request's, or a new one).
+A body over 64 MiB (`--max-body-mb`) is 413: a replay of a long history fits. Every response of a route has `X-Request-Id` (the request's, or a new one).
 
 **Session resource** (`GET /sessions/{id}`):
 
@@ -367,7 +368,8 @@ the reasons and the figures).
 | 429 | `queue_full` | more than `--max-queue` turns wait; `Retry-After` |
 | 503 | `overloaded` | the turn waited longer than `--queue-timeout`; `Retry-After` |
 | 503 | `shutting_down` | the server received a stop signal; `Retry-After` |
-| 409 | `vram_full`, `memory_full`, `disk_full` | a tier is full: the client parks or deletes (previous sections) |
+| 409 | `vram_full`, `memory_full`, `disk_full` | a tier is full: the client parks or deletes (previous sections). `Retry-After: 1`: another client's call can make room |
+| 409 | `session_busy` | a `PATCH` while the session generates; `Retry-After: 1` |
 
 `GET /stats`: `sessions` (`total`, `busy`, `by_tier`), `turns` (`active`, `queued`, `completed`, `failed`,
 `cancelled`, `queue_rejections`, `queue_timeouts`), `limits`, `state_source`, `tokens` (`prompt`,
