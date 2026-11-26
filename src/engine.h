@@ -5,6 +5,7 @@
 // only. A ReplyParser is the exception: it is immutable and may be used from any thread.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -38,6 +39,20 @@ struct MemoryPicture {
     size_t per_token = 0;    // extra bytes per token of context capacity
     size_t total = 0;        // bytes of the limiting device, 0 when unknown
 };
+
+// The attention bias of a prompt evaluation of this model is cells x tokens x 24 heads in F32, and the
+// library reserves it for the whole capacity when it creates a context: 14.7 GB for a micro-batch of 512
+// at 300,000 cells. A micro-batch of kBiasCellTokens / n_ctx tokens keeps it at about 1 GiB.
+inline constexpr uint64_t kBiasCellTokens = (uint64_t(1) << 26) / 6;
+inline constexpr uint32_t kMicroBatchStep = 8;
+
+// The micro-batch of a context of n_ctx cells: at most `ceiling` (--ubatch), a multiple of
+// kMicroBatchStep, at least kMicroBatchStep.
+inline uint32_t micro_batch_for(uint32_t n_ctx, uint32_t ceiling) {
+    const uint64_t fit = n_ctx > 0 ? kBiasCellTokens / n_ctx : ceiling;
+    const uint64_t stepped = std::max<uint64_t>(kMicroBatchStep, fit / kMicroBatchStep * kMicroBatchStep);
+    return uint32_t(std::min<uint64_t>(ceiling, stepped));
+}
 
 // Splits what the model sampled into the answer, its thinking and its tool calls.
 class ReplyParser {
@@ -101,8 +116,9 @@ public:
     // false: the engine cannot tell where the model's thinking begins and ends, so it cannot enforce
     // GenParams::thinking_budget.
     virtual bool thinking_budget_supported() const = 0;
-    // How many tokens of a prompt one evaluation should take while other sessions wait for their turn.
-    virtual uint32_t prefill_chunk() const = 0;
+    // How many tokens of a prompt one evaluation of the context should take while other sessions wait
+    // for their turn: its micro-batch, which shrinks with the capacity (micro_batch_for).
+    virtual uint32_t prefill_chunk(ContextId ctx) = 0;
     // true: decode() evaluates the contexts of one call in a single batch (their results then depend
     // on what shares the batch); false: one after the other.
     virtual bool batches() const = 0;

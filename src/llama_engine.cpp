@@ -135,7 +135,7 @@ public:
     std::string prompt_key(const PromptOptions & options) override;
     bool is_end(Token token) const override { return llama_vocab_is_eog(vocab_, token); }
     bool thinking_budget_supported() const override { return thinking_.known(); }
-    uint32_t prefill_chunk() const override { return cfg_.n_ubatch; }
+    uint32_t prefill_chunk(ContextId ctx) override { return at(ctx).n_ubatch; }
     bool batches() const override { return cfg_.batching; }
 
     MemoryPicture memory_picture() override;
@@ -167,6 +167,7 @@ private:
         llama_context * ll = nullptr;   // `own`, or the shared context
         llama_seq_id seq = 0;
         uint32_t n_ctx = 0;
+        uint32_t n_ubatch = 0;          // micro_batch_for(the capacity of the llama context)
         size_t bytes = 0;               // VRAM the context took on the device where it cost the most; 1 for a slot
         int32_t logits = -1;            // batch index of the logits of the last evaluation that asked for them
         bool has_logits = false;
@@ -435,8 +436,8 @@ MemoryPicture LlamaEngine::memory_picture() {
 ContextPtr LlamaEngine::new_context(uint32_t n_ctx, uint32_t n_seq) {
     llama_context_params p = llama_context_default_params();
     p.n_ctx = n_ctx;
-    p.n_batch = std::max(cfg_.n_batch, cfg_.n_ubatch);
-    p.n_ubatch = cfg_.n_ubatch;
+    p.n_ubatch = micro_batch_for(n_ctx, cfg_.n_ubatch);
+    p.n_batch = std::max(cfg_.n_batch, p.n_ubatch);
     p.n_seq_max = n_seq;
     p.n_threads = cfg_.threads;
     p.n_threads_batch = cfg_.threads;
@@ -465,6 +466,7 @@ ContextId LlamaEngine::create_context(uint32_t n_ctx) {
         ctx.seq = *lowest;
         free_slots_.erase(lowest);
         ctx.n_ctx = cfg_.slot_context_tokens;
+        ctx.n_ubatch = llama_n_ubatch(ctx.ll);
         ctx.bytes = 1;
         llama_memory_seq_rm(llama_get_memory(ctx.ll), ctx.seq, -1, -1);
         const ContextId id = next_id_++;
@@ -488,6 +490,7 @@ ContextId LlamaEngine::create_context(uint32_t n_ctx) {
         throw EngineException(EngineError::engine, "llama_batch_ext_init failed");
     }
     ctx.n_ctx = n_ctx;
+    ctx.n_ubatch = llama_n_ubatch(ctx.ll);
 
     const std::vector<size_t> after = free_per_device();
     std::vector<size_t> cost(after.size());
@@ -510,8 +513,8 @@ ContextId LlamaEngine::create_context(uint32_t n_ctx) {
     for (const size_t bytes : cost) {
         per_device += (per_device.empty() ? "" : " + ") + std::to_string(bytes >> 20) + " MiB";
     }
-    log_line("context " + std::to_string(next_id_) + ": n_ctx " + std::to_string(n_ctx) + " takes " + per_device +
-             " of VRAM above the model");
+    log_line("context " + std::to_string(next_id_) + ": n_ctx " + std::to_string(n_ctx) + ", micro-batch " + std::to_string(ctx.n_ubatch) +
+             ", takes " + per_device + " of VRAM above the model");
     const ContextId id = next_id_++;
     contexts_.emplace(id, std::move(ctx));
     return id;

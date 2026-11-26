@@ -1812,3 +1812,46 @@ KV_TEST(long_contexts_and_the_share_of_one_session) {
     KV_CHECK_EQ(Fixture::wait(f.submit(id, {user("summarize")}, 16, ephemeral)).at("etag"), before.at("etag"));
     KV_CHECK_EQ(without_checkpoints(f.get(id)), without_checkpoints(before));
 }
+
+KV_TEST(the_micro_batch_shrinks_with_the_capacity) {
+    KV_CHECK_EQ(micro_batch_for(8192, 64), uint32_t(64));
+    KV_CHECK_EQ(micro_batch_for(100000, 64), uint32_t(64));
+    KV_CHECK_EQ(micro_batch_for(100000, 512), uint32_t(104));
+    KV_CHECK_EQ(micro_batch_for(200000, 64), uint32_t(48));
+    KV_CHECK_EQ(micro_batch_for(300000, 64), uint32_t(32));
+    KV_CHECK_EQ(micro_batch_for(400000, 64), uint32_t(24));
+    KV_CHECK_EQ(micro_batch_for(1000000, 64), uint32_t(8));
+    KV_CHECK_EQ(micro_batch_for(16777216, 64), kMicroBatchStep);
+    KV_CHECK_EQ(micro_batch_for(0, 64), uint32_t(64));
+    // the bias of a prompt evaluation stays at about 1 GiB: cells x tokens x 24 heads x 4 bytes
+    for (const uint32_t n_ctx : {100000u, 200000u, 300000u, 400000u}) {
+        KV_CHECK(uint64_t(n_ctx) * micro_batch_for(n_ctx, 2048) * 24 * 4 <= (uint64_t(1) << 30));
+    }
+}
+
+KV_TEST(a_prompt_in_a_large_context_is_evaluated_in_smaller_chunks) {
+    const auto config = [](Fixture & x) {
+        x.engine_config.vram_bytes = size_t(1) << 40;
+        x.engine_config.max_context_tokens = 400000;
+        x.engine_config.prefill_chunk = 64;
+        x.engine_config.depth_micro_batch = true;
+        x.config.limits.max_context_tokens = 400000;
+    };
+    const auto evaluations_of_prompt = [&](uint32_t n_ctx, size_t & prompt_tokens) {
+        Fixture f(config);
+        const std::string id = f.put(n_ctx);
+        const uint64_t before = f.engine->evaluations();
+        const Json r = f.cont(id, {user(std::string(2400, 'q'))}, empty_etag(), 4);
+        prompt_tokens = r.at("usage").at("prompt_tokens").get<size_t>();
+        return f.engine->evaluations() - before - r.at("usage").at("generation_tokens").get<uint64_t>();
+    };
+    size_t small_prompt = 0;
+    size_t large_prompt = 0;
+    const uint64_t small = evaluations_of_prompt(8192, small_prompt);
+    const uint64_t large = evaluations_of_prompt(400000, large_prompt);
+    KV_CHECK_EQ(small_prompt, large_prompt);
+    const auto chunks = [](size_t n, size_t chunk) { return uint64_t((n + chunk - 1) / chunk); };
+    // the same prompt: 64 tokens per evaluation in a context of 8,192, 24 in a context of 400,000
+    KV_CHECK_EQ(large - small, chunks(large_prompt, 24) - chunks(small_prompt, 64));
+    KV_CHECK(large > 2 * small);
+}

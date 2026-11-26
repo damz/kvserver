@@ -356,6 +356,10 @@ size_t FakeEngine::cost(uint32_t n_ctx) const {
 
 size_t FakeEngine::context_bytes(ContextId ctx) { return cost(at(ctx).n_ctx); }
 
+uint32_t FakeEngine::prefill_chunk(ContextId ctx) {
+    return cfg_.depth_micro_batch ? micro_batch_for(at(ctx).n_ctx, cfg_.prefill_chunk) : cfg_.prefill_chunk;
+}
+
 ContextId FakeEngine::create_context(uint32_t n_ctx) {
     if (n_ctx > cfg_.max_context_tokens) {
         throw EngineException(EngineError::engine, "fake: context larger than the engine allows");

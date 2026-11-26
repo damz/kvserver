@@ -572,7 +572,7 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
 
 // ---- the scheduler ---------------------------------------------------------------------------------
 
-uint32_t Service::chunk() const { return cfg_.prefill_chunk > 0 ? cfg_.prefill_chunk : engine_.prefill_chunk(); }
+uint32_t Service::chunk(ContextId ctx) const { return cfg_.prefill_chunk > 0 ? cfg_.prefill_chunk : engine_.prefill_chunk(ctx); }
 
 // The logits of the turn's context are fresh: take the next token.
 void Service::after_feed(Work & w, bool logits) {
@@ -704,7 +704,7 @@ bool Service::round() {
         const size_t count = engine_.batches() ? prompts.size() : 1;
         for (size_t i = 0; i < count; i++) {
             const WorkPtr & w = prompts[engine_.batches() ? i : first];
-            size_t n = std::min<size_t>(chunk(), w->prompt.tokens.size() - w->next);
+            size_t n = std::min<size_t>(chunk(w->s->ctx), w->prompt.tokens.size() - w->next);
             if (!w->marks.empty() && w->marks.front() < w->next + n) {
                 n = w->marks.front() - w->next;   // the evaluation ends at the mark
             }

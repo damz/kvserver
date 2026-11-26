@@ -24,6 +24,7 @@ struct FakeEngineConfig {
     bool verify_state = false;
     bool channels = false;                        // the first half of every reply is reported as thinking
     uint32_t prefill_chunk = 64;                  // tokens of a prompt per evaluation
+    bool depth_micro_batch = false;               // true: prefill_chunk shrinks with the capacity, as in the real engine
     uint32_t step_us = 0;                         // test hook: every evaluation takes this long
     uint32_t slot_context_tokens = 0;             // not 0: every context has this capacity, like a slot of a shared context
 };
@@ -41,7 +42,7 @@ public:
     std::string prompt_key(const PromptOptions & options) override;
     bool is_end(Token token) const override;
     bool thinking_budget_supported() const override { return true; }
-    uint32_t prefill_chunk() const override { return cfg_.prefill_chunk; }
+    uint32_t prefill_chunk(ContextId ctx) override;
     bool batches() const override { return false; }
 
     MemoryPicture memory_picture() override;

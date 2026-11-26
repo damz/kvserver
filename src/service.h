@@ -280,7 +280,7 @@ private:
     void finish(const WorkPtr & w, const std::string & reason);
     void fail(const WorkPtr & w, std::exception_ptr error);
     void abandon(Work & w);   // the turn ends without a reply: the context goes back to the record
-    uint32_t chunk() const;
+    uint32_t chunk(ContextId ctx) const;
 
     Engine & engine_;
     Store & store_;
