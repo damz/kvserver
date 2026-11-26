@@ -445,8 +445,10 @@ ContextId LlamaEngine::create_context(uint32_t n_ctx) {
         }
         Ctx ctx;
         ctx.ll = shared_.get();
-        ctx.seq = free_slots_.back();
-        free_slots_.pop_back();
+        // the lowest free sequence: the active sequences stay consecutive for as long as possible (see decode())
+        const auto lowest = std::min_element(free_slots_.begin(), free_slots_.end());
+        ctx.seq = *lowest;
+        free_slots_.erase(lowest);
         ctx.n_ctx = cfg_.slot_context_tokens;
         ctx.bytes = 1;
         llama_memory_seq_rm(llama_get_memory(ctx.ll), ctx.seq, -1, -1);
@@ -561,7 +563,14 @@ void LlamaEngine::decode(std::span<const Feed> feeds) {
             in_batch = 0;
         }
     };
-    for (const Feed & feed : feeds) {
+    std::vector<Feed> ordered(feeds.begin(), feeds.end());
+    if (cfg_.batching) {
+        // With a stream per sequence the library puts sequences into one micro-batch only when their
+        // ids are consecutive and ascending in the batch (llama_batch_allocr::split_equal with
+        // `sequential`). In any other order every sequence is evaluated on its own, one after the other.
+        std::stable_sort(ordered.begin(), ordered.end(), [this](const Feed & a, const Feed & b) { return at(a.ctx).seq < at(b.ctx).seq; });
+    }
+    for (const Feed & feed : ordered) {
         Ctx & c = at(feed.ctx);
         llama_memory_t mem = llama_get_memory(c.ll);
         llama_pos pos = std::max<llama_pos>(0, llama_memory_seq_pos_max(mem, c.seq) + 1);
