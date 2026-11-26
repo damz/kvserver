@@ -322,6 +322,8 @@ def scenario_channels(c):
     check(message["content"] and message["reasoning_content"] and message["content"] != message["reasoning_content"],
           "the answer and the thinking are both there and differ")
     check_eq(r.json["etag"], etag_of([first, message]), "the etag covers the message as it is stored")
+    check_eq(r.json["usage"]["reasoning_tokens"], len(message["reasoning_content"]), "usage.reasoning_tokens counts the thinking")
+    check_eq(c.get(sid).json["usage"]["reasoning_tokens"], len(message["reasoning_content"]), "and so does the usage of the session")
     check_eq(c.get(sid).json["messages"], [first, message], "GET returns it as it was stored")
     second = user("Times ten?")
     r2 = c.cont(sid, [second], r.json["etag"], 40)
@@ -378,7 +380,7 @@ def scenario_basic(c):
     check_eq(r.header("Content-Type"), ["application/json"], "Content-Type")
     check_eq({k: s[k] for k in ("tier", "n_messages", "n_tokens", "context_tokens", "messages", "state")},
              {"tier": "vram", "n_messages": 0, "n_tokens": 0, "context_tokens": 8192, "messages": [], "state": None}, "new session")
-    check_eq(s["usage"], {"prompt_tokens": 0, "generation_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "requests": 0}, "usage")
+    check_eq(s["usage"], {"prompt_tokens": 0, "generation_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "requests": 0}, "usage")
     check_eq(sorted(s.keys()), ["busy", "context_tokens", "created_at", "etag", "history", "id", "kv_tokens", "messages", "n_messages", "n_tokens",
                                 "state", "tier", "updated_at", "usage"], "session resource members")
     check_eq([(e["event"], e["from"], e["to"]) for e in s["history"]], [("created", "none", "vram")], "the history begins with the creation")

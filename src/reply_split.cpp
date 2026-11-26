@@ -8,11 +8,29 @@ std::string token_text(const llama_vocab & vocab, int32_t token, bool special) {
     return n > 0 ? std::string(buf, size_t(n)) : std::string();
 }
 
-LlamaReplyParser::LlamaReplyParser(std::shared_ptr<const common_chat_session> session, const llama_vocab * vocab)
-    : session_(std::move(session)), vocab_(vocab) {
+LlamaReplyParser::LlamaReplyParser(std::shared_ptr<const common_chat_session> session, const llama_vocab * vocab, ThinkingMarkers markers)
+    : session_(std::move(session)), vocab_(vocab), markers_(markers) {
     if (session_) {
         generation_prompt_ = common_chat_input_tokenize(vocab_, session_->generation_prompt());
     }
+}
+
+size_t LlamaReplyParser::reasoning_tokens(const std::vector<Token> & sampled) const {
+    if (!markers_.known()) {
+        return 0;
+    }
+    size_t count = 0;
+    bool open = false;
+    for (const Token id : sampled) {
+        if (id == markers_.open) {
+            open = true;
+        } else if (id == markers_.close) {
+            open = false;
+        } else if (open) {
+            count++;
+        }
+    }
+    return count;
 }
 
 std::string LlamaReplyParser::raw(const std::vector<Token> & sampled) const {

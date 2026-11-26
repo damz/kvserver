@@ -130,7 +130,7 @@ A body over 64 MiB (`--max-body-mb`) is 413: a replay of a long history fits. Ev
  "n_messages": 0, "n_tokens": 0, "kv_tokens": 0, "context_tokens": 8192,
  "updated_at": "2026-11-26T16:01:19.154Z", "created_at": "2026-11-26T16:01:19.154Z",
  "messages": [],
- "usage": {"prompt_tokens": 0, "generation_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "requests": 0},
+ "usage": {"prompt_tokens": 0, "generation_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "requests": 0},
  "state": null,
  "history": [{"at": "2026-11-26T16:01:19.154Z", "event": "created", "from": "none", "to": "vram", "kv_tokens": 0, "context_tokens": 8192}]}
 ```
@@ -214,7 +214,7 @@ The response:
 
 ```json
 {"etag": "<new etag>", "message": {"role": "assistant", "content": "..."},
- "usage": {"prompt_tokens": 1531, "generation_tokens": 32, "total_tokens": 1563, "cached_tokens": 1500},
+ "usage": {"prompt_tokens": 1531, "generation_tokens": 32, "reasoning_tokens": 21, "total_tokens": 1563, "cached_tokens": 1500},
  "tier": "vram", "kv_tokens": 1562, "context_tokens": 8192,
  "diagnostics": {"state_source": "moved", "cached_tokens": 1500, "prefix_mismatch": false,
                  "stop_reason": "length", "malformed_tool_calls": [], "unparsed": false,

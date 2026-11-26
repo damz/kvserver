@@ -24,7 +24,7 @@ SessionData sample() {
     }
     d.hash_state = hash.state();
     d.etag = hash.etag();
-    d.usage = Usage{20, 7, 5, 2};
+    d.usage = Usage{20, 7, 5, 3, 2};
     d.tier = Tier::memory;
     d.state = StateRef{1234, std::string(64, 'a')};
     d.engine = "fake-v1";
@@ -50,7 +50,8 @@ void check_same(const SessionData & a, const SessionData & b) {
     KV_CHECK(a.hash_state == b.hash_state);
     KV_CHECK(a.etag == b.etag);
     KV_CHECK(a.usage.prompt_tokens == b.usage.prompt_tokens && a.usage.generation_tokens == b.usage.generation_tokens &&
-             a.usage.cached_tokens == b.usage.cached_tokens && a.usage.requests == b.usage.requests);
+             a.usage.cached_tokens == b.usage.cached_tokens && a.usage.reasoning_tokens == b.usage.reasoning_tokens &&
+             a.usage.requests == b.usage.requests);
     KV_CHECK(a.tier == b.tier);
     KV_CHECK(a.state.has_value() == b.state.has_value());
     KV_CHECK(!a.state || (a.state->bytes == b.state->bytes && a.state->sha256 == b.state->sha256));

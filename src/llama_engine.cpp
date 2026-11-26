@@ -204,6 +204,7 @@ private:
     const llama_vocab * vocab_ = nullptr;
     std::string tag_;
     int32_t n_vocab_ = 0;
+    ThinkingMarkers thinking_;
     int n_devices_ = 0;
     int device_ = -1;            // the device on which a context costs the most: it limits the sessions
     Cost cost_;
@@ -241,6 +242,12 @@ LlamaEngine::LlamaEngine(const LlamaEngineConfig & config) : cfg_(config) {
     }
     vocab_ = llama_model_get_vocab(model_.get());
     n_vocab_ = llama_vocab_n_tokens(vocab_);
+    const auto marker = [this](const char * text) {
+        const std::vector<Token> ids = tokenize(text, false, true);
+        return ids.size() == 1 ? ids[0] : Token(-1);
+    };
+    thinking_.open = marker("<|content_thinking|>");
+    thinking_.close = marker("<|end_message|>");
     templates_ = common_chat_templates_init(model_.get(), "");
     if (!templates_) {
         model_.reset();
@@ -737,7 +744,7 @@ std::shared_ptr<const common_chat_session> LlamaEngine::apply(const std::vector<
 Prompt LlamaEngine::prompt_of(std::vector<Token> tokens, std::shared_ptr<const common_chat_session> session) const {
     Prompt prompt;
     prompt.tokens = std::move(tokens);
-    prompt.parser = std::make_shared<LlamaReplyParser>(session, vocab_);
+    prompt.parser = std::make_shared<LlamaReplyParser>(session, vocab_, thinking_);
     prompt.constraint = std::make_shared<LlamaConstraint>(LlamaConstraint{std::move(session)});
     return prompt;
 }

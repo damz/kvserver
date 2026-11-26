@@ -102,14 +102,16 @@ An assistant message may carry `reasoning_content` and
 ```
 {"etag": "<new etag>",
  "message": {"role": "assistant", "content": "...", "reasoning_content": "...", "tool_calls": [...]},
- "usage": {"prompt_tokens": 1531, "generation_tokens": 32, "total_tokens": 1563, "cached_tokens": 1500},
+ "usage": {"prompt_tokens": 1531, "generation_tokens": 32, "reasoning_tokens": 21, "total_tokens": 1563, "cached_tokens": 1500},
  "tier": "vram", "kv_tokens": 1562, "context_tokens": 8192,
  "diagnostics": {"state_source": "moved", "cached_tokens": 1500, "prefix_mismatch": false,
                  "stop_reason": "stop", "malformed_tool_calls": [], "unparsed": false,
                  "timings_ms": {"queue": 0.1, "seat": 210.4, "prefill": 320.9, "generate": 1180.9, "total": 1181.3}}}
 ```
 
-`reasoning_content` and `tool_calls` are absent when empty. `usage.cached_tokens` is the number of
+`reasoning_content` and `tool_calls` are absent when empty. `usage.reasoning_tokens` is the part of
+`generation_tokens` that is thinking: the tokens inside the thinking blocks, without the two markers
+of a block; the rest is the answer, the tool calls and the markers. `usage.cached_tokens` is the number of
 prompt tokens the KV state already covered. `stop_reason`: `stop` (the model ended its turn, or a stop
 string), `length` (`max_tokens`), `tool_calls`, `cancelled`. `timings_ms` are cumulative from the
 arrival of the request; `prefill` is the time to the first token.

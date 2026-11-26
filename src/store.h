@@ -19,6 +19,7 @@ struct Usage {
     int64_t prompt_tokens = 0;   // prompt tokens of every continuation, cached ones included
     int64_t generation_tokens = 0;
     int64_t cached_tokens = 0;   // prompt tokens that were already in the cache
+    int64_t reasoning_tokens = 0;   // of the generation tokens: the thinking
     int64_t requests = 0;        // continuations
     Json to_json() const;
 };

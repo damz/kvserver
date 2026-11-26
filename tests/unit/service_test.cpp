@@ -190,7 +190,7 @@ KV_TEST(service_create_read_delete) {
     KV_CHECK_EQ(created.at("state"), Json(nullptr));
     KV_CHECK_EQ(created.at("busy"), Json(false));
     KV_CHECK_EQ(created.at("usage"),
-                parse(R"({"prompt_tokens":0,"generation_tokens":0,"total_tokens":0,"cached_tokens":0,"requests":0})"));
+                parse(R"({"prompt_tokens":0,"generation_tokens":0,"reasoning_tokens":0,"total_tokens":0,"cached_tokens":0,"requests":0})"));
     KV_CHECK_EQ(created.at("created_at"), created.at("updated_at"));
     KV_CHECK_EQ(created.at("history").size(), size_t(1));
     KV_CHECK_EQ(created.at("history").at(0).at("event"), Json("created"));
@@ -754,6 +754,12 @@ KV_TEST(service_reply_and_its_thinking) {
     KV_CHECK(message.at("content").get<std::string>().size() > 0);
     KV_CHECK(message.at("reasoning_content").get<std::string>().size() > 0);
     KV_CHECK(message.at("content") != message.at("reasoning_content"));
+    // usage tells the thinking from the rest: one byte is one token in the fake model, and the marker of
+    // the answer is neither
+    const size_t thinking = message.at("reasoning_content").get<std::string>().size();
+    KV_CHECK_EQ(r.at("usage").at("reasoning_tokens"), Json(thinking));
+    KV_CHECK_EQ(r.at("usage").at("generation_tokens"), Json(thinking + 1 + message.at("content").get<std::string>().size()));
+    KV_CHECK_EQ(f.get(id).at("usage").at("reasoning_tokens"), Json(thinking));
     KV_CHECK_EQ(f.get(id).at("messages"), std::vector<Json>({user("What is two plus two?"), message}));
     KV_CHECK_EQ(r.at("etag"), Json(etag_of({user("What is two plus two?"), message})));
     const Json r2 = f.turn(id, "And plus three?", 40);
@@ -764,6 +770,7 @@ KV_TEST(service_reply_and_its_thinking) {
     const std::string one = f.put();
     const Json r3 = f.turn(one, "One word.", 6);
     KV_CHECK_EQ(keys_of(r3.at("message")), std::vector<std::string>({"content", "role"}));
+    KV_CHECK_EQ(r3.at("usage").at("reasoning_tokens"), Json(0));
     KV_CHECK_EQ(f.get(one).at("etag"), Json(etag_of({user("One word."), r3.at("message")})));
 
     // Without channels a reply never has the member.

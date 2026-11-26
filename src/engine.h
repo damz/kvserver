@@ -46,6 +46,9 @@ public:
     // `partial`: the output is not complete (still being generated, or cut off). Never throws: output
     // that the parser cannot read is returned as content.
     virtual ParsedReply parse(const std::vector<Token> & sampled, bool partial) const = 0;
+    // How many of the sampled tokens are thinking: the tokens inside the model's thinking blocks, without
+    // the markers that open and close a block.
+    virtual size_t reasoning_tokens(const std::vector<Token> & sampled) const = 0;
 };
 
 // A rendered prompt and what belongs to it: the parser of the reply and what the sampler needs to

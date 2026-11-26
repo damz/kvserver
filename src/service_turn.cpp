@@ -403,6 +403,7 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
         }
         const size_t prompt_tokens = w.prompt.tokens.size();
         const size_t cached_tokens = w.cached ? w.held_before : 0;
+        const size_t reasoning_tokens = w.prompt.parser ? w.prompt.parser->reasoning_tokens(w.sampled) : 0;
         std::string etag;
         {
             const std::unique_lock lk(s.mutex);
@@ -422,6 +423,7 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
             next_data.usage.prompt_tokens += int64_t(prompt_tokens);
             next_data.usage.generation_tokens += int64_t(w.sampled.size());
             next_data.usage.cached_tokens += int64_t(cached_tokens);
+            next_data.usage.reasoning_tokens += int64_t(reasoning_tokens);
             next_data.usage.requests += 1;
             next_data.updated_at = now_rfc3339();
             next_data.tier = Tier::vram;
@@ -449,6 +451,7 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
 
         const Json usage{{"prompt_tokens", prompt_tokens},
                           {"generation_tokens", w.sampled.size()},
+                          {"reasoning_tokens", reasoning_tokens},
                           {"total_tokens", prompt_tokens + w.sampled.size()},
                           {"cached_tokens", cached_tokens}};
         const Json diagnostics{{"state_source", name(w.source)},

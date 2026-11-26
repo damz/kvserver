@@ -213,6 +213,12 @@ public:
         return reply;
     }
 
+    // the tokens before the marker of the answer
+    size_t reasoning_tokens(const std::vector<Token> & sampled) const override {
+        const auto marker = std::find(sampled.begin(), sampled.end(), Token(kMarkerBase + kAnswer));
+        return marker == sampled.end() ? 0 : size_t(marker - sampled.begin());
+    }
+
 private:
     bool channels_;
 };

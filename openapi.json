@@ -471,7 +471,8 @@
           "generation_tokens",
           "total_tokens",
           "cached_tokens",
-          "requests"
+          "requests",
+          "reasoning_tokens"
         ],
         "properties": {
           "prompt_tokens": {
@@ -496,6 +497,11 @@
             "type": "integer",
             "minimum": 0,
             "description": "Continations so far"
+          },
+          "reasoning_tokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Of the generation tokens: the tokens inside the thinking blocks, without the markers of the blocks"
           }
         },
         "additionalProperties": false
@@ -926,7 +932,8 @@
               "prompt_tokens",
               "generation_tokens",
               "total_tokens",
-              "cached_tokens"
+              "cached_tokens",
+              "reasoning_tokens"
             ],
             "properties": {
               "prompt_tokens": {
@@ -946,6 +953,11 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Prompt tokens that the KV state already covered"
+              },
+              "reasoning_tokens": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Of generation_tokens: the tokens inside the thinking blocks of this reply, without the markers of the blocks"
               }
             },
             "additionalProperties": false

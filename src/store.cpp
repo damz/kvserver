@@ -25,6 +25,7 @@ Json Usage::to_json() const {
                  {"generation_tokens", generation_tokens},
                  {"total_tokens", prompt_tokens + generation_tokens},
                  {"cached_tokens", cached_tokens},
+                 {"reasoning_tokens", reasoning_tokens},
                  {"requests", requests}};
 }
 
@@ -196,6 +197,10 @@ std::optional<SessionData> Store::read_meta(const std::string & id, std::string 
             ok = ok && counter("generation_tokens", d.usage.generation_tokens);
             ok = ok && counter("cached_tokens", d.usage.cached_tokens);
             ok = ok && counter("requests", d.usage.requests);
+            // a record written before the thinking was counted does not have it
+            if (ok && field(*usage, "reasoning_tokens")) {
+                ok = counter("reasoning_tokens", d.usage.reasoning_tokens);
+            }
         }
         if (ok) {
             const auto bytes = base64_decode(hash_b64);
