@@ -382,7 +382,7 @@ server (`tests/run-gpu.sh`, one first prompt of 4428 tokens per micro-batch):
 | 16 | 230 tok/s | 29.3 tok/s | 270 + 278 MiB |
 | 64 (default) | 405 tok/s | 28.7 tok/s | 388 + 420 MiB |
 | 256 | 620 tok/s | 29.9 tok/s | 860 + 984 MiB |
-| 512 (library default) | 735 to 745 tok/s (library-level measurement) | | 1512 + 1760 MiB |
+| 512 (library default) | 735 to 745 tok/s (library-level measurement) | not measured | 1512 + 1760 MiB |
 
 Micro-batch 256 processes prompts 1.5 times faster than 64 for 2.3 times the VRAM. With
 `--canonical-state off`, the micro-batch also changes how far a parked session can differ from a
