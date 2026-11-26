@@ -420,6 +420,7 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
             next_data.tokens = std::move(stream);
             next_data.held = held;
             next_data.prompt_key = tools_key(r.options);
+            next_data.last_stop_reason = reason;
             next_data.usage.prompt_tokens += int64_t(prompt_tokens);
             next_data.usage.generation_tokens += int64_t(w.sampled.size());
             next_data.usage.cached_tokens += int64_t(cached_tokens);

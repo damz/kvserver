@@ -985,6 +985,7 @@ KV_TEST(turns_queue_limits_priorities_and_busy_sessions) {
 KV_TEST(turns_cancellation_leaves_the_session_consistent) {
     Fixture f([](Fixture & x) {
         x.engine_config.step_us = 300;
+        x.engine_config.vram_bytes = size_t(64) << 30;
         x.config.canonical_state = true;
     });
     const std::string id = f.put(16384);
@@ -1023,6 +1024,28 @@ KV_TEST(turns_cancellation_leaves_the_session_consistent) {
     // and the conversation goes on from it, cached
     const Json next = f.turn(id, "short");
     KV_CHECK_EQ(next.at("diagnostics").at("cached_tokens"), s.at("kv_tokens"));
+
+    // the explicit cancel: the turn ends, the partial reply is committed, and the answer is the session
+    // with its new etag, from which the conversation goes on
+    const std::string cid = f.put();
+    KV_CHECK(f.get(cid).at("last_stop_reason").is_null());
+    expect_error(409, "not_generating", [&] { f.service->cancel_turns(cid); });
+    const TurnPtr long_turn = f.submit(cid, {user("a long one")}, 2000);
+    std::vector<Token> some;
+    while (some.size() < 3) {
+        long_turn->wait_tokens(0, std::chrono::milliseconds(1000), some);
+    }
+    const Json cancelled = f.service->cancel_turns(cid);
+    KV_CHECK_EQ(Fixture::wait(long_turn).at("diagnostics").at("stop_reason"), Json("cancelled"));
+    KV_CHECK_EQ(cancelled.at("etag"), Fixture::wait(long_turn).at("etag"));
+    KV_CHECK_EQ(cancelled.at("etag"), Json(etag_of(cancelled.at("messages").get<std::vector<Json>>())));
+    KV_CHECK_EQ(cancelled.at("last_stop_reason"), Json("cancelled"));
+    KV_CHECK_EQ(cancelled.at("busy"), Json(false));
+    const Json resumed = f.cont(cid, {user("go on")}, text_of(cancelled.at("etag")));
+    KV_CHECK_EQ(resumed.at("diagnostics").at("cached_tokens"), cancelled.at("kv_tokens"));
+    KV_CHECK_EQ(f.get(cid).at("last_stop_reason"), resumed.at("diagnostics").at("stop_reason"));
+    expect_error(404, "session_not_found", [&] { f.service->cancel_turns("00000000000000000000000000000000"); });
+    f.del(cid);
 
     // deleting a session with a turn in progress cancels the turn first
     const std::string doomed = f.put();

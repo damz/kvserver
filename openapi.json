@@ -238,6 +238,34 @@
             "$ref": "#/components/responses/Error"
           }
         }
+      },
+      "delete": {
+        "operationId": "cancelContinuation",
+        "summary": "Cancel the turns of a session",
+        "description": "Cancels the turn that generates for the session, and the turns that wait for it. Returns when they have ended: the session, with the etag it has now. A turn that had sampled at least one token committed its partial reply (the etag moved on, `last_stop_reason` is `cancelled`); an open stream of that turn ends with its `done` event, which carries the same etag. A turn that had sampled nothing committed nothing (the etag is unchanged). 409 `not_generating` when the session has no turn.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "The session",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
       }
     },
     "/stats": {
@@ -591,7 +619,8 @@
           "usage",
           "state",
           "busy",
-          "history"
+          "history",
+          "last_stop_reason"
         ],
         "properties": {
           "id": {
@@ -660,6 +689,20 @@
               "$ref": "#/components/schemas/HistoryEntry"
             },
             "description": "The last 32 transitions of the session's state, oldest first"
+          },
+          "last_stop_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "stop",
+              "length",
+              "tool_calls",
+              "cancelled",
+              null
+            ],
+            "description": "How the last reply of the session ended; null while the session has no reply. `cancelled`: the last message is a partial reply (the turn was cancelled by DELETE /sessions/{id}/continuation, by a closed connection, or by a shutdown)."
           }
         },
         "additionalProperties": false

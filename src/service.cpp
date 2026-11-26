@@ -202,6 +202,7 @@ Json Service::resource(const Session & s) const {
                  {"usage", s.data.usage.to_json()},
                  {"state", s.data.state ? s.data.state->to_json() : Json(nullptr)},
                  {"busy", s.busy},
+                 {"last_stop_reason", s.data.last_stop_reason.empty() ? Json(nullptr) : Json(s.data.last_stop_reason)},
                  {"history", history}};
 }
 
@@ -349,6 +350,40 @@ void Service::delete_session(const std::string & id) {
         while (!running->wait_tokens(SIZE_MAX, std::chrono::milliseconds(100), ignored)) {
         }
     }
+}
+
+Json Service::cancel_turns(const std::string & id) {
+    const std::vector<TurnPtr> turns = thread_.run([&] {
+        if (!find(id)) {
+            not_found(id);
+        }
+        std::vector<TurnPtr> found;
+        for (const WorkPtr & w : active_) {
+            if (w->turn->request().session == id) {
+                found.push_back(w->turn);
+            }
+        }
+        for (const WorkPtr & w : waiting_) {
+            if (w->turn->request().session == id) {
+                found.push_back(w->turn);
+            }
+        }
+        if (found.empty()) {
+            throw ApiError(409, "not_generating", "session " + id + " has no generation in progress and none waiting; nothing was cancelled");
+        }
+        return found;
+    });
+    for (const TurnPtr & turn : turns) {
+        turn->cancel();
+    }
+    thread_.wake();
+    for (const TurnPtr & turn : turns) {
+        std::vector<Token> ignored;
+        while (!turn->wait_tokens(SIZE_MAX, std::chrono::milliseconds(100), ignored)) {
+            thread_.wake();
+        }
+    }
+    return get_session(id);
 }
 
 // ---- tiers --------------------------------------------------------------------------------------

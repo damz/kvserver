@@ -28,7 +28,7 @@ constexpr size_t kHttpThreads = 64;
 
 constexpr char kCollectionMethods[] = "GET, PUT";
 constexpr char kItemMethods[] = "GET, DELETE, PATCH";
-constexpr char kContinuationMethods[] = "POST";
+constexpr char kContinuationMethods[] = "POST, DELETE";
 
 using Request = httplib::Request;
 using Response = httplib::Response;
@@ -208,6 +208,11 @@ void get_session(Service & service, const Request & req, Response & res) {
 void delete_session(Service & service, const Request & req, Response & res) {
     service.delete_session(session_id(req));
     res.status = 204;
+}
+
+void delete_continuation(Service & service, const Request & req, Response & res) {
+    const Json session = service.cancel_turns(session_id(req));
+    send_json(res, 200, session, member(session, "etag"));
 }
 
 void patch_session(Service & service, const Request & req, Response & res) {
@@ -551,6 +556,7 @@ HttpServer::HttpServer(Service & service, const HttpConfig & config) : impl_(std
     svr.Delete(kItem, guarded(service, delete_session));
     svr.Patch(kItem, guarded(service, patch_session));
     svr.Post(kContinuation, guarded(service, post_continuation));
+    svr.Delete(kContinuation, guarded(service, delete_continuation));
     svr.Get(kStats, guarded(service, get_stats));
     svr.Get(kHealth, guarded(service, get_health));
     svr.Post(kStats, method_not_allowed("GET"));
@@ -566,7 +572,6 @@ HttpServer::HttpServer(Service & service, const HttpConfig & config) : impl_(std
     svr.Get(kContinuation, method_not_allowed(kContinuationMethods));
     svr.Put(kContinuation, method_not_allowed(kContinuationMethods));
     svr.Patch(kContinuation, method_not_allowed(kContinuationMethods));
-    svr.Delete(kContinuation, method_not_allowed(kContinuationMethods));
 
     svr.set_error_handler(fill_framework_error);
     svr.set_exception_handler(on_uncaught);

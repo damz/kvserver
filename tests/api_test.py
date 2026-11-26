@@ -381,8 +381,8 @@ def scenario_basic(c):
     check_eq({k: s[k] for k in ("tier", "n_messages", "n_tokens", "context_tokens", "messages", "state")},
              {"tier": "vram", "n_messages": 0, "n_tokens": 0, "context_tokens": 8192, "messages": [], "state": None}, "new session")
     check_eq(s["usage"], {"prompt_tokens": 0, "generation_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "requests": 0}, "usage")
-    check_eq(sorted(s.keys()), ["busy", "context_tokens", "created_at", "etag", "history", "id", "kv_tokens", "messages", "n_messages", "n_tokens",
-                                "state", "tier", "updated_at", "usage"], "session resource members")
+    check_eq(sorted(s.keys()), ["busy", "context_tokens", "created_at", "etag", "history", "id", "kv_tokens", "last_stop_reason", "messages",
+                                "n_messages", "n_tokens", "state", "tier", "updated_at", "usage"], "session resource members")
     check_eq([(e["event"], e["from"], e["to"]) for e in s["history"]], [("created", "none", "vram")], "the history begins with the creation")
     check_eq(c.call("PUT", "/sessions").status, 201, "PUT without a body")
     small = c.put_session(1024)
@@ -839,8 +839,8 @@ def scenario_tiers(c):
     blob = open(c.server.file(sid, "state.bin"), "rb").read()
     check_eq(r.json["state"], {"bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}, "state matches state.bin")
     meta = json.load(open(c.server.file(sid, "meta.json")))
-    check_eq(sorted(meta.keys()), ["context_tokens", "created_at", "engine", "etag", "hash_state", "held_tokens", "history", "id", "messages",
-                                   "prompt_key", "state", "tier", "tokens", "updated_at", "usage", "version"], "meta.json members")
+    check_eq(sorted(meta.keys()), ["context_tokens", "created_at", "engine", "etag", "hash_state", "held_tokens", "history", "id", "last_stop_reason",
+                                   "messages", "prompt_key", "state", "tier", "tokens", "updated_at", "usage", "version"], "meta.json members")
     check_eq(meta["tier"], "disk", "meta.json tier")
     check_eq(meta["etag"], etag, "meta.json etag")
     check_eq(meta["messages"], record["messages"], "meta.json keeps the messages as received")
@@ -1254,6 +1254,31 @@ def scenario_cancel(c, canonical):
         is_error(c.turn(sid, "short"), 409, "not_resident")
         check_eq(c.patch(sid, "vram").json["tier"], "vram", "the client rebuilds it")
         check_eq(stats(c)["states_lost"], 1, "GET /stats counts the loss")
+
+    # DELETE .../continuation cancels the turn; the answer is the session with the etag of the partial reply
+    live = c.put_session().json["id"]
+    is_error(c.call("DELETE", "/sessions/%s/continuation" % live), 409, "not_generating")
+    check_eq(c.get(live).json["last_stop_reason"], None, "a session without a reply has no last_stop_reason")
+    result = {}
+    t = threading.Thread(target=lambda: result.update(r=stream(c, live, [user("long once more")], EMPTY_ETAG, 4000)))
+    t.start()
+    deadline = time.time() + 10
+    while time.time() < deadline and stats(c)["turns"]["active"] == 0:
+        time.sleep(0.02)
+    time.sleep(0.1)   # an evaluation takes 2 ms here: some tokens exist by now
+    r = c.call("DELETE", "/sessions/%s/continuation" % live)
+    t.join(20)
+    check_eq(r.status, 200, "DELETE continuation: " + r.describe())
+    s = r.json
+    check_eq((s["busy"], s["last_stop_reason"], s["n_messages"]), (False, "cancelled", 2), "the session is free and holds the partial reply")
+    check_eq((s["etag"], r.header("ETag")), (etag_of(s["messages"]), ['"%s"' % s["etag"]]), "its etag covers the partial reply")
+    _, _, _, done = assemble(result["r"][2])
+    check(done is not None and (done["etag"], done["diagnostics"]["stop_reason"]) == (s["etag"], "cancelled"),
+          "the open stream ended with a done event that carries the same etag")
+    check_eq(c.get(live).json["etag"], s["etag"], "a client that saw no end event reads the etag with GET")
+    r = c.cont(live, [user("go on")], s["etag"], 8)
+    check_eq((r.status, r.json["diagnostics"]["cached_tokens"]), (200, s["kv_tokens"]), "a continuation from that etag is served from the cache")
+    check_eq(c.get(live).json["last_stop_reason"], r.json["diagnostics"]["stop_reason"], "last_stop_reason follows the last reply")
 
     # DELETE cancels a generation in progress; PATCH is refused meanwhile
     doomed = c.put_session().json["id"]

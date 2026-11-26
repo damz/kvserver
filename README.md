@@ -117,6 +117,7 @@ JSON in and out. Every error is `{"error": {"code": "...", "message": "...", "de
 | `DELETE /sessions/{id}` | **204**; cancels a generation in progress, frees VRAM and RAM, removes the directory | 400, 404 |
 | `PATCH /sessions/{id}` body `{"tier": "vram"\|"memory"\|"disk"}` and/or `{"context_tokens": N}` | **200** session | 400, 404, 409, 422 |
 | `POST /sessions/{id}/continuation` | **200** reply, or a stream of events | 400, 404, 409, 412, 413, 415, 422, 428, 429, 503 |
+| `DELETE /sessions/{id}/continuation` | **200** session: cancels the turns of the session and returns it with its etag | 400, 404, 409 `not_generating` |
 | `GET /stats`, `GET /health` | **200** | |
 
 A known path with another method is 405 with an `Allow` header; an unknown path is 404. Request bodies
@@ -268,12 +269,20 @@ add up to it.
 
 ### Cancellation
 
-Closing the connection cancels the turn, streamed or not; generation stops within one token.
+Two ways to cancel a turn, with the same effect on the session; generation stops within one token.
+
+* `DELETE /sessions/{id}/continuation` cancels the turn that generates (and the turns of the session
+  that wait) and answers when they have ended, with the session: its `etag`, its `messages`, and
+  `last_stop_reason`. An open stream of the turn ends with its `done` event, which carries the same
+  etag. 409 `not_generating` when the session has no turn.
+* Closing the connection of the request, streamed or not. The client then has no end event: it reads
+  `GET /sessions/{id}`. `last_stop_reason: "cancelled"` says that the last message is a partial reply;
+  `busy: false` says that the turn has ended.
 
 * **After the first token**: the messages of the request and the partial reply are committed. The
   stored history is exactly the request's messages plus an assistant message made of the tokens that
   were generated; the etag advances; `stop_reason` is `cancelled`; the session stays in `vram` and the
-  next turn continues from that state. The client reads the new etag with `GET /sessions/{id}`.
+  next turn continues from that state, from the etag of the partial reply.
 * **Before the first token** (queued, or while the prompt is processed): nothing is committed. Etag and
   messages are unchanged. With `--canonical-state on` the context is loaded back to the state from
   before the turn, and the session is exactly as it was. With `off` a context that was fed part of a

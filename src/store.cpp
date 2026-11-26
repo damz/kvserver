@@ -58,6 +58,7 @@ Json SessionData::to_json() const {
                  {"state", state ? state->to_json() : Json(nullptr)},
                  {"engine", engine},
                  {"prompt_key", prompt_key},
+                 {"last_stop_reason", last_stop_reason},
                  {"history", history}};
 }
 
@@ -215,6 +216,9 @@ std::optional<SessionData> Store::read_meta(const std::string & id, std::string 
         // a record written before tools existed does not have it
         if (const Json * f = field(j, "prompt_key"); ok && f) {
             ok = v.get_string(*f, "prompt_key", d.prompt_key);
+        }
+        if (const Json * f = field(j, "last_stop_reason"); ok && f) {
+            ok = v.get_string(*f, "last_stop_reason", d.last_stop_reason);
         }
         if (const Json * f = field(j, "history"); ok && f) {
             ok = v.is_array(*f, "history");

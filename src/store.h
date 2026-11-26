@@ -44,6 +44,7 @@ struct SessionData {
     std::optional<StateRef> state;   // set while a serialized state of the current tokens exists
     std::string engine;       // Engine::tag() that produced tokens and states
     std::string prompt_key;   // PromptOptions::key() of the turn that rendered the tokens; empty: no tools
+    std::string last_stop_reason;   // how the last committed reply ended: stop | length | tool_calls | cancelled; empty: no reply yet
     std::vector<Json> history;   // the last transitions of the session's state: {at, event, from, to, kv_tokens, context_tokens, detail}
 
     Json to_json() const;

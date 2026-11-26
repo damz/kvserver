@@ -16,6 +16,7 @@ JSON in and out, `Content-Type: application/json`, bodies up to 64 MiB (`--max-b
 | `GET /sessions/{id}` | one session with its `messages` and its `history` of transitions |
 | `POST /sessions/{id}/continuation` | one turn: new messages in, the assistant's reply out (JSON or a stream) |
 | `PATCH /sessions/{id}` body `{"tier": ...}` and/or `{"context_tokens": N}` | move the KV state, resize the context |
+| `DELETE /sessions/{id}/continuation` | cancel the turns of the session; 200 with the session and its etag once they have ended; 409 `not_generating` |
 | `DELETE /sessions/{id}` | end of the conversation; cancels a generation in progress; 204 |
 | `GET /stats` | sessions per tier, memory in use, queue, cache hit rate, throughput |
 | `GET /health` | `{"status": "ok"}` |
@@ -147,13 +148,25 @@ output could not be read by its parser at all; `content` is then its raw text.
 **Stop strings** apply to the answer text only, not to thinking and not to tool calls. The answer ends
 before the string; `stop_reason` is `stop`.
 
-**Cancellation.** Close the HTTP connection (streamed or not). Generation stops within one token.
+**Cancellation.** Generation stops within one token. Two ways:
+
+- `DELETE /sessions/{id}/continuation` from any connection. It answers when the turn has ended, with
+  the session: `etag`, `messages`, `last_stop_reason`. The stream of the cancelled turn, when it is
+  still open, ends with its `done` event (`diagnostics.stop_reason: "cancelled"`, the same `etag`).
+  This is the way to cancel and keep going: both answers give the etag to continue from.
+- Close the HTTP connection of the turn (streamed or not). No end event reaches the client.
+
+What the session holds afterwards:
 
 - At least one token was generated: the request's messages and the partial reply are committed. The
-  etag advances, `stop_reason` is `cancelled`, the session stays in `vram`. The client that closed
-  the connection did not see the new etag: `GET /sessions/{id}` returns it, and the last message is
-  exactly what was generated. Continue from there, or `DELETE` and replay.
+  etag advances and covers the partial reply, `last_stop_reason` is `cancelled`, the session stays in
+  `vram`, and a continuation with that etag goes on after the partial reply (all of it cached).
 - No token was generated yet: nothing is committed; etag and messages are unchanged.
+
+A client that never saw the end of its turn (closed connection, lost network, its own crash) does
+`GET /sessions/{id}`: `busy` false means that the turn has ended; `etag` and `messages` are what the
+session holds; `last_stop_reason` says how the last reply ended (`cancelled`: it is partial). When
+`busy` is still true, `DELETE /sessions/{id}/continuation` ends the turn and returns the same data.
 
 `DELETE` on a generating session cancels and deletes. A server shutdown gives turns in flight
 `--shutdown-grace` seconds (10), then cancels them the same way; streams end with `done`.

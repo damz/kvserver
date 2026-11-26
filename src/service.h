@@ -145,6 +145,9 @@ public:
     Json list_sessions();                                        // 200
     Json get_session(const std::string & id);                    // 200
     void delete_session(const std::string & id);                 // 204; a turn of the session is cancelled first
+    // Cancels the turns of the session (the one that generates, and those that wait) and returns the
+    // session once they have ended. 409 not_generating when the session has no turn.
+    Json cancel_turns(const std::string & id);
     Json patch_session(const std::string & id, const PatchSessionRequest & request);   // 200, the updated resource
     // `if_match` is the parsed If-Match header: nullopt when the header is absent, an empty list
     // when it is present and empty (which, per RFC 9110, never matches).
