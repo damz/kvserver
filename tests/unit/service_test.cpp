@@ -1655,3 +1655,160 @@ KV_TEST(fork_copies_the_messages_and_the_state) {
     KV_CHECK_EQ(small.engine->live_contexts(), size_t(1));
     KV_CHECK_EQ(small.turn(only, "two").at("diagnostics").at("prefix_mismatch"), Json(false));
 }
+
+// ---- ephemeral turns ---------------------------------------------------------------------------------
+
+namespace {
+
+void ephemeral(TurnRequest & r) { r.commit = false; }
+
+// the session without what an ephemeral turn may leave: the checkpoint of its start
+Json without_checkpoints(Json session) {
+    session.erase("checkpoints");
+    return session;
+}
+
+}   // namespace
+
+KV_TEST(ephemeral_turn_leaves_the_session_as_it_was) {
+    for (const bool canonical : {true, false}) {
+        Fixture f(roomy(canonical));
+        const std::string id = f.put();
+        f.cont(id, {system_message("Be terse."), user("one")}, empty_etag());
+        f.turn(id, "two");
+        const Json before = f.get(id);
+        const std::vector<Token> tokens_before = f.service->session_tokens(id);
+
+        // the side request: answered from the state of the session, and not stored
+        const Json side = Fixture::wait(f.submit(id, {user("summarize the conversation")}, 40, ephemeral));
+        KV_CHECK_EQ(side.at("committed"), Json(false));
+        KV_CHECK_EQ(side.at("etag"), before.at("etag"));
+        KV_CHECK(side.at("message").at("content").get<std::string>().size() > 0);
+        KV_CHECK_EQ(side.at("usage").at("cached_tokens"), before.at("kv_tokens"));
+        KV_CHECK_EQ(side.at("kv_tokens"), before.at("kv_tokens"));
+        KV_CHECK_EQ(side.at("tier"), Json("vram"));
+        const Json after = f.get(id);
+        KV_CHECK_EQ(without_checkpoints(after), without_checkpoints(before));
+        KV_CHECK(f.service->session_tokens(id) == tokens_before);
+        KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), before.at("kv_tokens").get<size_t>()));
+        KV_CHECK_EQ(f.engine->live_samplers(), size_t(0));
+
+        // A/B: the next turn of this session against the same turn of a session that never had the side request
+        const Json next = f.turn(id, "three");
+        const std::string fresh = f.put();
+        f.cont(fresh, {system_message("Be terse."), user("one")}, empty_etag());
+        f.turn(fresh, "two");
+        const Json expected = f.turn(fresh, "three");
+        KV_CHECK_EQ(next.at("message"), expected.at("message"));
+        KV_CHECK_EQ(next.at("etag"), expected.at("etag"));
+        KV_CHECK_EQ(next.at("diagnostics").at("cached_tokens"), before.at("kv_tokens"));
+        KV_CHECK_EQ(next.at("diagnostics").at("prefix_mismatch"), Json(false));
+        KV_CHECK(f.service->session_tokens(id) == f.service->session_tokens(fresh));
+        // the side request itself is what a committed turn would have answered
+        const std::string third = f.put();
+        f.cont(third, {system_message("Be terse."), user("one")}, empty_etag());
+        f.turn(third, "two");
+        KV_CHECK_EQ(f.turn(third, "summarize the conversation", 40).at("message"), side.at("message"));
+
+        // an ephemeral turn on a session that holds nothing: it holds nothing afterwards, not even a context
+        const size_t contexts = f.engine->live_contexts();
+        const std::string blank = f.put();
+        const Json first = Fixture::wait(f.submit(blank, {user("hello")}, 8, ephemeral));
+        KV_CHECK_EQ(first.at("etag"), Json(empty_etag()));
+        KV_CHECK_EQ(f.get(blank).at("n_messages"), Json(0));
+        KV_CHECK_EQ(f.get(blank).at("n_tokens"), Json(0));
+        KV_CHECK_EQ(f.engine->live_contexts(), contexts);
+        KV_CHECK_EQ(f.turn(blank, "hello").at("message"), first.at("message"));
+    }
+}
+
+KV_TEST(ephemeral_turn_cancelled_and_refused) {
+    Fixture f([](Fixture & x) {
+        x.engine_config.step_us = 300;
+        x.engine_config.vram_bytes = size_t(64) << 30;
+        x.config.canonical_state = true;
+    });
+    const std::string id = f.put();
+    f.turn(id, "one");
+    const Json before = f.get(id);
+    // the session is busy while the turn runs, and a cancel rolls back like the end does
+    const TurnPtr running = f.submit(id, {user("a long side request")}, 2000, ephemeral);
+    std::vector<Token> some;
+    while (some.size() < 3) {
+        running->wait_tokens(0, std::chrono::milliseconds(1000), some);
+    }
+    KV_CHECK_EQ(f.get(id).at("busy"), Json(true));
+    expect_error(409, "session_busy", [&] { f.patch(id, Tier::memory); });
+    expect_error(409, "session_busy", [&] { f.service->replace_messages(id, replace_request({}, text_of(before.at("etag"))), std::nullopt); });
+    const Json cancelled = f.service->cancel_turns(id);
+    const Json partial = Fixture::wait(running);
+    KV_CHECK_EQ(partial.at("diagnostics").at("stop_reason"), Json("cancelled"));
+    KV_CHECK_EQ(partial.at("committed"), Json(false));
+    KV_CHECK_EQ(partial.at("etag"), before.at("etag"));
+    KV_CHECK_EQ(without_checkpoints(cancelled), without_checkpoints(before));
+    KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), before.at("kv_tokens").get<size_t>()));
+    // cancelled while its prompt is processed: nothing to roll back but the context
+    const TurnPtr pre = f.submit(id, {user(std::string(6000, 'q'))}, 8, ephemeral);
+    pre->wait_started();
+    pre->cancel();
+    expect_error(499, "cancelled", [&] { Fixture::wait(pre); });
+    KV_CHECK_EQ(without_checkpoints(f.get(id)), without_checkpoints(before));
+    KV_CHECK_EQ(f.turn(id, "two").at("diagnostics").at("cached_tokens"), before.at("kv_tokens"));
+    // a second request for the session waits for the ephemeral turn; its etag still holds afterwards
+    const TurnPtr side = f.submit(id, {user("side")}, 400, ephemeral);
+    const TurnPtr queued = f.submit(id, {user("three")}, 8);
+    KV_CHECK_EQ(Fixture::wait(side).at("committed"), Json(false));
+    KV_CHECK_EQ(Fixture::wait(queued).at("committed"), Json(true));
+    KV_CHECK_EQ(f.get(id).at("n_messages"), Json(6));
+
+    // the precondition holds for an ephemeral turn as for any other
+    expect_error(412, "precondition_failed", [&] { f.service->continuation(id, [] {
+        ContinuationRequest r = Fixture::request({user("x")}, empty_etag());
+        r.commit = false;
+        return r;
+    }(), std::nullopt); });
+
+    // a server that does not use saved states cannot roll back
+    Fixture g([](Fixture & x) { x.config.state_moves = false; });
+    const std::string gid = g.put();
+    expect_error(400, "ephemeral_not_supported", [&] { Fixture::wait(g.submit(gid, {user("x")}, 8, ephemeral)); });
+}
+
+KV_TEST(long_contexts_and_the_share_of_one_session) {
+    // a context of a million tokens and a conversation of 300,000: nothing in the service counts in 16 or 31 bits
+    Fixture f([](Fixture & x) {
+        x.engine_config.vram_bytes = size_t(1) << 40;
+        x.engine_config.max_context_tokens = 1000000;
+        x.config.limits.max_context_tokens = 1000000;
+        x.config.canonical_state = true;
+        x.config.checkpoint_budget = uint64_t(4) << 20;   // 4 MiB; a state of the fake engine is 4 bytes per token
+        x.config.checkpoint_session_share = 50;
+    });
+    const std::string id = f.put(1000000);
+    const Json first = f.cont(id, {user(std::string(300000, 'h'))}, empty_etag(), 16);
+    KV_CHECK(first.at("usage").at("prompt_tokens").get<int>() > 300000);
+    const Json second = f.turn(id, "and more");
+    KV_CHECK(second.at("diagnostics").at("cached_tokens").get<int>() > 300000);
+    // the state of the start of that turn is 1.2 MiB: inside the share of 2 MiB, so it is kept
+    KV_CHECK_EQ(f.get(id).at("checkpoints").size(), size_t(1));
+    f.turn(id, "a third turn");
+    // two of them are 2.4 MiB: over the share, the older one went
+    const Json s = f.get(id);
+    KV_CHECK_EQ(s.at("checkpoints").size(), size_t(1));
+    KV_CHECK_EQ(s.at("checkpoints").at(0).at("kv_tokens"), second.at("kv_tokens"));
+    KV_CHECK(f.service->stats().at("memory").at("checkpoints_bytes").get<uint64_t>() <= (uint64_t(2) << 20));
+    // growth to a larger context, a move to memory and back
+    KV_CHECK_EQ(f.patch(id, Tier::memory).at("tier"), Json("memory"));
+    KV_CHECK_EQ(f.patch(id, Tier::vram).at("tier"), Json("vram"));
+    // a conversation of 600,000 tokens: its state (2.4 MiB) is larger than the share, so no checkpoint of that
+    // size is taken; the one of 300,000 tokens from the start of the long turn stays
+    f.turn(id, std::string(300000, 'j'));
+    f.turn(id, "after the long one");
+    KV_CHECK_EQ(f.get(id).at("checkpoints").size(), size_t(1));
+    KV_CHECK(f.get(id).at("checkpoints").at(0).at("kv_tokens").get<int>() < 400000);
+    KV_CHECK(f.get(id).at("n_tokens").get<int>() > 600000);
+    // an ephemeral turn rolls back at that size as well
+    const Json before = f.get(id);
+    KV_CHECK_EQ(Fixture::wait(f.submit(id, {user("summarize")}, 16, ephemeral)).at("etag"), before.at("etag"));
+    KV_CHECK_EQ(without_checkpoints(f.get(id)), without_checkpoints(before));
+}

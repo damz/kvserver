@@ -59,6 +59,7 @@ struct ServiceConfig {
     size_t checkpoints_per_session = 3;                 // 0: none are kept
     uint64_t checkpoint_budget = uint64_t(16) << 30;    // bytes of all checkpoints; the oldest go first
     uint32_t checkpoint_interval = 0;                   // tokens between two checkpoints while a prompt is processed; 0: none of these
+    uint32_t checkpoint_session_share = 50;             // percent of the budget that the checkpoints of one session may hold
 };
 
 // What a turn is asked to do: new messages for one session, under an etag precondition.
@@ -71,6 +72,9 @@ struct TurnRequest {
     GenParams gen;
     PromptOptions options;
     Priority priority = Priority::normal;
+    // false: the turn is ephemeral. Its messages and its reply are not stored, and when it ends the
+    // context holds the state of its start again: the session is what it was before the request.
+    bool commit = true;
 };
 
 // One generation, from the request to the committed reply. Created by Service::submit().
@@ -223,6 +227,7 @@ private:
         size_t reused = 0;             // tokens of the prompt that the context covered when the turn began to feed it
         size_t common = SIZE_MAX;      // prefix_mismatch: how many tokens the prompt shares with the stored stream
         bool fed = false;              // the context no longer holds what the record says
+        bool created_context = false;  // the session had no context before this turn
         StateSource source = StateSource::reused;
         size_t held_before = 0;
         bool prefix_mismatch = false;

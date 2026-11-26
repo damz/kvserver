@@ -58,7 +58,14 @@ uint64_t Service::checkpoint_bytes() const {
 // The caller holds the unique lock of `s`. A session keeps its lowest checkpoint (the one a compacted
 // conversation goes back to) and its newest ones. Over the budget of all sessions the oldest go first.
 void Service::add_checkpoint(Session & s, size_t held, std::shared_ptr<const std::vector<uint8_t>> state) {
-    if (cfg_.checkpoints_per_session == 0 || cfg_.checkpoint_budget == 0 || held == 0 || !state || state->size() > cfg_.checkpoint_budget) {
+    // one session never holds more than its share of the budget: a state larger than that is not kept at all
+    const uint64_t session_limit = cfg_.checkpoint_budget / 100 * std::min<uint32_t>(cfg_.checkpoint_session_share, 100);
+    if (cfg_.checkpoints_per_session == 0 || cfg_.checkpoint_budget == 0 || held == 0 || !state) {
+        return;
+    }
+    if (state->size() > session_limit) {
+        log_line("session " + s.data.id + ": no checkpoint at " + std::to_string(held) + " tokens: its " + std::to_string(state->size() >> 20) +
+                 " MiB are more than the share of one session (" + std::to_string(session_limit >> 20) + " MiB)");
         return;
     }
     std::erase_if(s.checkpoints, [&](const Session::Checkpoint & c) { return c.held == held; });
@@ -66,10 +73,19 @@ void Service::add_checkpoint(Session & s, size_t held, std::shared_ptr<const std
     s.checkpoints.insert(std::upper_bound(s.checkpoints.begin(), s.checkpoints.end(), fresh,
                                           [](const Session::Checkpoint & a, const Session::Checkpoint & b) { return a.held < b.held; }),
                          std::move(fresh));
-    while (s.checkpoints.size() > cfg_.checkpoints_per_session) {
-        const auto first = s.checkpoints.begin() + (s.checkpoints.size() > 1 ? 1 : 0);
-        s.checkpoints.erase(std::min_element(first, s.checkpoints.end(),
-                                             [](const Session::Checkpoint & a, const Session::Checkpoint & b) { return a.made < b.made; }));
+    const auto session_bytes = [&s] {
+        uint64_t total = 0;
+        for (const Session::Checkpoint & c : s.checkpoints) {
+            total += c.state->size();
+        }
+        return total;
+    };
+    // the oldest go first; the lowest one (what a compacted conversation goes back to) is the last to go
+    while (s.checkpoints.size() > cfg_.checkpoints_per_session || (s.checkpoints.size() > 1 && session_bytes() > session_limit)) {
+        const auto first = s.checkpoints.begin() + (s.checkpoints.size() > 2 ? 1 : 0);
+        auto victim = std::min_element(first, s.checkpoints.end(),
+                                       [](const Session::Checkpoint & a, const Session::Checkpoint & b) { return a.made < b.made; });
+        s.checkpoints.erase(victim);
     }
     // the budget of all sessions
     std::vector<SessionPtr> all;

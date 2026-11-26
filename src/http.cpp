@@ -419,6 +419,7 @@ void post_continuation(Service & service, const Request & req, Response & res) {
     turn_request.messages = std::move(request.messages);
     turn_request.gen = request.gen;
     turn_request.options = std::move(request.options);
+    turn_request.commit = request.commit;
     const std::string priority = req.get_header_value("X-Priority");
     if (!priority.empty() && !priority_from(priority, turn_request.priority)) {
         throw ApiError(400, "invalid_priority", "X-Priority must be one of: low, normal, high");

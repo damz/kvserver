@@ -832,9 +832,8 @@
           "context_tokens": {
             "type": "integer",
             "minimum": 1024,
-            "maximum": 65536,
             "default": 8192,
-            "description": "Capacity of the context; the maximum is the server's --max-context-tokens"
+            "description": "Capacity of the context; the maximum is the server's --max-context-tokens At most `--max-context-tokens` (default 65536; the flag accepts up to 16777216)."
           }
         },
         "additionalProperties": false
@@ -854,7 +853,7 @@
           "context_tokens": {
             "type": "integer",
             "minimum": 1024,
-            "description": "The capacity of the session's context"
+            "description": "The capacity of the session's context At most `--max-context-tokens` (default 65536; the flag accepts up to 16777216)."
           }
         },
         "additionalProperties": false
@@ -981,6 +980,11 @@
                 "description": "The most tokens the reply may spend inside thinking blocks (the markers of a block do not count). When they are spent, an open block is closed (the closing marker is the next token, whatever the model would have sampled) and the marker that opens a block cannot be sampled for the rest of the reply. 0: the reply has no thinking. They count against `max_tokens` like every generated token. Continuations only."
               }
             }
+          },
+          "commit": {
+            "type": "boolean",
+            "default": true,
+            "description": "false: an ephemeral turn. The messages of the request are appended for this turn only, the reply is generated and returned (streamed as usual), and then the session is rolled back to what it was before the request: its messages, its etag, its tokens, and its KV state, which is loaded from the state the turn serialized at its start (the same round trip `--canonical-state on` makes for every turn; an ephemeral turn makes it whatever that flag says). Nothing is stored, the usage of the session does not change, and what a later turn computes does not depend on this one. While it runs the session is busy. A cancellation rolls back in the same way. For side requests on a long conversation (a summary before a compaction): unlike a fork it needs no second context. 400 `ephemeral_not_supported` on a server with `--state-moves off`."
           }
         },
         "additionalProperties": false
@@ -1078,7 +1082,8 @@
           "context_tokens",
           "diagnostics",
           "tier",
-          "kv_tokens"
+          "kv_tokens",
+          "committed"
         ],
         "properties": {
           "etag": {
@@ -1164,6 +1169,10 @@
             "type": "integer",
             "minimum": 0,
             "description": "How many tokens the KV state covers after the turn"
+          },
+          "committed": {
+            "type": "boolean",
+            "description": "false for an ephemeral turn (`commit: false`): `etag` is then the etag the session had before the request and still has, and `kv_tokens` what its context holds again."
           }
         },
         "additionalProperties": false
@@ -1429,7 +1438,7 @@
           "context_tokens": {
             "type": "integer",
             "minimum": 1024,
-            "description": "The capacity of the fork's context. Not sent: the capacity of the parent."
+            "description": "The capacity of the fork's context. Not sent: the capacity of the parent. At most `--max-context-tokens` (default 65536; the flag accepts up to 16777216)."
           }
         },
         "example": {

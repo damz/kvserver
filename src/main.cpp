@@ -68,6 +68,7 @@ struct Options {
     int checkpoints = 3;
     int64_t checkpoint_budget_mib = 16384;
     int checkpoint_interval = 0;
+    int checkpoint_session_share = 50;
     bool fused_visit = true;
     std::optional<bool> canonical_given;
 };
@@ -92,6 +93,8 @@ void usage(std::ostream & out) {
            "  --checkpoints N            states of earlier points of a session kept in RAM, per session (default 3; 0: none):\n"
            "                             PUT messages goes back to the nearest one instead of processing everything again\n"
            "  --checkpoint-budget-mb N   RAM for the checkpoints of all sessions (default 16384); the oldest are dropped first\n"
+           "  --checkpoint-session-share P  percent of that budget one session may hold (default 50); a state larger than\n"
+           "                             the share is not kept as a checkpoint\n"
            "  --checkpoint-interval N    also take a checkpoint every N tokens while a prompt is processed (default 0: no)\n"
            "  --pid-file PATH            the process id is written there when the server is ready to listen, and removed at the end\n"
            "  --max-body-mb N            largest request body (default 64); beyond: 413 payload_too_large\n"
@@ -197,6 +200,8 @@ Options parse_options(int argc, char ** argv) {
             o.checkpoints = int(parse_int(value(), arg, 0, 64));
         } else if (arg == "--checkpoint-budget-mb") {
             o.checkpoint_budget_mib = parse_int(value(), arg, 0, int64_t(1) << 30);
+        } else if (arg == "--checkpoint-session-share") {
+            o.checkpoint_session_share = int(parse_int(value(), arg, 1, 100));
         } else if (arg == "--checkpoint-interval") {
             o.checkpoint_interval = int(parse_int(value(), arg, 0, 1 << 20));
         } else if (arg == "--pid-file") {
@@ -301,6 +306,7 @@ int run(const Options & o) {
     cfg.checkpoints_per_session = size_t(o.checkpoints);
     cfg.checkpoint_budget = uint64_t(o.checkpoint_budget_mib) << 20;
     cfg.checkpoint_interval = uint32_t(o.checkpoint_interval);
+    cfg.checkpoint_session_share = uint32_t(o.checkpoint_session_share);
     Service service(*engine, store, cfg);
     service.open();
 

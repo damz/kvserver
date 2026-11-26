@@ -1443,6 +1443,33 @@ def scenario_rewrite(c):
     is_error(r, 405, "method_not_allowed")
     check_eq(r.header("Allow"), ["PUT"], "Allow of the messages route")
 
+    print("ephemeral turn: commit false")
+    eid = c.put_session().json["id"]
+    c.cont(eid, [system, user("first question")], EMPTY_ETAG, 8)
+    c.turn(eid, "second question")
+    before = c.get(eid).json
+    side = c.cont(eid, [user("summarize the conversation")], before["etag"], 24, commit=False)
+    check_eq((side.status, side.json["committed"], side.json["etag"], side.header("ETag")), (200, False, before["etag"], ['"%s"' % before["etag"]]),
+             "the reply of an ephemeral turn comes with the etag the session had and still has")
+    check(side.json["message"]["content"] and side.json["usage"]["cached_tokens"] == before["kv_tokens"], "it is answered from the state of the session")
+    after = c.get(eid).json
+    check_eq({k: after[k] for k in after if k != "checkpoints"}, {k: before[k] for k in before if k != "checkpoints"},
+             "the session is what it was: messages, etag, tokens, kv_tokens, usage, updated_at")
+    _, _, ev = stream(c, eid, [user("summarize the conversation")], before["etag"], 24, commit=False)
+    _, _, _, done = assemble(ev)
+    check_eq((done["committed"], done["etag"], done["message"]), (False, before["etag"], side.json["message"]),
+             "streamed: the same reply, committed false, the same etag")
+    nxt = c.turn(eid, "third question")
+    ref = c.put_session().json["id"]
+    c.cont(ref, [system, user("first question")], EMPTY_ETAG, 8)
+    c.turn(ref, "second question")
+    expected = c.turn(ref, "third question")
+    check_eq((nxt.json["message"], nxt.json["etag"], nxt.json["usage"]["cached_tokens"]), (expected.json["message"], expected.json["etag"], before["kv_tokens"]),
+             "the next turn is the one of a session that never had the ephemeral turns")
+    check_eq(nxt.json["committed"], True, "a normal turn says committed true")
+    e = is_error(c.cont(eid, [user("x")], nxt.json["etag"], 8, commit="no"), 422, "validation_failed")
+    check_eq([(d["field"], d["code"]) for d in e["details"]], [("commit", "type")], "commit must be a boolean")
+
     print("fork: a second session with a copy of the state")
     parent = c.put_session().json["id"]
     c.cont(parent, [system, user("first question")], EMPTY_ETAG, 8)

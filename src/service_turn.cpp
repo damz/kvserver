@@ -150,6 +150,7 @@ Json Service::continuation(const std::string & id, const ContinuationRequest & r
     r.messages = request.messages;
     r.gen = request.gen;
     r.options = request.options;
+    r.commit = request.commit;
     const TurnPtr turn = submit(std::move(r));
     std::vector<Token> ignored;
     while (!turn->wait_tokens(SIZE_MAX, std::chrono::milliseconds(1000), ignored)) {
@@ -175,6 +176,10 @@ Service::StartOutcome Service::start(Work & w) {
     if (r.gen.thinking_budget && !engine_.thinking_budget_supported()) {
         throw ApiError(400, "thinking_budget_not_supported",
                        "this model's vocabulary does not have the markers of a thinking block as single tokens: thinking.budget_tokens cannot be enforced");
+    }
+    if (!r.commit && !cfg_.state_moves) {
+        throw ApiError(400, "ephemeral_not_supported",
+                       "an ephemeral turn ends by loading the state of its start back, and this server does not use saved states (--state-moves off)");
     }
     // Preconditions. Nothing has been changed before this point.
     check_precondition(s, r.etag, r.if_match);
@@ -228,6 +233,7 @@ Service::StartOutcome Service::start(Work & w) {
     if (!had_context) {
         const std::unique_lock lk(s.mutex);
         s.ctx = create_context(s.data.context_tokens);   // 409 vram_full, nothing changed
+        w.created_context = true;
     }
 
     // From here on the turn owns the session.
@@ -245,7 +251,9 @@ Service::StartOutcome Service::start(Work & w) {
         // does not change. When the state does not survive the round trip the context is rebuilt from
         // the tokens and the turn fails.
         w.source = StateSource::reused;
-        if (had_context && cfg_.canonical_state && cfg_.state_moves && w.held_before > 0) {
+        // An ephemeral turn makes the same round trip whatever the flag says: the state it serializes is
+        // what the context is loaded from when the turn ends.
+        if (had_context && (cfg_.canonical_state || !r.commit) && cfg_.state_moves && w.held_before > 0) {
             const auto state = std::make_shared<const std::vector<uint8_t>>(engine_.save_state(s.ctx));
             std::string why;
             if (engine_.state_matches(*state, w.held_before, why) && engine_.reload_state(s.ctx, *state, why) &&
@@ -451,7 +459,18 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
         const size_t cached_tokens = w.reused;
         const size_t reasoning_tokens = w.prompt.parser ? w.prompt.parser->reasoning_tokens(w.sampled) : 0;
         std::string etag;
-        {
+        if (!r.commit) {
+            // An ephemeral turn: nothing is stored. The context is loaded from the state the turn
+            // serialized at its start, so the session is what it was before the request, and what the
+            // next turn computes does not depend on this one. A context the turn created is released.
+            w.fresh.clear();
+            abandon(w);
+            const std::unique_lock lk(s.mutex);
+            if (w.created_context) {
+                discard_context(s);
+            }
+            etag = s.data.etag;
+        } else {
             const std::unique_lock lk(s.mutex);
             SessionData next_data = s.data;
             EtagStream hash(next_data.hash_state);
@@ -524,8 +543,9 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
         Json result{{"etag", etag},
                      {"message", reply_json},
                      {"usage", usage},
-                     {"tier", name(Tier::vram)},
-                     {"kv_tokens", held},
+                     {"committed", r.commit},
+                     {"tier", name(s.tier())},
+                     {"kv_tokens", r.commit ? held : s.data.held},
                      {"context_tokens", s.data.context_tokens},
                      {"diagnostics", diagnostics}};
         log_line("turn id=" + r.request_id + " session=" + s.data.id + " state=" + name(w.source) + " prompt_tokens=" +
