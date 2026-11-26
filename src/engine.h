@@ -79,17 +79,19 @@ public:
     // Tokens to reserve after the generated tokens for the template's end-of-turn marker.
     virtual uint32_t closing_headroom() const = 0;
     // The conversation up to the assistant turn that is about to be generated, rendered with the model's
-    // chat template and tokenized: the prompt of a session that has no tokens yet.
-    virtual Prompt render_prompt(const std::vector<Message> & messages, const PromptOptions & options) = 0;
+    // chat template and tokenized: the prompt of a session that has no tokens yet. `generate` false: the
+    // conversation as a session stores it, without the generation prompt.
+    virtual Prompt render_prompt(const std::vector<Message> & messages, const PromptOptions & options, bool generate = true) = 0;
     // The prompt of the next turn of a session that has tokens. `prefix` is the session's token stream: what
-    // the context holds plus the pending token, up to and including the reply at `last_reply` in `messages`.
+    // the context holds plus the pending token, up to and including the message at `last_reply` in `messages`
+    // (a reply of the model, or the last message of a history that was stored without a reply).
     // It is used as it is (tokenizing the reply's text again would not give the model's sampled ids: the
     // model may sample the turn header and a channel tag itself, and sampled pieces can merge). The result
-    // is `prefix` followed by the tokens of everything the template renders after that reply: its
-    // end-of-turn marker, the messages after it, the generation prompt. nullopt when the reply is not
-    // found in the rendering.
+    // is `prefix` followed by the tokens of everything the template renders after that message: its
+    // end-of-turn marker (what the prefix does not end with already), the messages after it, and with
+    // `generate` the generation prompt. nullopt when the message is not found in the rendering.
     virtual std::optional<Prompt> continue_prompt(const std::vector<Message> & messages, size_t last_reply,
-                                                  const std::vector<Token> & prefix, const PromptOptions & options) = 0;
+                                                  const std::vector<Token> & prefix, const PromptOptions & options, bool generate = true) = 0;
     // Identifies what the options put into the part of a prompt that a session keeps (for Inkling: the
     // declaration of the tools at the start of the prompt). Two sets of options with the same key render
     // every stored conversation to the same tokens, so a session continues from its state; with another

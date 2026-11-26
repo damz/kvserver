@@ -1018,7 +1018,10 @@ KV_TEST(turns_cancellation_leaves_the_session_consistent) {
     pre->wait_started();
     pre->cancel();
     expect_error(499, "cancelled", [&] { Fixture::wait(pre); });
-    const Json after = f.get(id);
+    Json after = f.get(id);
+    // the one trace of the turn: the state it serialized at its start stays as a checkpoint
+    KV_CHECK_EQ(after.at("checkpoints").back().at("kv_tokens"), s.at("kv_tokens"));
+    after["checkpoints"] = s.at("checkpoints");
     KV_CHECK_EQ(after, s);
     KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), size_t(s.at("kv_tokens").get<int>())));
     // and the conversation goes on from it, cached
@@ -1302,4 +1305,353 @@ KV_TEST(turns_request_validation) {
     KV_CHECK_EQ(r.options.tool_choice, std::string("required"));
     KV_CHECK(!r.options.parallel_tool_calls);
     KV_CHECK_EQ(r.options.tools.size(), size_t(1));
+}
+
+// ---- PUT messages and fork ---------------------------------------------------------------------------
+
+namespace {
+
+Json system_message(const std::string & text) { return Json{{"role", "system"}, {"content", text}}; }
+
+std::vector<Json> messages_of(const Json & session) { return session.at("messages").get<std::vector<Json>>(); }
+
+ReplaceMessagesRequest replace_request(const std::vector<Json> & messages, const std::string & etag) {
+    ReplaceMessagesRequest r;
+    r.etag = etag;
+    for (const Json & m : messages) {
+        r.messages.push_back(message_view(m));
+    }
+    return r;
+}
+
+Json put_messages(Fixture & f, const std::string & id, const std::vector<Json> & messages) {
+    return f.service->replace_messages(id, replace_request(messages, f.etag(id)), std::nullopt);
+}
+
+// the reply to what the session holds: a continuation without messages
+Json answer(Fixture & f, const std::string & id, int max_tokens = 8) { return f.cont(id, {}, f.etag(id), max_tokens); }
+
+std::function<void(Fixture &)> roomy(bool canonical = true) {
+    return [canonical](Fixture & x) {
+        x.engine_config.vram_bytes = size_t(64) << 30;
+        x.config.canonical_state = canonical;
+    };
+}
+
+}   // namespace
+
+KV_TEST(rewrite_drops_the_last_turn_and_goes_back_to_its_checkpoint) {
+    Fixture f(roomy());
+    const std::string id = f.put();
+    f.turn(id, "one");
+    const Json after_two = f.turn(id, "two");
+    const Json s2 = f.get(id);
+    const Json three = f.turn(id, "three");
+    const Json s3 = f.get(id);
+    // the round trip of every turn left the state of its start
+    KV_CHECK_EQ(s3.at("checkpoints").size(), size_t(2));
+    KV_CHECK_EQ(s3.at("checkpoints").back().at("kv_tokens"), s2.at("kv_tokens"));
+
+    // the conversation without its last turn
+    const Json back = put_messages(f, id, messages_of(s2));
+    KV_CHECK_EQ(back.at("etag"), s2.at("etag"));
+    KV_CHECK_EQ(back.at("messages"), s2.at("messages"));
+    KV_CHECK_EQ(back.at("n_tokens"), s2.at("n_tokens"));
+    KV_CHECK_EQ(back.at("kv_tokens"), s2.at("kv_tokens"));   // all of it from the checkpoint
+    KV_CHECK_EQ(back.at("tier"), Json("vram"));
+    KV_CHECK(back.at("last_stop_reason").is_null());
+    KV_CHECK_EQ(f.events(id).back(), std::string("rewritten:vram>vram"));
+    KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), s2.at("kv_tokens").get<size_t>()));
+    KV_CHECK(f.service->session_tokens(id).size() == s2.at("n_tokens").get<size_t>());
+    // the same turn again gives the same reply, from the cache
+    const Json again = f.turn(id, "three");
+    KV_CHECK_EQ(again.at("message"), three.at("message"));
+    KV_CHECK_EQ(again.at("etag"), three.at("etag"));
+    KV_CHECK_EQ(again.at("diagnostics").at("cached_tokens"), s2.at("kv_tokens"));
+    KV_CHECK_EQ(again.at("diagnostics").at("prefix_mismatch"), Json(false));
+    KV_CHECK_EQ(f.get(id).at("n_tokens"), s3.at("n_tokens"));
+
+    // a conversation that ends with another user message: stored as it is, answered by a continuation
+    // without messages, and the reply is the one of a session that got there turn by turn
+    std::vector<Json> other = messages_of(s2);
+    other.push_back(user("something else"));
+    const Json replaced = put_messages(f, id, other);
+    KV_CHECK_EQ(replaced.at("etag"), Json(etag_of(other)));
+    KV_CHECK_EQ(replaced.at("n_messages"), Json(5));
+    KV_CHECK_EQ(replaced.at("kv_tokens"), s2.at("kv_tokens"));
+    KV_CHECK(replaced.at("n_tokens").get<int>() > s2.at("n_tokens").get<int>());
+    const Json reply = answer(f, id);
+    KV_CHECK_EQ(reply.at("diagnostics").at("cached_tokens"), s2.at("kv_tokens"));
+    KV_CHECK_EQ(reply.at("diagnostics").at("prefix_mismatch"), Json(false));
+    const std::string fresh = f.put();
+    f.turn(fresh, "one");
+    f.turn(fresh, "two");
+    const Json expected = f.turn(fresh, "something else");
+    KV_CHECK_EQ(reply.at("message"), expected.at("message"));
+    KV_CHECK_EQ(reply.at("etag"), expected.at("etag"));
+    KV_CHECK(f.service->session_tokens(id) == f.service->session_tokens(fresh));
+
+    // nothing to answer: the conversation ends with a reply, or is empty
+    expect_error(409, "nothing_to_answer", [&] { answer(f, id); });
+    expect_error(409, "nothing_to_answer", [&] { answer(f, f.put()); });
+
+    // the same messages again change nothing
+    const Json before = f.get(id);
+    const Json same = put_messages(f, id, messages_of(before));
+    KV_CHECK_EQ(same.at("etag"), before.at("etag"));
+    KV_CHECK_EQ(same.at("kv_tokens"), before.at("kv_tokens"));
+    KV_CHECK_EQ(same.at("n_tokens"), before.at("n_tokens"));
+    KV_CHECK_EQ(same.at("last_stop_reason"), before.at("last_stop_reason"));
+
+    // no messages at all: an empty session
+    const Json emptied = put_messages(f, id, {});
+    KV_CHECK_EQ(emptied.at("etag"), Json(empty_etag()));
+    KV_CHECK_EQ(emptied.at("n_tokens"), Json(0));
+    KV_CHECK_EQ(emptied.at("kv_tokens"), Json(0));
+    KV_CHECK_EQ(emptied.at("checkpoints").size(), size_t(0));
+    KV_CHECK_EQ(f.turn(id, "one").at("message"), messages_of(s2).at(1));
+
+    // the record survives a restart
+    const Json kept = put_messages(f, id, {user("only this")});
+    f.restart();
+    const Json reloaded = f.get(id);
+    KV_CHECK_EQ(reloaded.at("etag"), kept.at("etag"));
+    KV_CHECK_EQ(reloaded.at("messages"), kept.at("messages"));
+    KV_CHECK_EQ(reloaded.at("n_tokens"), kept.at("n_tokens"));
+}
+
+KV_TEST(rewrite_keeps_what_the_token_streams_share) {
+    Fixture f(roomy());
+    const std::string system_text = "You are a careful assistant. " + std::string(200, 's');
+    const std::string id = f.put();
+    f.cont(id, {system_message(system_text), user("first question")}, empty_etag());
+    f.turn(id, "second question");
+    const Json s = f.get(id);
+    // the first prompt left a checkpoint after the system message
+    const size_t system_tokens = FakeEngine::tokenize("<|system|>\n" + system_text + "<|end|>\n").size();
+    KV_CHECK_EQ(s.at("checkpoints").at(0).at("kv_tokens"), Json(system_tokens));
+
+    // compaction: the system message stays, everything after it is replaced by a summary
+    const std::vector<Json> compacted = {system_message(system_text), user("Summary so far: two questions were asked.")};
+    const Json c = put_messages(f, id, compacted);
+    KV_CHECK_EQ(c.at("etag"), Json(etag_of(compacted)));
+    KV_CHECK_EQ(c.at("kv_tokens"), Json(system_tokens));
+    KV_CHECK_EQ(c.at("checkpoints").size(), size_t(1));
+    const Json reply = answer(f, id);
+    KV_CHECK_EQ(reply.at("diagnostics").at("cached_tokens"), Json(system_tokens));
+    KV_CHECK_EQ(reply.at("diagnostics").at("prefix_mismatch"), Json(false));
+    const std::string fresh = f.put();
+    KV_CHECK_EQ(f.cont(fresh, compacted, empty_etag()).at("message"), reply.at("message"));
+    KV_CHECK(f.service->session_tokens(id) == f.service->session_tokens(fresh));
+
+    // a system message that changes near its end: the tokens before the change are shared, and no
+    // checkpoint lies inside them, so nothing of the state is kept
+    std::vector<Json> edited = messages_of(f.get(id));
+    edited[0] = system_message(system_text + " Answer briefly.");
+    const Json e = put_messages(f, id, edited);
+    KV_CHECK_EQ(e.at("kv_tokens"), Json(0));
+    KV_CHECK_EQ(e.at("checkpoints").size(), size_t(0));
+    KV_CHECK(e.at("n_tokens").get<int>() > 200);
+    const Json next = f.turn(id, "third question");
+    KV_CHECK_EQ(next.at("diagnostics").at("cached_tokens"), Json(0));
+    KV_CHECK_EQ(next.at("diagnostics").at("prefix_mismatch"), Json(false));
+    KV_CHECK_EQ(next.at("usage").at("prompt_tokens").get<size_t>(), f.get(id).at("n_tokens").get<size_t>() - next.at("usage").at("generation_tokens").get<size_t>());
+
+    // with --checkpoint-interval the same change keeps the state up to the last checkpoint before it
+    Fixture g([](Fixture & x) {
+        x.engine_config.vram_bytes = size_t(64) << 30;
+        x.config.canonical_state = true;
+        x.config.checkpoint_interval = 50;
+        x.config.checkpoints_per_session = 16;
+    });
+    const std::string gid = g.put();
+    g.cont(gid, {system_message(system_text), user("first question")}, empty_etag());
+    std::vector<Json> g_edited = messages_of(g.get(gid));
+    g_edited[0] = system_message(system_text + " Answer briefly.");
+    const size_t shared = FakeEngine::tokenize("<|system|>\n" + system_text).size();
+    const Json ge = put_messages(g, gid, g_edited);
+    KV_CHECK_EQ(ge.at("kv_tokens"), Json(shared / 50 * 50));
+    const Json g_next = g.turn(gid, "second question");
+    KV_CHECK_EQ(g_next.at("diagnostics").at("cached_tokens"), Json(shared / 50 * 50));
+    const std::string g_fresh = g.put();
+    g.cont(g_fresh, g_edited, empty_etag(), 1);   // (its reply is not compared: only the tokens of the prompt)
+    const std::vector<Token> a = g.service->session_tokens(gid);
+    const std::vector<Token> b = g.service->session_tokens(g_fresh);
+    KV_CHECK(std::equal(b.begin(), b.begin() + std::ptrdiff_t(ge.at("n_tokens").get<size_t>()), a.begin()));
+}
+
+KV_TEST(rewrite_with_other_tools_and_its_refusals) {
+    Fixture f(roomy());
+    const std::string id = f.put(2048);
+    const auto with = [](const char * tools) {
+        return [tools](TurnRequest & r) { r.options.tools = Json::parse(tools); };
+    };
+    Fixture::wait(f.submit(id, {user("hello")}, 8, with(R"([{"name":"alpha"},{"name":"beta"}])")));
+    const Json s = f.get(id);
+    KV_CHECK(FakeEngine::detokenize(f.service->session_tokens(id)).find("tools: alpha beta") != std::string::npos);
+
+    // without options in the body the conversation is rendered with the tools of the session
+    const Json same = put_messages(f, id, messages_of(s));
+    KV_CHECK_EQ(same.at("kv_tokens"), s.at("kv_tokens"));
+    KV_CHECK_EQ(same.at("n_tokens"), s.at("n_tokens"));
+
+    // another tool list with the same messages: the session is kept, the tokens change from the list on
+    ReplaceMessagesRequest r = replace_request(messages_of(s), f.etag(id));
+    r.options = PromptOptions{};
+    r.options->tools = Json::parse(R"([{"name":"alpha"},{"name":"gamma"}])");
+    const Json changed = f.service->replace_messages(id, r, std::nullopt);
+    KV_CHECK_EQ(changed.at("etag"), s.at("etag"));
+    KV_CHECK_EQ(changed.at("kv_tokens"), Json(0));
+    KV_CHECK(FakeEngine::detokenize(f.service->session_tokens(id)).find("tools: alpha gamma") != std::string::npos);
+    const Json next = Fixture::wait(f.submit(id, {user("go on")}, 8, with(R"([{"name":"alpha"},{"name":"gamma"}])")));
+    KV_CHECK_EQ(next.at("diagnostics").at("prefix_mismatch"), Json(false));
+    KV_CHECK_EQ(next.at("diagnostics").at("cached_tokens"), Json(0));
+
+    // refusals change nothing
+    const Json before = f.get(id);
+    expect_error(412, "precondition_failed", [&] { f.service->replace_messages(id, replace_request({user("x")}, empty_etag()), std::nullopt); });
+    ReplaceMessagesRequest no_etag = replace_request({user("x")}, "");
+    no_etag.etag.reset();
+    expect_error(428, "precondition_required", [&] { f.service->replace_messages(id, no_etag, std::nullopt); });
+    const ApiError full = expect_error(409, "context_full", [&] { put_messages(f, id, {user(std::string(3000, 'x'))}); });
+    KV_CHECK(full.to_json().at("error").at("details").at(0).at("message").get<std::string>() == std::to_string(3000 + FakeEngine::tokenize("<|system|>\ntools: alpha gamma<|end|>\n<|user|>\n<|end|>\n").size() + 4));
+    expect_error(404, "session_not_found", [&] { put_messages(f, "00000000000000000000000000000000", {}); });
+    f.patch(id, Tier::memory);
+    expect_error(409, "not_resident", [&] { f.service->replace_messages(id, replace_request({user("x")}, text_of(before.at("etag"))), std::nullopt); });
+    f.patch(id, Tier::vram);
+    KV_CHECK_EQ(f.get(id).at("messages"), before.at("messages"));
+    KV_CHECK_EQ(f.get(id).at("etag"), before.at("etag"));
+
+    // a session that never had a context gets one here, or the refusal of a continuation
+    Fixture small([](Fixture & x) { x.engine_config.vram_bytes = size_t(600) << 20; });
+    const std::string first = small.put(2048);
+    KV_CHECK_EQ(put_messages(small, first, {user("stored, not answered")}).at("tier"), Json("vram"));
+    KV_CHECK_EQ(small.engine->live_contexts(), size_t(1));
+    const std::string second = small.put(2048);
+    expect_error(409, "vram_full", [&] { put_messages(small, second, {user("no room")}); });
+    KV_CHECK_EQ(small.get(second).at("n_messages"), Json(0));
+
+    // a turn in progress: session_busy
+    Fixture slow([](Fixture & x) {
+        x.engine_config.step_us = 300;
+        x.engine_config.vram_bytes = size_t(64) << 30;
+    });
+    const std::string busy = slow.put();
+    const TurnPtr running = slow.submit(busy, {user("long")}, 2000);
+    running->wait_started();
+    expect_error(409, "session_busy", [&] { slow.service->replace_messages(busy, replace_request({}, empty_etag()), std::nullopt); });
+    expect_error(409, "session_busy", [&] { slow.service->fork(busy, ForkRequest{empty_etag(), std::nullopt}, std::nullopt); });
+    slow.service->cancel_turns(busy);
+}
+
+KV_TEST(rewrite_without_checkpoints_processes_again) {
+    // plain contexts take no checkpoint at the start of a turn: only the one after the system message
+    Fixture f(roomy(false));
+    const std::string id = f.put();
+    f.turn(id, "one");
+    const Json s1 = f.get(id);
+    const Json two = f.turn(id, "two");
+    KV_CHECK_EQ(f.get(id).at("checkpoints").size(), size_t(0));
+    const Json back = put_messages(f, id, messages_of(s1));
+    KV_CHECK_EQ(back.at("kv_tokens"), Json(0));
+    KV_CHECK_EQ(back.at("n_tokens"), s1.at("n_tokens"));
+    const Json again = f.turn(id, "two");
+    KV_CHECK_EQ(again.at("message"), two.at("message"));
+    KV_CHECK_EQ(again.at("diagnostics").at("cached_tokens"), Json(0));
+    KV_CHECK_EQ(again.at("diagnostics").at("state_source"), Json("reused"));
+
+    // --checkpoints 0: none at all
+    Fixture g([](Fixture & x) {
+        x.engine_config.vram_bytes = size_t(64) << 30;
+        x.config.canonical_state = true;
+        x.config.checkpoints_per_session = 0;
+    });
+    const std::string gid = g.put();
+    g.cont(gid, {system_message("sys"), user("one")}, empty_etag());
+    g.turn(gid, "two");
+    KV_CHECK_EQ(g.get(gid).at("checkpoints").size(), size_t(0));
+
+    // the budget of all sessions: the oldest checkpoints go first
+    Fixture h([](Fixture & x) {
+        x.engine_config.vram_bytes = size_t(64) << 30;
+        x.config.canonical_state = true;
+        x.config.checkpoint_budget = 700;   // bytes: the fake states of these sessions are 100 to 400 bytes
+    });
+    const std::string a = h.put();
+    const std::string b = h.put();
+    for (int i = 0; i < 4; i++) {
+        h.turn(a, "question " + std::to_string(i));
+        h.turn(b, "question " + std::to_string(i));
+    }
+    const size_t bytes = h.service->stats().at("memory").at("checkpoints_bytes").get<size_t>();
+    KV_CHECK(bytes > 0 && bytes <= 700);
+    KV_CHECK(h.get(a).at("checkpoints").size() + h.get(b).at("checkpoints").size() < 6);
+}
+
+KV_TEST(fork_copies_the_messages_and_the_state) {
+    Fixture f(roomy());
+    const std::string parent = f.put();
+    f.turn(parent, "one");
+    f.turn(parent, "two");
+    const Json p = f.get(parent);
+    const Json child = f.service->fork(parent, ForkRequest{text_of(p.at("etag")), std::nullopt}, std::nullopt);
+    const std::string cid = text_of(child.at("id"));
+    KV_CHECK(cid != parent);
+    for (const char * key : {"etag", "messages", "n_tokens", "kv_tokens", "context_tokens", "tier", "last_stop_reason"}) {
+        KV_CHECK_EQ(child.at(key), p.at(key));
+    }
+    KV_CHECK_EQ(child.at("usage").at("requests"), Json(0));
+    KV_CHECK_EQ(child.at("checkpoints").size(), size_t(0));
+    KV_CHECK_EQ(f.events(cid), std::vector<std::string>({"forked:none>vram"}));
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(2));
+    // the parent is what it was
+    KV_CHECK_EQ(f.get(parent), p);
+    KV_CHECK(f.service->session_tokens(cid) == f.service->session_tokens(parent));
+
+    // a side request on the fork: cached, and the parent does not see it
+    const Json side = f.turn(cid, "summarize");
+    KV_CHECK_EQ(side.at("diagnostics").at("cached_tokens"), p.at("kv_tokens"));
+    KV_CHECK_EQ(side.at("diagnostics").at("prefix_mismatch"), Json(false));
+    KV_CHECK_EQ(f.get(parent), p);
+    f.del(cid);
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
+    // the parent goes on, and gives what the fork gave for the same message
+    const Json main_turn = f.turn(parent, "summarize");
+    KV_CHECK_EQ(main_turn.at("message"), side.at("message"));
+    KV_CHECK_EQ(main_turn.at("diagnostics").at("cached_tokens"), p.at("kv_tokens"));
+
+    // a fork with another capacity; a fork of an empty session
+    const Json wide = f.service->fork(parent, ForkRequest{f.etag(parent), 16384u}, std::nullopt);
+    KV_CHECK_EQ(wide.at("context_tokens"), Json(16384));
+    KV_CHECK_EQ(wide.at("kv_tokens"), f.get(parent).at("kv_tokens"));
+    const std::string blank = f.put();
+    const Json blank_fork = f.service->fork(blank, ForkRequest{empty_etag(), std::nullopt}, std::nullopt);
+    KV_CHECK_EQ(blank_fork.at("n_messages"), Json(0));
+    KV_CHECK_EQ(blank_fork.at("tier"), Json("vram"));
+
+    // the fork survives a restart as a session of its own
+    const std::string wid = text_of(wide.at("id"));
+    f.restart();
+    KV_CHECK_EQ(f.get(wid).at("messages"), f.get(parent).at("messages"));
+
+    // refusals
+    const std::string again = f.put();
+    f.turn(again, "one");
+    const Json before = f.get(again);
+    expect_error(412, "precondition_failed", [&] { f.service->fork(again, ForkRequest{empty_etag(), std::nullopt}, std::nullopt); });
+    expect_error(428, "precondition_required", [&] { f.service->fork(again, ForkRequest{}, std::nullopt); });
+    expect_error(404, "session_not_found", [&] { f.service->fork("00000000000000000000000000000000", ForkRequest{empty_etag(), std::nullopt}, std::nullopt); });
+    f.patch(again, Tier::memory);
+    expect_error(409, "not_resident", [&] { f.service->fork(again, ForkRequest{f.etag(again), std::nullopt}, std::nullopt); });
+    KV_CHECK_EQ(f.get(again).at("tier"), Json("memory"));
+
+    // no room for the second context: vram_full, and nothing was created
+    Fixture small([](Fixture & x) { x.engine_config.vram_bytes = size_t(600) << 20; });
+    const std::string only = small.put(2048);
+    small.turn(only, "one");
+    const size_t sessions = small.service->session_count();
+    expect_error(409, "vram_full", [&] { small.service->fork(only, ForkRequest{small.etag(only), std::nullopt}, std::nullopt); });
+    KV_CHECK_EQ(small.service->session_count(), sessions);
+    KV_CHECK_EQ(small.engine->live_contexts(), size_t(1));
+    KV_CHECK_EQ(small.turn(only, "two").at("diagnostics").at("prefix_mismatch"), Json(false));
 }

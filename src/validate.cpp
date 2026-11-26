@@ -220,6 +220,88 @@ PatchSessionRequest validate_patch_session(const Json & body, const Limits & lim
     return r;
 }
 
+// The members that change the prompt (tools, tool_choice, parallel_tool_calls, thinking.effort) and the
+// thinking budget of a turn. Returns true when the body has at least one of them.
+static bool read_options(const Json & body, const Limits & limits, Validator & v, PromptOptions & options, std::optional<int32_t> * budget_out) {
+    // tools: [{"name": string, "description": string (optional), "parameters": JSON schema object (optional)}]
+    if (const Json * f = field(body, "tools")) {
+        if (v.is_array(*f, "tools")) {
+            if (f->size() > kMaxTools) {
+                v.fail("tools", "range", "must contain at most " + std::to_string(kMaxTools) + " tools");
+            }
+            std::vector<std::string> names;
+            for (size_t k = 0; k < f->size() && k < kMaxTools; k++) {
+                const std::string path = "tools[" + std::to_string(k) + "]";
+                const Json & tool = (*f)[k];
+                if (!v.is_object(tool, path)) {
+                    continue;
+                }
+                v.reject_unknown(tool, {"name", "description", "parameters"}, path);
+                std::string text;
+                if (const Json * n = field(tool, "name")) {
+                    if (v.get_string(*n, path + ".name", text)) {
+                        if (text.empty()) {
+                            v.fail(path + ".name", "empty", "must not be empty");
+                        } else if (std::find(names.begin(), names.end(), text) != names.end()) {
+                            v.fail(path + ".name", "duplicate", "two tools have this name");
+                        }
+                        names.push_back(text);
+                    }
+                } else {
+                    v.fail(path + ".name", "required", "is required");
+                }
+                if (const Json * d = field(tool, "description")) {
+                    v.get_string(*d, path + ".description", text);
+                }
+                if (const Json * p = field(tool, "parameters")) {
+                    v.is_object(*p, path + ".parameters");
+                }
+            }
+            options.tools = *f;
+        }
+    }
+    if (const Json * f = field(body, "tool_choice")) {
+        if (v.get_string(*f, "tool_choice", options.tool_choice) && options.tool_choice != "auto" && options.tool_choice != "none" &&
+            options.tool_choice != "required") {
+            v.fail("tool_choice", "enum", "must be one of: auto, none, required");
+        }
+    }
+    if (const Json * f = field(body, "parallel_tool_calls")) {
+        if (f->is_boolean()) {
+            options.parallel_tool_calls = f->get<bool>();
+        } else {
+            v.fail("parallel_tool_calls", "type", "must be a boolean");
+        }
+    }
+    // thinking: {"effort": none|minimal|low|medium|high|max, "budget_tokens": integer}
+    if (const Json * f = field(body, "thinking")) {
+        if (v.is_object(*f, "thinking")) {
+            v.reject_unknown(*f, {"effort", "budget_tokens"}, "thinking");
+            if (const Json * e = field(*f, "effort")) {
+                static const char * const kEfforts[] = {"none", "minimal", "low", "medium", "high", "max"};
+                if (v.get_string(*e, "thinking.effort", options.effort) &&
+                    std::none_of(std::begin(kEfforts), std::end(kEfforts), [&](const char * known) { return options.effort == known; })) {
+                    v.fail("thinking.effort", "enum", "must be one of: none, minimal, low, medium, high, max");
+                }
+            }
+            if (const Json * b = field(*f, "budget_tokens")) {
+                int64_t budget = 0;
+                if (v.get_int(*b, "thinking.budget_tokens", 0, limits.max_tokens_limit, budget)) {
+                    if (budget_out) {
+                        *budget_out = int32_t(budget);
+                    } else {
+                        v.fail("thinking.budget_tokens", "not_applicable", "a budget belongs to a continuation: it is not part of the prompt");
+                    }
+                }
+            }
+        }
+    }
+    if (options.tools.empty() && (options.tool_choice == "required")) {
+        v.fail("tool_choice", "no_tools", "\"required\" needs at least one tool");
+    }
+    return field(body, "tools") || field(body, "tool_choice") || field(body, "parallel_tool_calls") || field(body, "thinking");
+}
+
 ContinuationRequest validate_continuation(const Json & body, const Limits & limits, Validator & v) {
     ContinuationRequest r;
     if (!v.is_object(body, "")) {
@@ -239,9 +321,6 @@ ContinuationRequest validate_continuation(const Json & body, const Limits & limi
     if (!m) {
         v.fail("messages", "required", "is required");
     } else if (v.is_array(*m, "messages")) {
-        if (m->empty()) {
-            v.fail("messages", "empty", "must contain at least one message");
-        }
         if (m->size() > limits.max_messages) {
             v.fail("messages", "range", "must contain at most " + std::to_string(limits.max_messages) + " messages");
         }
@@ -322,77 +401,60 @@ ContinuationRequest validate_continuation(const Json & body, const Limits & limi
         }
     }
 
-    // tools: [{"name": string, "description": string (optional), "parameters": JSON schema object (optional)}]
-    if (const Json * f = field(body, "tools")) {
-        if (v.is_array(*f, "tools")) {
-            if (f->size() > kMaxTools) {
-                v.fail("tools", "range", "must contain at most " + std::to_string(kMaxTools) + " tools");
-            }
-            std::vector<std::string> names;
-            for (size_t k = 0; k < f->size() && k < kMaxTools; k++) {
-                const std::string path = "tools[" + std::to_string(k) + "]";
-                const Json & tool = (*f)[k];
-                if (!v.is_object(tool, path)) {
-                    continue;
-                }
-                v.reject_unknown(tool, {"name", "description", "parameters"}, path);
-                std::string text;
-                if (const Json * n = field(tool, "name")) {
-                    if (v.get_string(*n, path + ".name", text)) {
-                        if (text.empty()) {
-                            v.fail(path + ".name", "empty", "must not be empty");
-                        } else if (std::find(names.begin(), names.end(), text) != names.end()) {
-                            v.fail(path + ".name", "duplicate", "two tools have this name");
-                        }
-                        names.push_back(text);
-                    }
-                } else {
-                    v.fail(path + ".name", "required", "is required");
-                }
-                if (const Json * d = field(tool, "description")) {
-                    v.get_string(*d, path + ".description", text);
-                }
-                if (const Json * p = field(tool, "parameters")) {
-                    v.is_object(*p, path + ".parameters");
-                }
-            }
-            r.options.tools = *f;
+    read_options(body, limits, v, r.options, &g.thinking_budget);
+    return r;
+}
+
+ReplaceMessagesRequest validate_replace_messages(const Json & body, const Limits & limits, Validator & v) {
+    ReplaceMessagesRequest r;
+    if (!v.is_object(body, "")) {
+        return r;
+    }
+    v.reject_unknown(body, {"etag", "messages", "tools", "tool_choice", "parallel_tool_calls", "thinking"}, "");
+    if (const Json * e = field(body, "etag")) {
+        std::string s;
+        if (v.get_string(*e, "etag", s)) {
+            r.etag = std::move(s);
         }
     }
-    if (const Json * f = field(body, "tool_choice")) {
-        if (v.get_string(*f, "tool_choice", r.options.tool_choice) && r.options.tool_choice != "auto" && r.options.tool_choice != "none" &&
-            r.options.tool_choice != "required") {
-            v.fail("tool_choice", "enum", "must be one of: auto, none, required");
+    const Json * m = field(body, "messages");
+    if (!m) {
+        v.fail("messages", "required", "is required");
+    } else if (v.is_array(*m, "messages")) {
+        if (m->size() > limits.max_messages) {
+            v.fail("messages", "range", "must contain at most " + std::to_string(limits.max_messages) + " messages");
         }
-    }
-    if (const Json * f = field(body, "parallel_tool_calls")) {
-        if (f->is_boolean()) {
-            r.options.parallel_tool_calls = f->get<bool>();
-        } else {
-            v.fail("parallel_tool_calls", "type", "must be a boolean");
-        }
-    }
-    // thinking: {"effort": none|minimal|low|medium|high|max, "budget_tokens": integer}
-    if (const Json * f = field(body, "thinking")) {
-        if (v.is_object(*f, "thinking")) {
-            v.reject_unknown(*f, {"effort", "budget_tokens"}, "thinking");
-            if (const Json * e = field(*f, "effort")) {
-                static const char * const kEfforts[] = {"none", "minimal", "low", "medium", "high", "max"};
-                if (v.get_string(*e, "thinking.effort", r.options.effort) &&
-                    std::none_of(std::begin(kEfforts), std::end(kEfforts), [&](const char * known) { return r.options.effort == known; })) {
-                    v.fail("thinking.effort", "enum", "must be one of: none, minimal, low, medium, high, max");
-                }
-            }
-            if (const Json * b = field(*f, "budget_tokens")) {
-                int64_t budget = 0;
-                if (v.get_int(*b, "thinking.budget_tokens", 0, limits.max_tokens_limit, budget)) {
-                    g.thinking_budget = int32_t(budget);
-                }
+        const size_t n = std::min(m->size(), limits.max_messages);
+        for (size_t i = 0; i < n; i++) {
+            if (auto msg = validate_message((*m)[i], "messages[" + std::to_string(i) + "]", v)) {
+                r.messages.push_back(std::move(*msg));
             }
         }
     }
-    if (r.options.tools.empty() && (r.options.tool_choice == "required")) {
-        v.fail("tool_choice", "no_tools", "\"required\" needs at least one tool");
+    PromptOptions options;
+    if (read_options(body, limits, v, options, nullptr)) {
+        r.options = std::move(options);
+    }
+    return r;
+}
+
+ForkRequest validate_fork(const Json & body, const Limits & limits, Validator & v) {
+    ForkRequest r;
+    if (!v.is_object(body, "")) {
+        return r;
+    }
+    v.reject_unknown(body, {"etag", "context_tokens"}, "");
+    if (const Json * e = field(body, "etag")) {
+        std::string s;
+        if (v.get_string(*e, "etag", s)) {
+            r.etag = std::move(s);
+        }
+    }
+    if (const Json * capacity = field(body, "context_tokens")) {
+        int64_t n = 0;
+        if (v.get_int(*capacity, "context_tokens", limits.min_context_tokens, limits.max_context_tokens, n)) {
+            r.context_tokens = uint32_t(n);
+        }
     }
     return r;
 }

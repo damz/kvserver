@@ -47,6 +47,8 @@ private:
 CreateSessionRequest validate_create_session(const Json & body, const Limits & limits, Validator & v);
 PatchSessionRequest validate_patch_session(const Json & body, const Limits & limits, Validator & v);
 ContinuationRequest validate_continuation(const Json & body, const Limits & limits, Validator & v);
+ReplaceMessagesRequest validate_replace_messages(const Json & body, const Limits & limits, Validator & v);
+ForkRequest validate_fork(const Json & body, const Limits & limits, Validator & v);
 
 bool is_session_id(const std::string & id);                           // 32 lowercase hexadecimal digits
 bool priority_from(const std::string & text, Priority & priority);    // low | normal | high

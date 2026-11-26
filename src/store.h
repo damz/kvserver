@@ -44,6 +44,16 @@ struct SessionData {
     std::optional<StateRef> state;   // set while a serialized state of the current tokens exists
     std::string engine;       // Engine::tag() that produced tokens and states
     std::string prompt_key;   // Engine::prompt_key() of the options that rendered the tokens; empty: they added nothing
+    // The options the tokens were rendered with: {"tools", "tool_choice", "parallel_tool_calls", "thinking_effort"}.
+    // Null in a record written before they were kept.
+    Json options;
+    // Where a prefix of the messages ends in the tokens: tokens[0, n_tokens) is the stream of the first
+    // n_messages messages, and the stream of a longer conversation with the same beginning can be built on it.
+    struct TurnEnd {
+        size_t n_messages = 0;
+        size_t n_tokens = 0;
+    };
+    std::vector<TurnEnd> turn_ends;   // ascending
     std::string last_stop_reason;   // how the last committed reply ended: stop | length | tool_calls | cancelled; empty: no reply yet
     std::vector<Json> history;   // the last transitions of the session's state: {at, event, from, to, kv_tokens, context_tokens, detail}
 

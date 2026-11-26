@@ -182,7 +182,6 @@ KV_TEST(validation_continuation_rejects) {
     const Case cases[] = {
         {R"([])", "", "type"},
         {R"({})", "messages", "required"},
-        {R"({"messages":[]})", "messages", "empty"},
         {R"({"messages":"x"})", "messages", "type"},
         {R"({"messages":{}})", "messages", "type"},
         {R"({"messages":[1]})", "messages[0]", "type"},

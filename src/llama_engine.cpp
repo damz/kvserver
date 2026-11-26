@@ -129,9 +129,9 @@ public:
     std::string tag() const override { return tag_; }
     uint32_t max_context_tokens() const override { return cfg_.batching ? cfg_.slot_context_tokens : cfg_.max_context_tokens; }
     uint32_t closing_headroom() const override { return 16; }
-    Prompt render_prompt(const std::vector<Message> & messages, const PromptOptions & options) override;
+    Prompt render_prompt(const std::vector<Message> & messages, const PromptOptions & options, bool generate) override;
     std::optional<Prompt> continue_prompt(const std::vector<Message> & messages, size_t last_reply, const std::vector<Token> & prefix,
-                                          const PromptOptions & options) override;
+                                          const PromptOptions & options, bool generate) override;
     std::string prompt_key(const PromptOptions & options) override;
     bool is_end(Token token) const override { return llama_vocab_is_eog(vocab_, token); }
     bool thinking_budget_supported() const override { return thinking_.known(); }
@@ -778,8 +778,8 @@ std::vector<Token> LlamaEngine::tokenize_parts(const std::vector<common_chat_pro
     return out;
 }
 
-Prompt LlamaEngine::render_prompt(const std::vector<Message> & messages, const PromptOptions & options) {
-    std::shared_ptr<const common_chat_session> session = apply(messages, options, true);
+Prompt LlamaEngine::render_prompt(const std::vector<Message> & messages, const PromptOptions & options, bool generate) {
+    std::shared_ptr<const common_chat_session> session = apply(messages, options, generate);
     std::vector<Token> tokens = tokenize_parts(session->prompt().parts, 0);
     return prompt_of(std::move(tokens), std::move(session));
 }
@@ -833,11 +833,11 @@ size_t count_request_parts(const std::vector<common_chat_prompt_part> & parts) {
 // closes its turn there (`<|end_message|><|content_model_end_sampling|>` for this model). The model may
 // have emitted the beginning of that closing text itself; only the rest is added.
 std::optional<Prompt> LlamaEngine::continue_prompt(const std::vector<Message> & messages, size_t last_reply, const std::vector<Token> & prefix,
-                                                   const PromptOptions & options) {
+                                                   const PromptOptions & options, bool generate) {
     if (last_reply >= messages.size()) {
         return std::nullopt;
     }
-    std::shared_ptr<const common_chat_session> session = apply(messages, options, true);
+    std::shared_ptr<const common_chat_session> session = apply(messages, options, generate);
     const std::vector<common_chat_prompt_part> & parts = session->prompt().parts;
     const std::vector<Message> through(messages.begin(), messages.begin() + std::ptrdiff_t(last_reply) + 1);
     const std::vector<common_chat_prompt_part> head = apply(through, options, false)->prompt().parts;

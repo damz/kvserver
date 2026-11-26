@@ -24,6 +24,26 @@ bool starts_with(const std::vector<Token> & longer, const std::vector<Token> & p
     return longer.size() >= prefix.size() && std::equal(prefix.begin(), prefix.end(), longer.begin());
 }
 
+}   // namespace
+
+Json options_json(const PromptOptions & options) {
+    return Json{{"tools", options.tools}, {"tool_choice", options.tool_choice}, {"parallel_tool_calls", options.parallel_tool_calls},
+                 {"thinking_effort", options.effort}};
+}
+
+PromptOptions options_from(const Json & stored) {
+    PromptOptions options;
+    if (stored.is_object()) {
+        options.tools = stored.value("tools", Json::array());
+        options.tool_choice = stored.value("tool_choice", std::string("auto"));
+        options.parallel_tool_calls = stored.value("parallel_tool_calls", true);
+        options.effort = stored.value("thinking_effort", std::string());
+    }
+    return options;
+}
+
+namespace {
+
 ApiError cancelled_error() { return ApiError(499, "cancelled", "the request was cancelled before it produced a reply; the session is unchanged"); }
 
 }   // namespace
@@ -157,22 +177,9 @@ Service::StartOutcome Service::start(Work & w) {
                        "this model's vocabulary does not have the markers of a thinking block as single tokens: thinking.budget_tokens cannot be enforced");
     }
     // Preconditions. Nothing has been changed before this point.
-    const bool in_body = r.etag.has_value();
-    const bool in_header = r.if_match.has_value();
-    if (!in_body && !in_header) {
-        precondition_required();
-    }
-    const bool body_ok = !in_body || *r.etag == s.data.etag;
-    const bool header_ok = !in_header || if_match_satisfied(*r.if_match, s.data.etag);
-    if (!body_ok || !header_ok) {
-        precondition_failed(in_body && in_header && !if_match_satisfied(*r.if_match, *r.etag));
-    }
-    const Tier tier = s.tier();
-    if (tier != Tier::vram) {
-        throw ApiError(409, "not_resident",
-                       std::string("the session's state is in tier \"") + name(tier) + "\", not in vram. A continuation never moves a state: " +
-                           "send PATCH {\"tier\": \"vram\"} first. Nothing was changed.",
-                       {Issue{"tier", name(tier), "the tier of the session"}});
+    check_precondition(s, r.etag, r.if_match);
+    if (s.tier() != Tier::vram) {
+        not_resident(s.tier());
     }
 
     std::vector<Message> all;
@@ -181,6 +188,13 @@ Service::StartOutcome Service::start(Work & w) {
     }
     const size_t stored_count = all.size();
     all.insert(all.end(), r.messages.begin(), r.messages.end());
+    // A request without messages asks for the reply to what the session holds (PUT messages stored a
+    // conversation that ends with a user message or a tool result).
+    if (r.messages.empty() && (all.empty() || all.back().role == Role::assistant)) {
+        throw ApiError(409, "nothing_to_answer",
+                       "the request has no messages, and the session's conversation " +
+                           std::string(all.empty() ? "is empty" : "ends with a reply of the assistant") + ". Nothing was changed.");
+    }
 
     // Rendering and capacity: pure functions of the engine and of the record.
     // The stored token stream is the authority for everything up to the last reply: it is what the context
@@ -191,7 +205,7 @@ Service::StartOutcome Service::start(Work & w) {
     const std::vector<Token> & stored_tokens = s.data.tokens;
     const std::string prompt_key = engine_.prompt_key(r.options);
     const bool same_tools = prompt_key == s.data.prompt_key;
-    if (!stored_tokens.empty() && same_tools && stored_count > 0 && all[stored_count - 1].role == Role::assistant) {
+    if (!stored_tokens.empty() && same_tools && stored_count > 0) {
         std::optional<Prompt> spliced = engine_.continue_prompt(all, stored_count - 1, stored_tokens, r.options);
         w.prompt = spliced ? std::move(*spliced) : engine_.render_prompt(all, r.options);
     } else {
@@ -232,12 +246,15 @@ Service::StartOutcome Service::start(Work & w) {
         // the tokens and the turn fails.
         w.source = StateSource::reused;
         if (had_context && cfg_.canonical_state && cfg_.state_moves && w.held_before > 0) {
-            std::vector<uint8_t> state = engine_.save_state(s.ctx);
+            const auto state = std::make_shared<const std::vector<uint8_t>>(engine_.save_state(s.ctx));
             std::string why;
-            if (engine_.state_matches(state, w.held_before, why) && engine_.reload_state(s.ctx, state, why) &&
+            if (engine_.state_matches(*state, w.held_before, why) && engine_.reload_state(s.ctx, *state, why) &&
                 engine_.context_holds(s.ctx, w.held_before)) {
-                w.pre_state = std::move(state);
+                w.pre_state = state;
                 w.source = StateSource::moved;
+                // the state of the end of the last turn: what a conversation that drops this turn goes back to
+                const std::unique_lock lk(s.mutex);
+                add_checkpoint(s, w.held_before, state);
             } else {
                 log_line("session " + s.data.id + ": its state did not survive the round trip in its own context (" + why +
                          "); the context is rebuilt from the tokens");
@@ -253,20 +270,47 @@ Service::StartOutcome Service::start(Work & w) {
         w.t_seat = ms_between(w.queued_at, Clock::now());
         // What the cache does not cover yet: the pending token, the end-of-turn marker, the new messages.
         // The rendered conversation must extend the stored tokens; otherwise everything is fed again.
-        w.cached = !stored_tokens.empty();
         if (stored_tokens.empty()) {
             w.next = 0;
         } else if (same_tools && starts_with(w.prompt.tokens, stored_tokens) && w.held_before < w.prompt.tokens.size()) {
             w.next = w.held_before;
         } else {
+            // The context holds tokens that the prompt does not begin with. A recurrent state cannot be
+            // cut back: the context goes back to the nearest checkpoint inside what the two streams
+            // share, or to nothing.
             w.prefix_mismatch = true;
-            log_line("session " + s.data.id + ": the rendered conversation does not extend the stored tokens" +
-                     (same_tools ? "" : " (the tools changed)") + "; everything is processed again");
-            w.cached = false;
+            w.common = size_t(std::mismatch(w.prompt.tokens.begin(), w.prompt.tokens.end(), stored_tokens.begin(), stored_tokens.end()).first -
+                              w.prompt.tokens.begin());
             w.source = StateSource::reprefilled;
             w.fed = true;
-            engine_.clear(s.ctx);
-            w.next = 0;
+            const std::unique_lock lk(s.mutex);
+            w.next = rewind_context(s, std::min(w.common, w.prompt.tokens.size() - 1));
+            log_line("session " + s.data.id + ": the rendered conversation does not extend the stored tokens" +
+                     (same_tools ? "" : " (the options of the prompt changed)") + ": " + std::to_string(w.common) +
+                     " tokens in common, " + std::to_string(w.next) + " kept from a checkpoint");
+        }
+        w.reused = w.next;
+        // Where the prompt gets a checkpoint while it is processed: after the system messages that open
+        // the conversation (what a compacted conversation keeps), and every --checkpoint-interval tokens.
+        if (cfg_.state_moves && cfg_.checkpoints_per_session > 0 && cfg_.checkpoint_budget > 0) {
+            size_t system_count = 0;
+            while (system_count < all.size() && all[system_count].role == Role::system) {
+                system_count++;
+            }
+            if (w.next == 0 && system_count > 0 && system_count < all.size()) {
+                const std::vector<Message> opening(all.begin(), all.begin() + std::ptrdiff_t(system_count));
+                const std::vector<Token> head = engine_.render_prompt(opening, r.options, false).tokens;
+                const size_t shared = size_t(std::mismatch(head.begin(), head.end(), w.prompt.tokens.begin(), w.prompt.tokens.end()).first - head.begin());
+                if (shared > 0) {
+                    w.marks.push_back(shared);
+                }
+            }
+            for (size_t at = cfg_.checkpoint_interval; cfg_.checkpoint_interval > 0 && at < w.prompt.tokens.size(); at += cfg_.checkpoint_interval) {
+                w.marks.push_back(at);
+            }
+            std::sort(w.marks.begin(), w.marks.end());
+            w.marks.erase(std::unique(w.marks.begin(), w.marks.end()), w.marks.end());
+            std::erase_if(w.marks, [&](size_t at) { return at <= w.next || at >= w.prompt.tokens.size(); });
         }
     } catch (...) {
         abandon(w);
@@ -280,7 +324,7 @@ Service::StartOutcome Service::start(Work & w) {
         w.turn->start_.session = s.data.id;
         w.turn->start_.state_source = name(w.source);
         w.turn->start_.prompt_tokens = w.prompt.tokens.size();
-        w.turn->start_.cached_tokens = w.cached ? w.held_before : 0;
+        w.turn->start_.cached_tokens = w.reused;
         w.turn->start_.context_tokens = s.data.context_tokens;
         w.turn->parser_ = w.prompt.parser;
         w.turn->started_ = true;
@@ -312,9 +356,9 @@ void Service::abandon(Work & w) {
             if (s.data.held == 0) {
                 engine_.clear(s.ctx);
                 restored = true;
-            } else if (!w.pre_state.empty()) {
+            } else if (w.pre_state) {
                 std::string why;
-                restored = engine_.reload_state(s.ctx, w.pre_state, why) && engine_.context_holds(s.ctx, s.data.held);
+                restored = engine_.reload_state(s.ctx, *w.pre_state, why) && engine_.context_holds(s.ctx, s.data.held);
             }
             if (!restored) {
                 discard_context(s);
@@ -404,7 +448,7 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
             w.sampler = 0;
         }
         const size_t prompt_tokens = w.prompt.tokens.size();
-        const size_t cached_tokens = w.cached ? w.held_before : 0;
+        const size_t cached_tokens = w.reused;
         const size_t reasoning_tokens = w.prompt.parser ? w.prompt.parser->reasoning_tokens(w.sampled) : 0;
         std::string etag;
         {
@@ -422,7 +466,16 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
             next_data.tokens = std::move(stream);
             next_data.held = held;
             next_data.prompt_key = w.prompt_key;
+            next_data.options = options_json(r.options);
             next_data.last_stop_reason = reason;
+            // what the old stream and the new one do not share is gone: its ends and its checkpoints
+            std::erase_if(next_data.turn_ends, [&](const SessionData::TurnEnd & end) { return end.n_tokens > w.common; });
+            next_data.turn_ends.push_back(SessionData::TurnEnd{next_data.messages.size(), next_data.tokens.size()});
+            forget_checkpoints_after(s, w.common);
+            for (Session::Checkpoint & c : w.fresh) {
+                add_checkpoint(s, c.held, std::move(c.state));
+            }
+            w.fresh.clear();
             next_data.usage.prompt_tokens += int64_t(prompt_tokens);
             next_data.usage.generation_tokens += int64_t(w.sampled.size());
             next_data.usage.cached_tokens += int64_t(cached_tokens);
@@ -627,7 +680,10 @@ bool Service::round() {
         const size_t count = engine_.batches() ? prompts.size() : 1;
         for (size_t i = 0; i < count; i++) {
             const WorkPtr & w = prompts[engine_.batches() ? i : first];
-            const size_t n = std::min<size_t>(chunk(), w->prompt.tokens.size() - w->next);
+            size_t n = std::min<size_t>(chunk(), w->prompt.tokens.size() - w->next);
+            if (!w->marks.empty() && w->marks.front() < w->next + n) {
+                n = w->marks.front() - w->next;   // the evaluation ends at the mark
+            }
             items.push_back(Item{w, Feed{w->s->ctx, w->prompt.tokens.data() + w->next, n, w->next + n == w->prompt.tokens.size()}});
         }
     }
@@ -668,6 +724,13 @@ bool Service::round() {
             try {
                 if (w.phase == Work::Phase::prefill) {
                     w.next += item.feed.n;
+                    if (!w.marks.empty() && w.marks.front() == w.next) {
+                        w.marks.erase(w.marks.begin());
+                        Session::Checkpoint c;
+                        c.held = w.next;
+                        c.state = std::make_shared<const std::vector<uint8_t>>(engine_.save_state(w.s->ctx));
+                        w.fresh.push_back(std::move(c));
+                    }
                 }
                 after_feed(w, item.feed.logits);
                 if (!w.end.empty()) {

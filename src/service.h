@@ -53,6 +53,12 @@ struct ServiceConfig {
     uint64_t memory_budget = 0;           // bytes of serialized states in RAM; beyond: 409 memory_full. 0: no limit
     uint64_t disk_budget = 0;             // bytes of state files; beyond: 409 disk_full. 0: no limit
     double shutdown_grace_s = 10.0;       // turns in flight get this long after a stop signal
+    // Checkpoints: serialized states of earlier points of a session's token stream, kept in host RAM so
+    // that a conversation whose end changes (PUT messages) continues from the nearest one instead of
+    // from nothing. A recurrent state cannot be cut back any other way.
+    size_t checkpoints_per_session = 3;                 // 0: none are kept
+    uint64_t checkpoint_budget = uint64_t(16) << 30;    // bytes of all checkpoints; the oldest go first
+    uint32_t checkpoint_interval = 0;                   // tokens between two checkpoints while a prompt is processed; 0: none of these
 };
 
 // What a turn is asked to do: new messages for one session, under an etag precondition.
@@ -117,6 +123,10 @@ private:
 
 using TurnPtr = std::shared_ptr<Turn>;
 
+// The options of a prompt as a session keeps them in its record, and back.
+Json options_json(const PromptOptions & options);
+PromptOptions options_from(const Json & stored);
+
 // Cuts `text` before the first stop string. Returns true when one was found.
 bool cut_at_stop(std::string & text, const std::vector<std::string> & stop);
 // How much of `text` may be shown while more text can follow: not the tail that could be the
@@ -148,6 +158,12 @@ public:
     // Cancels the turns of the session (the one that generates, and those that wait) and returns the
     // session once they have ended. 409 not_generating when the session has no turn.
     Json cancel_turns(const std::string & id);
+    // PUT /sessions/{id}/messages: the conversation is replaced, nothing is generated. The KV state is
+    // cut back to the nearest checkpoint inside the token prefix that the old and the new conversation
+    // share; what follows it is processed by the next continuation. 200, the session.
+    Json replace_messages(const std::string & id, const ReplaceMessagesRequest & request, const std::optional<std::vector<ETag>> & if_match);
+    // POST /sessions/{id}/fork: a new session with a copy of the messages and of the KV state, in vram. 201.
+    Json fork(const std::string & id, const ForkRequest & request, const std::optional<std::vector<ETag>> & if_match);
     Json patch_session(const std::string & id, const PatchSessionRequest & request);   // 200, the updated resource
     // `if_match` is the parsed If-Match header: nullopt when the header is absent, an empty list
     // when it is present and empty (which, per RFC 9110, never matches).
@@ -166,6 +182,13 @@ private:
         std::vector<uint8_t> blob;   // serialized state in host RAM: tier memory
         bool on_disk = false;        // state.bin corresponds to `data`: tier disk
         bool busy = false;           // a turn is running on it: not moved, not resized, not deleted
+        // A serialized state of the first `held` tokens of data.tokens. Lost at a restart.
+        struct Checkpoint {
+            size_t held = 0;
+            std::shared_ptr<const std::vector<uint8_t>> state;
+            uint64_t made = 0;       // order of creation, over all sessions
+        };
+        std::vector<Checkpoint> checkpoints;   // ascending by `held`
         Tier tier() const {
             if (ctx) return Tier::vram;
             // A session that was never fed anything has no state to hold and nothing to restore: it is
@@ -194,10 +217,13 @@ private:
         bool has_pending = false;
         bool stop_hit = false;
         std::string end;               // not empty: the turn is over, for this reason
-        std::vector<uint8_t> pre_state;   // the state the turn started from, when the turn serialized it
+        std::shared_ptr<const std::vector<uint8_t>> pre_state;   // the state the turn started from, when the turn serialized it
+        std::vector<size_t> marks;     // positions in prompt.tokens where a checkpoint is taken while the prompt is processed
+        std::vector<Session::Checkpoint> fresh;   // the checkpoints taken at the marks: they join the session when the turn commits
+        size_t reused = 0;             // tokens of the prompt that the context covered when the turn began to feed it
+        size_t common = SIZE_MAX;      // prefix_mismatch: how many tokens the prompt shares with the stored stream
         bool fed = false;              // the context no longer holds what the record says
         StateSource source = StateSource::reused;
-        bool cached = false;
         size_t held_before = 0;
         bool prefix_mismatch = false;
         double t_seat = 0, t_prefill = 0;
@@ -231,6 +257,16 @@ private:
                       const std::optional<StateRef> & record, std::string & why);
     std::string promote(Session & s);                       // PATCH vram; returns how the state got there
     void resize(Session & s, uint32_t context_tokens);      // PATCH context_tokens
+    void check_precondition(const Session & s, const std::optional<std::string> & etag, const std::optional<std::vector<ETag>> & if_match) const;
+    [[noreturn]] static void not_resident(Tier tier);
+
+    // Checkpoints, on the engine thread.
+    void add_checkpoint(Session & s, size_t held, std::shared_ptr<const std::vector<uint8_t>> state);
+    void forget_checkpoints_after(Session & s, size_t held);   // those of more than `held` tokens
+    uint64_t checkpoint_bytes() const;
+    // Loads into the session's context the largest checkpoint of at most `at_most` tokens, or empties
+    // the context. Returns the tokens the context holds afterwards. Does not touch the record.
+    size_t rewind_context(Session & s, size_t at_most);
 
     // The scheduler, on the engine thread.
     bool round();
@@ -255,6 +291,7 @@ private:
     std::atomic<bool> stopping_{false};
     std::chrono::steady_clock::time_point stop_at_;
     uint64_t rounds_ = 0;
+    uint64_t checkpoints_made_ = 0;
 
     struct Counters {
         uint64_t turns = 0, failed = 0, cancelled = 0;

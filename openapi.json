@@ -303,6 +303,101 @@
           }
         }
       }
+    },
+    "/sessions/{id}/messages": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/SessionId"
+        }
+      ],
+      "put": {
+        "operationId": "replaceMessages",
+        "summary": "Replace the conversation of a session, keeping the KV state of the common prefix",
+        "description": "The messages of the body become the conversation of the session. Nothing is generated.\n\nThe server renders the new conversation with the chat template (as far as the old and the new conversation have the same messages, it keeps the stored tokens, which for a reply are the ids the model sampled), and compares the token stream with the stored one. The KV state of the longest common token prefix is what can be kept. A state of this model cannot be cut back (its recurrent part has no rollback), so the context is loaded from the largest checkpoint inside that prefix (`checkpoints` of the session), or emptied when there is none. When the new stream begins with everything the context holds, the context is not touched.\n\nThe answer is the session: `etag` is the etag of the new messages, `n_tokens` the length of the new stream, `kv_tokens` the tokens the context holds now. The difference is processed by the next continuation (lazily, in chunks between the turns of other sessions), and shows there as `usage.prompt_tokens - usage.cached_tokens`.\n\nRules of a continuation apply: 428 / 412 on the etag, 409 `session_busy`, 409 `not_resident` (the session is not in `vram`), 409 `context_full` (the new conversation does not fit; the detail gives the tokens needed), 409 `vram_full` (a session that never had a context gets one here). A refusal changes nothing.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplaceMessagesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The session",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/sessions/{id}/fork": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/SessionId"
+        }
+      ],
+      "post": {
+        "operationId": "forkSession",
+        "summary": "A new session with a copy of the messages and of the KV state",
+        "description": "Creates a session that holds the messages, the tokens and the options of this one, with a context of its own in `vram` that holds a copy of the KV state (the state is serialized from the parent's context and loaded into the new one; the parent's context is only read). The fork has the same etag as the parent, its own id, an empty usage and no checkpoints. The parent is not changed. Use it for a side request (a summary of the conversation): run the turn on the fork, then delete the fork.\n\n428 / 412 on the etag, 409 `session_busy`, 409 `not_resident` (the parent is not in `vram`), 409 `vram_full` (no room for the second context), 409 `context_too_small` (`context_tokens` below what the conversation needs).",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ForkRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The session",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "/sessions/{id}"
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The etag in double quotes"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -620,7 +715,8 @@
           "state",
           "busy",
           "history",
-          "last_stop_reason"
+          "last_stop_reason",
+          "checkpoints"
         ],
         "properties": {
           "id": {
@@ -703,6 +799,29 @@
               null
             ],
             "description": "How the last reply of the session ended; null while the session has no reply. `cancelled`: the last message is a partial reply (the turn was cancelled by DELETE /sessions/{id}/continuation, by a closed connection, or by a shutdown)."
+          },
+          "checkpoints": {
+            "type": "array",
+            "description": "The serialized states of earlier points of the session's token stream that the server holds in host RAM, ascending. PUT messages goes back to the largest one inside the token prefix that the old and the new conversation share. Lost at a restart.",
+            "items": {
+              "type": "object",
+              "required": [
+                "kv_tokens",
+                "bytes"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "kv_tokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "The tokens the state covers"
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
           }
         },
         "additionalProperties": false
@@ -752,12 +871,12 @@
           },
           "messages": {
             "type": "array",
-            "minItems": 1,
-            "maxItems": 4096,
+            "minItems": 0,
+            "maxItems": 65536,
             "items": {
               "$ref": "#/components/schemas/Message"
             },
-            "description": "The messages to append"
+            "description": "The messages to append. May be empty when the session's conversation ends with a message that is not a reply (after PUT messages): the turn then answers what the session holds. Empty otherwise: 409 `nothing_to_answer`."
           },
           "max_tokens": {
             "type": "integer",
@@ -823,7 +942,7 @@
             "items": {
               "$ref": "#/components/schemas/Tool"
             },
-            "description": "Rendered with the model's chat template. Part of the prompt: a turn with other tools than the previous one processes the whole conversation again."
+            "description": "Rendered with the model's chat template. Part of the prompt: the session records a key of what the template renders for the options (`tools`, `thinking.effort`), and a turn whose options render differently processes the conversation again from the nearest checkpoint inside the common token prefix (for Inkling the tools are the first thing in the prompt, so that is the start). The order of the tools and the text of their descriptions and schemas count; the order of the members inside a tool, `tool_choice` and `parallel_tool_calls` do not."
           },
           "tool_choice": {
             "type": "string",
@@ -837,6 +956,31 @@
           "parallel_tool_calls": {
             "type": "boolean",
             "default": true
+          },
+          "thinking": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Control of the model's thinking. `effort` is part of the prompt (for Inkling: the system line `Thinking effort level: N` before the first message that is not a system message), so a turn with another effort than the session's tokens were rendered with processes the whole conversation again (`prefix_mismatch`). `budget_tokens` is not part of the prompt and may change from turn to turn at no cost.",
+            "properties": {
+              "effort": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "minimal",
+                  "low",
+                  "medium",
+                  "high",
+                  "max"
+                ],
+                "description": "The template's `reasoning_effort`. Not sent: the template's default, which is `high`. `none` renders effort 0: the model is told not to think; it is not prevented from thinking."
+              },
+              "budget_tokens": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 32768,
+                "description": "The most tokens the reply may spend inside thinking blocks (the markers of a block do not count). When they are spent, an open block is closed (the closing marker is the next token, whatever the model would have sampled) and the marker that opens a block cannot be sampled for the rest of the reply. 0: the reply has no thinking. They count against `max_tokens` like every generated token. Continuations only."
+              }
+            }
           }
         },
         "additionalProperties": false
@@ -1101,9 +1245,11 @@
               "shutdown",
               "startup",
               "engine_changed",
-              "state_lost"
+              "state_lost",
+              "rewritten",
+              "forked"
             ],
-            "description": "`moved`: PATCH tier. `resized`: PATCH context_tokens. `shutdown`: the write to disk of a graceful stop. `startup`: the tier found at the start differs from the recorded one (a crash, a damaged file). `state_lost`: the state could not be kept."
+            "description": "`moved`: PATCH tier. `resized`: PATCH context_tokens. `shutdown`: the write to disk of a graceful stop. `startup`: the tier found at the start differs from the recorded one (a crash, a damaged file). `state_lost`: the state could not be kept. `rewritten`: PUT messages replaced the conversation (the detail gives messages, tokens and kv_tokens before and after). `forked`: the session was created as a copy of another one."
           },
           "from": {
             "$ref": "#/components/schemas/Tier"
@@ -1173,7 +1319,7 @@
           },
           "limits": {
             "type": "object",
-            "description": "`max_active`, `max_queue`, `memory_budget_bytes`, `disk_budget_bytes`, `max_context_tokens`, `batching`, `canonical_state`"
+            "description": "`max_active`, `max_queue`, `memory_budget_bytes`, `disk_budget_bytes`, `max_context_tokens`, `batching`, `canonical_state` `checkpoint_budget_bytes`."
           },
           "state_source": {
             "type": "object",
@@ -1189,7 +1335,7 @@
           },
           "memory": {
             "type": "object",
-            "description": "`vram_contexts_bytes`, `vram_free_bytes`, `vram_total_bytes`, `ram_states_bytes`, `disk_states_bytes`"
+            "description": "`vram_contexts_bytes`, `vram_free_bytes`, `vram_total_bytes`, `ram_states_bytes`, `disk_states_bytes` `checkpoints_bytes`: host RAM held by the checkpoints of all sessions."
           },
           "states_lost": {
             "type": "integer",
@@ -1197,6 +1343,98 @@
           }
         },
         "additionalProperties": false
+      },
+      "ReplaceMessagesRequest": {
+        "type": "object",
+        "required": [
+          "messages"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "etag": {
+            "type": "string",
+            "description": "The session's current etag. Required unless If-Match is sent."
+          },
+          "messages": {
+            "type": "array",
+            "maxItems": 65536,
+            "items": {
+              "$ref": "#/components/schemas/Message"
+            },
+            "description": "The whole conversation, as the session holds it afterwards. May be empty."
+          },
+          "thinking": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "effort": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "minimal",
+                  "low",
+                  "medium",
+                  "high",
+                  "max"
+                ],
+                "description": "The template's `reasoning_effort`. Not sent: the template's default, which is `high`. `none` renders effort 0: the model is told not to think; it is not prevented from thinking."
+              }
+            }
+          },
+          "tools": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "$ref": "#/components/schemas/Tool"
+            },
+            "description": "Rendered with the model's chat template. Part of the prompt: the session records a key of what the template renders for the options (`tools`, `thinking.effort`), and a turn whose options render differently processes the conversation again from the nearest checkpoint inside the common token prefix (for Inkling the tools are the first thing in the prompt, so that is the start). The order of the tools and the text of their descriptions and schemas count; the order of the members inside a tool, `tool_choice` and `parallel_tool_calls` do not."
+          },
+          "tool_choice": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "none",
+              "required"
+            ],
+            "default": "auto"
+          },
+          "parallel_tool_calls": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "description": "Without `tools`, `tool_choice`, `parallel_tool_calls` and `thinking`, the conversation is rendered with the options of the session's last turn. With at least one of them, with the options of the body (a member that is not sent has its default).",
+        "example": {
+          "etag": "9fe332ad01ec093a9f5b383d8312eac750d03852b816f4519425e9006a10063f",
+          "messages": [
+            {
+              "role": "system",
+              "content": "You are a careful assistant."
+            },
+            {
+              "role": "user",
+              "content": "Summary of the conversation so far: ..."
+            }
+          ]
+        }
+      },
+      "ForkRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "etag": {
+            "type": "string",
+            "description": "The etag of the session that is forked. Required unless If-Match is sent."
+          },
+          "context_tokens": {
+            "type": "integer",
+            "minimum": 1024,
+            "description": "The capacity of the fork's context. Not sent: the capacity of the parent."
+          }
+        },
+        "example": {
+          "etag": "9fe332ad01ec093a9f5b383d8312eac750d03852b816f4519425e9006a10063f"
+        }
       }
     }
   }

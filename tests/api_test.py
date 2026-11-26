@@ -304,7 +304,8 @@ def scenario_openapi(c):
     matches(error, schemas["Error"], "error")
     matches(error["error"]["details"][0], schemas["ErrorDetail"], "error detail")
     # the routes and their documented status codes
-    check_eq(sorted(doc["paths"].keys()), ["/health", "/sessions", "/sessions/{id}", "/sessions/{id}/continuation", "/stats"], "the paths")
+    check_eq(sorted(doc["paths"].keys()), ["/health", "/sessions", "/sessions/{id}", "/sessions/{id}/continuation", "/sessions/{id}/fork", "/sessions/{id}/messages", "/stats"],
+             "the paths")
     matches(c.call("GET", "/stats").json, schemas["Stats"], "stats")
     check_eq(sorted(doc["paths"]["/sessions/{id}/continuation"]["post"]["responses"].keys()), ["200", "default"], "continuation responses")
 
@@ -393,7 +394,7 @@ def scenario_basic(c):
     check_eq({k: s[k] for k in ("tier", "n_messages", "n_tokens", "context_tokens", "messages", "state")},
              {"tier": "vram", "n_messages": 0, "n_tokens": 0, "context_tokens": 8192, "messages": [], "state": None}, "new session")
     check_eq(s["usage"], {"prompt_tokens": 0, "generation_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "requests": 0}, "usage")
-    check_eq(sorted(s.keys()), ["busy", "context_tokens", "created_at", "etag", "history", "id", "kv_tokens", "last_stop_reason", "messages",
+    check_eq(sorted(s.keys()), ["busy", "checkpoints", "context_tokens", "created_at", "etag", "history", "id", "kv_tokens", "last_stop_reason", "messages",
                                 "n_messages", "n_tokens", "state", "tier", "updated_at", "usage"], "session resource members")
     check_eq([(e["event"], e["from"], e["to"]) for e in s["history"]], [("created", "none", "vram")], "the history begins with the creation")
     check_eq(c.call("PUT", "/sessions").status, 201, "PUT without a body")
@@ -558,7 +559,6 @@ def scenario_bad_requests(c):
     # validation: the request is refused as a whole, with one detail per problem
     cases = [
         ({}, "messages", "required"),
-        ({"messages": []}, "messages", "empty"),
         ({"messages": "hello"}, "messages", "type"),
         ({"messages": [42]}, "messages[0]", "type"),
         ({"messages": [{"content": "x"}]}, "messages[0].role", "required"),
@@ -852,7 +852,7 @@ def scenario_tiers(c):
     check_eq(r.json["state"], {"bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}, "state matches state.bin")
     meta = json.load(open(c.server.file(sid, "meta.json")))
     check_eq(sorted(meta.keys()), ["context_tokens", "created_at", "engine", "etag", "hash_state", "held_tokens", "history", "id", "last_stop_reason",
-                                   "messages", "prompt_key", "state", "tier", "tokens", "updated_at", "usage", "version"], "meta.json members")
+                                   "messages", "options", "prompt_key", "state", "tier", "tokens", "turn_ends", "updated_at", "usage", "version"], "meta.json members")
     check_eq(meta["tier"], "disk", "meta.json tier")
     check_eq(meta["etag"], etag, "meta.json etag")
     check_eq(meta["messages"], record["messages"], "meta.json keeps the messages as received")
@@ -1259,6 +1259,8 @@ def scenario_cancel(c, canonical):
     after = c.get(sid).json
     check_eq((after["etag"], after["n_messages"], after["busy"]), (s["etag"], 8, False), "the record is untouched")
     if canonical:
+        check_eq(after["checkpoints"][-1]["kv_tokens"], s["kv_tokens"], "the state the turn serialized at its start stays as a checkpoint")
+        after["checkpoints"] = s["checkpoints"]
         check_eq(after, s, "the session is exactly as before: the state of the start of the turn was loaded back")
         check_eq(c.turn(sid, "short").json["diagnostics"]["cached_tokens"], s["kv_tokens"], "and the next turn is cached")
     else:
@@ -1335,6 +1337,119 @@ def scenario_concurrent_turns(c):
     st = wait_idle(c)
     check(st["throughput"]["evaluations"] > before, "evaluations are counted")
     check_eq(st["sessions"]["busy"], 0, "no session is busy afterwards")
+
+
+def scenario_rewrite(c):
+    print("PUT messages: the conversation is replaced, the state of the common prefix is kept")
+    def put(sid, messages, etag=None, **extra):
+        body = dict({"etag": c.get(sid).json["etag"] if etag is None else etag, "messages": messages}, **extra)
+        return c.call("PUT", "/sessions/%s/messages" % sid, body)
+    system = {"role": "system", "content": "You are a careful assistant. " + "s" * 200}
+    sid = c.put_session().json["id"]
+    c.cont(sid, [system, user("first question")], EMPTY_ETAG, 8)
+    s1 = c.get(sid).json
+    two = c.turn(sid, "second question")
+    s2 = c.get(sid).json
+    check_eq([k["kv_tokens"] for k in s2["checkpoints"]], [len(system["content"]) + 4, s1["kv_tokens"]],
+             "checkpoints: after the system message, and at the start of the second turn")
+
+    # the replay after a cancelled or unwanted turn: the conversation without its last turn
+    r = put(sid, s1["messages"])
+    check_eq(r.status, 200, "PUT messages: " + r.describe())
+    check_eq((r.json["etag"], r.header("ETag"), r.json["messages"]), (s1["etag"], ['"%s"' % s1["etag"]], s1["messages"]), "etag and messages of the shorter conversation")
+    check_eq((r.json["kv_tokens"], r.json["n_tokens"], r.json["tier"], r.json["last_stop_reason"]), (s1["kv_tokens"], s1["n_tokens"], "vram", None),
+             "the state is the checkpoint of that point: nothing is left to process")
+    check_eq(events(c, sid)[-1], "rewritten:vram>vram", "the history says so")
+    again = c.turn(sid, "second question")
+    check_eq((again.json["message"], again.json["etag"], again.json["diagnostics"]["cached_tokens"], again.json["diagnostics"]["prefix_mismatch"]),
+             (two.json["message"], two.json["etag"], s1["kv_tokens"], False), "the same turn again: the same reply, cached")
+
+    # the same, with the new user message in the stored conversation and a continuation without messages
+    r = put(sid, s1["messages"] + [user("another question")])
+    check_eq((r.status, r.json["n_messages"], r.json["kv_tokens"]), (200, 4, s1["kv_tokens"]), "a conversation that ends with a user message is stored")
+    check(r.json["n_tokens"] > r.json["kv_tokens"], "its last message is not processed yet: n_tokens is ahead of kv_tokens")
+    answered = c.cont(sid, [], r.json["etag"], 8)
+    fresh = c.put_session().json["id"]
+    c.cont(fresh, [system, user("first question")], EMPTY_ETAG, 8)
+    expected = c.turn(fresh, "another question")
+    check_eq((answered.status, answered.json["message"], answered.json["etag"]), (200, expected.json["message"], expected.json["etag"]),
+             "a continuation without messages answers it, as a session that got there turn by turn")
+    check_eq(answered.json["usage"]["cached_tokens"], s1["kv_tokens"], "what PUT left to process is in the usage of that turn")
+    is_error(c.cont(sid, [], answered.json["etag"], 8), 409, "nothing_to_answer")
+
+    # compaction: the system message survives
+    compacted = [system, user("Summary so far: two questions.")]
+    r = put(sid, compacted)
+    check_eq((r.status, r.json["etag"], r.json["kv_tokens"]), (200, etag_of(compacted), s2["checkpoints"][0]["kv_tokens"]), "compaction keeps the state of the system message")
+    reply = c.cont(sid, [], r.json["etag"], 8)
+    other = c.put_session().json["id"]
+    check_eq(reply.json["message"], c.cont(other, compacted, EMPTY_ETAG, 8).json["message"], "and the reply is the one of a new session with these messages")
+
+    # a system message changed near its end: no checkpoint inside the common prefix
+    edited = [dict(system, content=system["content"] + " Be brief.")] + c.get(sid).json["messages"][1:]
+    r = put(sid, edited)
+    check_eq((r.status, r.json["kv_tokens"], r.json["checkpoints"]), (200, 0, []), "a change inside the first message: nothing of the state is kept")
+    nxt = c.turn(sid, "next")
+    check_eq((nxt.json["usage"]["cached_tokens"], nxt.json["diagnostics"]["prefix_mismatch"]), (0, False), "the next turn processes the conversation, without a mismatch")
+
+    # another tool list with the same messages
+    msgs = c.get(sid).json["messages"]
+    r = put(sid, msgs, tools=[{"name": "alpha"}])
+    check_eq((r.status, r.json["etag"], r.json["kv_tokens"]), (200, etag_of(msgs), 0), "other tools, same messages: the session stays, the state does not (the tools open the prompt)")
+    t = c.cont(sid, [user("with the tool")], r.json["etag"], 8, tools=[{"name": "alpha"}])
+    check_eq((t.json["diagnostics"]["prefix_mismatch"], t.json["usage"]["cached_tokens"]), (False, 0), "a turn with those tools continues the stored tokens")
+    r = put(sid, c.get(sid).json["messages"])
+    check_eq(r.json["kv_tokens"], c.get(sid).json["kv_tokens"], "without options in the body the tools of the session are used: nothing changes")
+
+    # refusals
+    before = c.get(sid).json
+    is_error(put(sid, [user("x")], etag=EMPTY_ETAG), 412, "precondition_failed")
+    is_error(c.call("PUT", "/sessions/%s/messages" % sid, {"messages": []}), 428, "precondition_required")
+    r = c.call("PUT", "/sessions/%s/messages" % sid, {"messages": [user("x")]}, headers=[("If-Match", '"%s"' % before["etag"])])
+    check_eq((r.status, r.json["n_messages"]), (200, 1), "If-Match carries the precondition as well")
+    sid2 = c.put_session(1024).json["id"]
+    e = is_error(put(sid2, [user("y" * 3000)]), 409, "context_full")
+    check(int(e["details"][0]["message"]) > 3000, "context_full gives the tokens needed")
+    c.turn(sid2, "short")
+    c.patch(sid2, "memory")
+    is_error(put(sid2, []), 409, "not_resident")
+    for body, field, code in (({"etag": "x"}, "messages", "required"), ({"messages": {}}, "messages", "type"),
+                              ({"messages": [], "max_tokens": 5}, "max_tokens", "unknown_field"),
+                              ({"messages": [], "thinking": {"budget_tokens": 5}}, "thinking.budget_tokens", "not_applicable"),
+                              ({"messages": [{"role": "robot", "content": "x"}]}, "messages[0].role", "enum")):
+        e = is_error(c.call("PUT", "/sessions/%s/messages" % sid, body), 422, "validation_failed")
+        check((field, code) in [(d["field"], d["code"]) for d in e.get("details", [])], "422 detail %s/%s" % (field, code))
+    r = c.call("POST", "/sessions/%s/messages" % sid, {})
+    is_error(r, 405, "method_not_allowed")
+    check_eq(r.header("Allow"), ["PUT"], "Allow of the messages route")
+
+    print("fork: a second session with a copy of the state")
+    parent = c.put_session().json["id"]
+    c.cont(parent, [system, user("first question")], EMPTY_ETAG, 8)
+    c.turn(parent, "second question")
+    p = c.get(parent).json
+    r = c.call("POST", "/sessions/%s/fork" % parent, {"etag": p["etag"]})
+    check_eq(r.status, 201, "fork: " + r.describe())
+    child = r.json
+    check_eq((r.header("Location"), r.header("ETag")), (["/sessions/" + child["id"]], ['"%s"' % p["etag"]]), "Location and ETag of the fork")
+    check(child["id"] != parent, "the fork has an id of its own")
+    check_eq([child[k] for k in ("etag", "messages", "n_tokens", "kv_tokens", "context_tokens", "tier")],
+             [p[k] for k in ("etag", "messages", "n_tokens", "kv_tokens", "context_tokens", "tier")], "the same conversation and the same state")
+    check_eq((child["usage"]["requests"], child["checkpoints"], [e["event"] for e in child["history"]]), (0, [], ["forked"]), "its own usage, no checkpoints, its own history")
+    side = c.turn(child["id"], "summarize the conversation")
+    check_eq((side.status, side.json["usage"]["cached_tokens"]), (200, p["kv_tokens"]), "a side request on the fork is served from the copied state")
+    check_eq(c.get(parent).json, p, "the parent is untouched by the fork and by its turn")
+    check_eq(c.call("DELETE", "/sessions/" + child["id"]).status, 204, "the fork is deleted")
+    main = c.turn(parent, "summarize the conversation")
+    check_eq((main.json["message"], main.json["usage"]["cached_tokens"]), (side.json["message"], p["kv_tokens"]), "the parent goes on from its own state and gives the same reply")
+    r = c.call("POST", "/sessions/%s/fork" % parent, {"etag": c.get(parent).json["etag"], "context_tokens": 16384})
+    check_eq((r.status, r.json["context_tokens"]), (201, 16384), "a fork with another capacity")
+    is_error(c.call("POST", "/sessions/%s/fork" % parent, {"etag": EMPTY_ETAG}), 412, "precondition_failed")
+    is_error(c.call("POST", "/sessions/%s/fork" % parent), 428, "precondition_required")
+    is_error(c.call("POST", "/sessions/%s/fork" % sid2, {"etag": c.get(sid2).json["etag"]}), 409, "not_resident")
+    is_error(c.call("POST", "/sessions/%s/fork" % parent, {"etag": "x", "tier": "vram"}), 422, "validation_failed")
+    is_error(c.call("GET", "/sessions/%s/fork" % parent), 405, "method_not_allowed")
+    check(stats(c)["memory"]["checkpoints_bytes"] > 0, "GET /stats shows the RAM of the checkpoints")
 
 
 def scenario_queue(c):
@@ -1473,6 +1588,8 @@ def main():
     if wants("cancel"):
         scenario_cancel(start("cancel", "--fake-step-us", "2000", "--canonical-state", "on", *roomy), True)
         scenario_cancel(start("cancel-plain", "--fake-step-us", "2000", *roomy), False)
+    if wants("rewrite") or wants("fork"):
+        scenario_rewrite(start("rewrite", "--canonical-state", "on", *roomy))
     if wants("turns"):
         scenario_concurrent_turns(start("turns", "--fake-step-us", "1000", "--prefill-chunk", "32", *roomy))
     if wants("queue"):

@@ -43,6 +43,10 @@ Json SessionData::to_json() const {
         toks.push_back(t);
     }
     const auto hash_bytes = serialize_sha256_state(hash_state);
+    Json ends = Json::array();
+    for (const TurnEnd & end : turn_ends) {
+        ends.push_back(Json::array({end.n_messages, end.n_tokens}));
+    }
     return Json{{"version", kVersion},
                  {"id", id},
                  {"created_at", created_at},
@@ -58,6 +62,8 @@ Json SessionData::to_json() const {
                  {"state", state ? state->to_json() : Json(nullptr)},
                  {"engine", engine},
                  {"prompt_key", prompt_key},
+                 {"options", options},
+                 {"turn_ends", ends},
                  {"last_stop_reason", last_stop_reason},
                  {"history", history}};
 }
@@ -216,6 +222,24 @@ std::optional<SessionData> Store::read_meta(const std::string & id, std::string 
         // a record written before tools existed does not have it
         if (const Json * f = field(j, "prompt_key"); ok && f) {
             ok = v.get_string(*f, "prompt_key", d.prompt_key);
+        }
+        if (const Json * f = field(j, "options"); ok && f) {
+            d.options = *f;
+        }
+        if (const Json * f = field(j, "turn_ends"); ok && f) {
+            ok = v.is_array(*f, "turn_ends");
+            for (size_t i = 0; ok && i < f->size(); i++) {
+                const Json & end = (*f)[i];
+                const std::string path = "turn_ends[" + std::to_string(i) + "]";
+                int64_t n_messages = 0;
+                int64_t n_tokens = 0;
+                ok = v.is_array(end, path) && end.size() == 2 && v.get_int(end[0], path, 0, int64_t(d.messages.size()), n_messages) &&
+                     v.get_int(end[1], path, 0, int64_t(d.tokens.size()), n_tokens);
+                d.turn_ends.push_back(SessionData::TurnEnd{size_t(n_messages), size_t(n_tokens)});
+            }
+        } else if (ok && !d.tokens.empty()) {
+            // a record written before the ends were kept: the one end that is certain
+            d.turn_ends.push_back(SessionData::TurnEnd{d.messages.size(), d.tokens.size()});
         }
         if (const Json * f = field(j, "last_stop_reason"); ok && f) {
             ok = v.get_string(*f, "last_stop_reason", d.last_stop_reason);

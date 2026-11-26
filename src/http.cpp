@@ -21,6 +21,8 @@ constexpr char kJsonType[] = "application/json";
 constexpr char kCollection[] = R"(^/sessions$)";
 constexpr char kItem[] = R"(^/sessions/([^/]+)$)";
 constexpr char kContinuation[] = R"(^/sessions/([^/]+)/continuation$)";
+constexpr char kMessages[] = R"(^/sessions/([^/]+)/messages$)";
+constexpr char kFork[] = R"(^/sessions/([^/]+)/fork$)";
 
 constexpr char kStats[] = R"(^/stats$)";
 constexpr char kHealth[] = R"(^/health$)";
@@ -213,6 +215,25 @@ void delete_session(Service & service, const Request & req, Response & res) {
 void delete_continuation(Service & service, const Request & req, Response & res) {
     const Json session = service.cancel_turns(session_id(req));
     send_json(res, 200, session, member(session, "etag"));
+}
+
+void put_messages(Service & service, const Request & req, Response & res) {
+    const std::string id = session_id(req);
+    const std::optional<std::vector<ETag>> if_match = read_if_match(req);
+    const ReplaceMessagesRequest request = parse_request(
+        req, false, service.limits(), [](const Json & body, const Limits & limits, Validator & v) { return validate_replace_messages(body, limits, v); });
+    const Json session = service.replace_messages(id, request, if_match);
+    send_json(res, 200, session, member(session, "etag"));
+}
+
+void post_fork(Service & service, const Request & req, Response & res) {
+    const std::string id = session_id(req);
+    const std::optional<std::vector<ETag>> if_match = read_if_match(req);
+    const ForkRequest request =
+        parse_request(req, true, service.limits(), [](const Json & body, const Limits & limits, Validator & v) { return validate_fork(body, limits, v); });
+    const Json session = service.fork(id, request, if_match);
+    res.set_header("Location", "/sessions/" + member(session, "id"));
+    send_json(res, 201, session, member(session, "etag"));
 }
 
 void patch_session(Service & service, const Request & req, Response & res) {
@@ -557,6 +578,19 @@ HttpServer::HttpServer(Service & service, const HttpConfig & config) : impl_(std
     svr.Patch(kItem, guarded(service, patch_session));
     svr.Post(kContinuation, guarded(service, post_continuation));
     svr.Delete(kContinuation, guarded(service, delete_continuation));
+    svr.Put(kMessages, guarded(service, put_messages));
+    svr.Post(kFork, guarded(service, post_fork));
+    for (const char * route : {kMessages, kFork}) {
+        const char * allow = route == kMessages ? "PUT" : "POST";
+        svr.Get(route, method_not_allowed(allow));
+        svr.Delete(route, method_not_allowed(allow));
+        svr.Patch(route, method_not_allowed(allow));
+        if (route == kMessages) {
+            svr.Post(route, method_not_allowed(allow));
+        } else {
+            svr.Put(route, method_not_allowed(allow));
+        }
+    }
     svr.Get(kStats, guarded(service, get_stats));
     svr.Get(kHealth, guarded(service, get_health));
     svr.Post(kStats, method_not_allowed("GET"));

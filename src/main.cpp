@@ -62,6 +62,9 @@ struct Options {
     bool kv_unified = false;
     int vram_reserve_mib = 512;
     int max_body_mib = 64;
+    int checkpoints = 3;
+    int64_t checkpoint_budget_mib = 16384;
+    int checkpoint_interval = 0;
     bool fused_visit = true;
     std::optional<bool> canonical_given;
 };
@@ -83,6 +86,10 @@ void usage(std::ostream & out) {
            "  --ubatch N                 micro-batch of the model, 8..2048 (default 64): small = far less VRAM per\n"
            "                             context and more sessions, large = faster prompt processing\n"
            "  --max-active N             turns that are evaluated at once, 1..64 (default 4); the others wait\n"
+           "  --checkpoints N            states of earlier points of a session kept in RAM, per session (default 3; 0: none):\n"
+           "                             PUT messages goes back to the nearest one instead of processing everything again\n"
+           "  --checkpoint-budget-mb N   RAM for the checkpoints of all sessions (default 16384); the oldest are dropped first\n"
+           "  --checkpoint-interval N    also take a checkpoint every N tokens while a prompt is processed (default 0: no)\n"
            "  --max-body-mb N            largest request body (default 64); beyond: 413 payload_too_large\n"
            "  --max-queue N              turns that may wait (default 64); beyond: 429 queue_full\n"
            "  --queue-timeout S          a turn that waited this long fails with 503 overloaded (default 120)\n"
@@ -182,6 +189,12 @@ Options parse_options(int argc, char ** argv) {
             o.batching = parse_switch(value(), arg);
         } else if (arg == "--slots") {
             o.slots = int(parse_int(value(), arg, 1, 64));
+        } else if (arg == "--checkpoints") {
+            o.checkpoints = int(parse_int(value(), arg, 0, 64));
+        } else if (arg == "--checkpoint-budget-mb") {
+            o.checkpoint_budget_mib = parse_int(value(), arg, 0, int64_t(1) << 30);
+        } else if (arg == "--checkpoint-interval") {
+            o.checkpoint_interval = int(parse_int(value(), arg, 0, 1 << 20));
         } else if (arg == "--max-body-mb") {
             o.max_body_mib = int(parse_int(value(), arg, 1, 4096));
         } else if (arg == "--fused-visit") {
@@ -279,6 +292,9 @@ int run(const Options & o) {
     cfg.memory_budget = uint64_t(o.memory_budget_mib) << 20;
     cfg.disk_budget = uint64_t(o.disk_budget_mib) << 20;
     cfg.shutdown_grace_s = double(o.shutdown_grace_s);
+    cfg.checkpoints_per_session = size_t(o.checkpoints);
+    cfg.checkpoint_budget = uint64_t(o.checkpoint_budget_mib) << 20;
+    cfg.checkpoint_interval = uint32_t(o.checkpoint_interval);
     Service service(*engine, store, cfg);
     service.open();
 

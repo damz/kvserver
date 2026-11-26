@@ -291,14 +291,14 @@ Prompt FakeEngine::prompt_of(std::vector<Token> tokens, const std::vector<Messag
     return prompt;
 }
 
-Prompt FakeEngine::render_prompt(const std::vector<Message> & messages, const PromptOptions & options) {
+Prompt FakeEngine::render_prompt(const std::vector<Message> & messages, const PromptOptions & options, bool generate) {
     const bool garble = garble_;
     garble_ = false;
-    return prompt_of(tokenize(options_header(options) + render(messages, true, garble)), messages, options);
+    return prompt_of(tokenize(options_header(options) + render(messages, generate, garble)), messages, options);
 }
 
 std::optional<Prompt> FakeEngine::continue_prompt(const std::vector<Message> & messages, size_t last_reply, const std::vector<Token> & prefix,
-                                                  const PromptOptions & options) {
+                                                  const PromptOptions & options, bool generate) {
     if (lose_reply_) {
         lose_reply_ = false;
         return std::nullopt;
@@ -306,8 +306,16 @@ std::optional<Prompt> FakeEngine::continue_prompt(const std::vector<Message> & m
     if (last_reply >= messages.size()) {
         return std::nullopt;
     }
-    // what the layout renders after a finished assistant message: its end marker, the later messages, the prompt
-    std::string tail = std::string(kMarkers[4]) + "\n";
+    // what the layout renders after a finished message: its end marker (what the prefix does not end with
+    // already), the later messages, the prompt
+    std::vector<Token> out = prefix;
+    const std::vector<Token> closing = tokenize(std::string(kMarkers[4]) + "\n");
+    size_t emitted = std::min(out.size(), closing.size());
+    while (emitted > 0 && !std::equal(closing.begin(), closing.begin() + std::ptrdiff_t(emitted), out.end() - std::ptrdiff_t(emitted))) {
+        emitted--;
+    }
+    out.insert(out.end(), closing.begin() + std::ptrdiff_t(emitted), closing.end());
+    std::string tail;
     for (size_t i = last_reply + 1; i < messages.size(); i++) {
         tail += marker(messages[i].role);
         tail += "\n";
@@ -315,9 +323,10 @@ std::optional<Prompt> FakeEngine::continue_prompt(const std::vector<Message> & m
         tail += kMarkers[4];
         tail += "\n";
     }
-    tail += kMarkers[2];
-    tail += "\n";
-    std::vector<Token> out = prefix;
+    if (generate) {
+        tail += kMarkers[2];
+        tail += "\n";
+    }
     const std::vector<Token> tail_tokens = tokenize(tail);
     out.insert(out.end(), tail_tokens.begin(), tail_tokens.end());
     return prompt_of(std::move(out), messages, options);

@@ -98,6 +98,19 @@ struct ContinuationRequest {
     bool stream = false;   // the reply as server-sent events
 };
 
+// PUT /sessions/{id}/messages: the whole conversation, replaced. Without options: the ones the session has.
+struct ReplaceMessagesRequest {
+    std::optional<std::string> etag;
+    std::vector<Message> messages;
+    std::optional<PromptOptions> options;
+};
+
+// POST /sessions/{id}/fork
+struct ForkRequest {
+    std::optional<std::string> etag;
+    std::optional<uint32_t> context_tokens;   // not set: the capacity of the parent
+};
+
 struct Issue {
     std::string field;    // path into the request, e.g. "messages[2].content[0].type"
     std::string code;

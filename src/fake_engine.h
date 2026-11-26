@@ -35,9 +35,9 @@ public:
     std::string tag() const override;
     uint32_t max_context_tokens() const override;
     uint32_t closing_headroom() const override;
-    Prompt render_prompt(const std::vector<Message> & messages, const PromptOptions & options) override;
+    Prompt render_prompt(const std::vector<Message> & messages, const PromptOptions & options, bool generate) override;
     std::optional<Prompt> continue_prompt(const std::vector<Message> & messages, size_t last_reply, const std::vector<Token> & prefix,
-                                          const PromptOptions & options) override;
+                                          const PromptOptions & options, bool generate) override;
     std::string prompt_key(const PromptOptions & options) override;
     bool is_end(Token token) const override;
     bool thinking_budget_supported() const override { return true; }

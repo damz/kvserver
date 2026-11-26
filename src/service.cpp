@@ -53,6 +53,7 @@ void Service::open() {
             s->data.held = 0;
             s->data.state.reset();
             s->data.prompt_key.clear();
+            s->data.turn_ends.clear();
         }
         const fs::path state_file = store_.session_dir(id) / "state.bin";
         if (s->data.state) {
@@ -189,6 +190,10 @@ Json Service::resource(const Session & s) const {
     for (const Json & entry : s.data.history) {
         history.push_back(entry);
     }
+    Json checkpoints = Json::array();
+    for (const Session::Checkpoint & c : s.checkpoints) {
+        checkpoints.push_back(Json{{"kv_tokens", c.held}, {"bytes", c.state->size()}});
+    }
     return Json{{"id", s.data.id},
                  {"etag", s.data.etag},
                  {"tier", name(s.tier())},
@@ -203,6 +208,7 @@ Json Service::resource(const Session & s) const {
                  {"state", s.data.state ? s.data.state->to_json() : Json(nullptr)},
                  {"busy", s.busy},
                  {"last_stop_reason", s.data.last_stop_reason.empty() ? Json(nullptr) : Json(s.data.last_stop_reason)},
+                 {"checkpoints", checkpoints},
                  {"history", history}};
 }
 
@@ -647,7 +653,8 @@ Json Service::stats() {
             {"turns", Json{{"active", active_.size()}, {"queued", waiting_.size()}, {"completed", c.turns}, {"failed", c.failed},
                             {"cancelled", c.cancelled}, {"queue_rejections", c.queue_rejections}, {"queue_timeouts", c.queue_timeouts}}},
             {"limits", Json{{"max_active", cfg_.max_active}, {"max_queue", cfg_.max_queue}, {"memory_budget_bytes", cfg_.memory_budget},
-                             {"disk_budget_bytes", cfg_.disk_budget}, {"max_context_tokens", cfg_.limits.max_context_tokens},
+                             {"disk_budget_bytes", cfg_.disk_budget}, {"checkpoint_budget_bytes", cfg_.checkpoint_budget},
+                             {"max_context_tokens", cfg_.limits.max_context_tokens},
                              {"batching", engine_.batches()}, {"canonical_state", cfg_.canonical_state}}},
             {"state_source", Json{{"reused", c.reused}, {"moved", c.moved}, {"reprefilled", c.reprefilled}}},
             {"tokens", Json{{"prompt", c.prompt_tokens}, {"cached", c.cached_tokens}, {"prefilled", c.prefill_tokens},
@@ -658,7 +665,8 @@ Json Service::stats() {
                                  {"decode_tokens_per_second_engine", rate(double(c.completion_tokens), c.decode_wall_s)},
                                  {"evaluations", c.evaluations}}},
             {"memory", Json{{"vram_contexts_bytes", vram}, {"vram_free_bytes", pic.available}, {"vram_total_bytes", pic.total},
-                             {"ram_states_bytes", ram_bytes()}, {"disk_states_bytes", disk_bytes()}}},
+                             {"ram_states_bytes", ram_bytes()}, {"disk_states_bytes", disk_bytes()},
+                             {"checkpoints_bytes", checkpoint_bytes()}}},
             {"states_lost", c.states_lost}};
     });
 }
