@@ -27,17 +27,42 @@ bool starts_with(const std::vector<Token> & longer, const std::vector<Token> & p
 //
 // A live context and a restored one do not compute exactly the same above the sliding window: the
 // live one keeps masked cells of the window that a saved state does not contain, and the attention
-// kernel sums a different number of rows. With --canonical-state on a session that is already live is
-// treated like a parked one on every turn: its state is copied into a fresh context, so a turn never
-// depends on where the state was before.
+// kernel sums a different number of rows. With --canonical-state on (the default) a session that is
+// already live is parked in memory at the start of every turn and promoted again like any parked
+// session: every turn then continues from a restored state, so no reply depends on where its state
+// was before. Parking first needs one context, not two, and no digest: the state goes straight from
+// the context to the new one.
 StateSource Service::seat(Session & s, uint32_t capacity, std::vector<std::string> & evicted, bool & grown, bool & grow_by_copy) {
     const size_t n = s.data.held;   // what a restored state has to hold
-    const ContextId old = s.ctx;
-    const bool canonical = cfg_.canonical_state && cfg_.state_moves && old != 0 && n > 0;
-    if (old && !canonical && engine_.context_capacity(old) >= capacity) {
+    ContextId old = s.ctx;
+    if (old && cfg_.canonical_state && cfg_.state_moves && n > 0) {
+        grown = engine_.context_capacity(old) < capacity;
+        s.blob = engine_.save_state(old);
+        s.data.state.reset();
+        discard_context(s);
+        old = 0;
+        try {
+            return seat_parked(s, capacity, evicted, grown, grow_by_copy);
+        } catch (...) {
+            // the turn did not happen: the session stays parked in memory with an honest record
+            if (!s.blob.empty() && !s.data.state) {
+                s.data.state = describe_state(s.blob);
+            }
+            persist(s);
+            throw;
+        }
+    }
+    if (old && engine_.context_capacity(old) >= capacity) {
         return StateSource::reused;
     }
     grown = old != 0 && engine_.context_capacity(old) < capacity;
+    return seat_parked(s, capacity, evicted, grown, grow_by_copy);
+}
+
+// The session has no live context (`s.ctx` is 0) or needs a larger one.
+StateSource Service::seat_parked(Session & s, uint32_t capacity, std::vector<std::string> & evicted, bool & grown, bool & grow_by_copy) {
+    const size_t n = s.data.held;
+    const ContextId old = s.ctx;
 
     // A new context that receives a copy of the state of the old one: growth, or the canonical round
     // trip. Without room for both contexts the state is rebuilt in the new context instead.
@@ -77,11 +102,13 @@ StateSource Service::seat(Session & s, uint32_t capacity, std::vector<std::strin
     const bool parked = !s.blob.empty() || s.on_disk;
     if (!old && cfg_.state_moves && parked && n > 0) {
         std::string why;
-        const std::vector<uint8_t> state = s.on_disk ? store_.read_state(s.data.id) : s.blob;
+        // the copy in RAM is the freshest one (canonical parking leaves no copy on disk anyway)
+        const std::vector<uint8_t> state = !s.blob.empty() ? s.blob : store_.read_state(s.data.id);
         restored = restore_into(s.ctx, state, n, s.data.state, why);
         if (restored) {
             s.blob.clear();   // a copy on disk is kept until the tokens change
             s.blob.shrink_to_fit();
+            grow_by_copy = grown;
         } else {
             log_line("session " + s.data.id + ": the parked state does not validate (" + why + "); the tokens are prefetched again");
             drop_copies(s);

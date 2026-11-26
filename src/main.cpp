@@ -37,7 +37,7 @@ struct Options {
     int port = 8080;
     bool state_moves = true;
     EvictPolicy evict = EvictPolicy::lru;
-    bool canonical_state = false;
+    bool canonical_state = true;
     uint32_t max_context_tokens = 65536;
     int threads = 16;
     int ubatch = 64;
@@ -58,8 +58,10 @@ void usage(std::ostream & out) {
            "  --host H  --port N         listen address (default 127.0.0.1:8080)\n"
            "  --state-moves on|off       off: never trust a moved state, always prefill again (default on)\n"
            "  --evict lru|never          never: fail with 409 vram_full instead of demoting sessions (default lru)\n"
-           "  --canonical-state on|off    on: every turn continues from a restored state, so the reply does not\n"
-           "                             depend on where the state was parked (default off; one state copy per turn)\n"
+           "  --canonical-state on|off    on (default): every turn continues from a restored state, so the reply\n"
+           "                             does not depend on where the state was parked; one state copy per turn.\n"
+           "                             off: a live session keeps its context; above 1024 tokens a session that\n"
+           "                             was parked in memory or on disk then continues slightly differently\n"
            "  --max-context-tokens N     a session never grows beyond this (default 65536)\n"
            "  --threads N                CPU threads of the model, 1..16 (default 16)\n"
            "  --ubatch N                 micro-batch of the model, 8..2048 (default 64): small = far less VRAM per\n"

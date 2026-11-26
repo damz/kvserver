@@ -9,6 +9,8 @@
 #   tests/run-gpu.sh diag2     the A/B test again: with the question of stage (b) of the first full run, at micro-batch 16,
 #                              with --canonical-state on (both questions); one real turn for the channel parsing;
 #                              prompt processing at micro-batch 16; then the full main stage
+#   tests/run-gpu.sh final     the full main stage with the default settings (--canonical-state on), and the
+#                              A/B test once more with them (the per-turn cost of the state copy is in the timings)
 #   tests/run-gpu.sh diag      the A/B test of the after-move differences (tests/gpu_test.py, stage ab):
 #                              a never-moved session against one moved through memory and one through disk,
 #                              below the sliding window first, then at micro-batches 64 / 256 / 512, then
@@ -66,10 +68,15 @@ case "$STAGE" in
     KV_CHANNELS_TOKENS=512 KV_SERVER_FLAGS="--debug-feed on" run kv-channels python3 tests/gpu_test.py channels
     run kv-main python3 tests/gpu_test.py main
     ;;
+  final)
+    H="--debug-feed on --debug-verify-state on"
+    KV_AB_CHARS=6000 KV_AB_TAG=canon-default KV_SERVER_FLAGS="$H" run kv-ab-canon-default python3 tests/gpu_test.py ab
+    run kv-main python3 tests/gpu_test.py main
+    ;;
   all)
     run kv-smoke python3 tests/gpu_test.py smoke
     run kv-main  python3 tests/gpu_test.py main
     run kv-sweep python3 tests/gpu_test.py sweep
     ;;
-  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|all]" >&2; exit 2 ;;
+  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|final|all]" >&2; exit 2 ;;
 esac

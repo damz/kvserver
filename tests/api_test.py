@@ -392,6 +392,64 @@ def scenario_channels(c):
           "openapi: the reply has reasoning_content")
 
 
+def scenario_canonical(c, plain, moves_off):
+    """The default: every turn continues from a restored state. The record is the one of a server with
+    plain contexts (`plain`); what differs is that no turn depends on where the session's state was before."""
+    print("canonical state (the default): every turn continues from a restored state")
+    sid = c.put_session().json["id"]
+    other = plain.put_session().json["id"]
+    first = user("What is two plus two?", tag=1)
+    r = c.cont(sid, [first], EMPTY_ETAG, 40)
+    check_eq(r.status, 200, "the first turn")
+    check_eq(r.json["diagnostics"]["state_source"], "reused", "a new session has no state to restore")
+    etag = r.json["etag"]
+    held = c.get(sid).json["kv_tokens"]
+    history = [first, r.json["message"]]
+    plain.cont(other, [first], EMPTY_ETAG, 40)
+    # turn 2: the session is live in vram, and still its state is restored before the turn
+    second = user("Times ten?")
+    r2 = c.cont(sid, [second], etag, 40)
+    check_eq(r2.status, 200, "the second turn")
+    d = r2.json["diagnostics"]
+    check_eq(d["state_source"], "moved", "the state was restored for this turn")
+    check_eq((d["grown"], d["grow_by_copy"], d["prefix_mismatch"]), (False, False, False), "nothing else happened")
+    check_eq(d["cached_tokens"], held, "everything the context held after the first turn was restored and cached")
+    history += [second, r2.json["message"]]
+    etag = r2.json["etag"]
+    r3 = c.cont(sid, [user("Minus one?")], etag, 40)
+    check_eq(r3.status, 200, "the third turn")
+    check_eq(r3.json["diagnostics"]["state_source"], "moved", "... and for this one")
+    history += [user("Minus one?"), r3.json["message"]]
+    check_eq(c.get(sid).json["messages"], history, "the messages are stored as always")
+    check_eq(c.get(sid).json["etag"], etag_of(history), "and the etag is the one of the messages")
+    check_eq(c.get(sid).json["tier"], "vram", "the session is live")
+    check_eq(c.get(sid).json["state"], None, "with no parked copy")
+    # the same conversation on a server with plain contexts gives the same record
+    plain.cont(other, [second], plain.get(other).json["etag"], 40)
+    plain.cont(other, [user("Minus one?")], plain.get(other).json["etag"], 40)
+    check_eq(c.get(sid).json["messages"], plain.get(other).json["messages"], "same messages as with plain contexts")
+    check_eq(c.get(sid).json["etag"], plain.get(other).json["etag"], "same etag as with plain contexts")
+    # parking by hand still works, and the next turn restores twice over (harmless)
+    check_eq(c.patch(sid, "memory").json["tier"], "memory", "parked by hand")
+    r5 = c.cont(sid, [user("Plus five?")], c.get(sid).json["etag"], 40)
+    check_eq(r5.status, 200, "a turn after parking")
+    check_eq(r5.json["diagnostics"]["state_source"], "moved", "from the parked state")
+    check_eq(c.get(sid).json["tier"], "vram", "live again")
+    # growth: the state goes through memory into the larger context
+    growing = c.put_session(1024).json["id"]
+    c.cont(growing, [user("Hello.")], EMPTY_ETAG, 16)
+    big = c.cont(growing, [user("x" * 900)], c.get(growing).json["etag"], 256)
+    check_eq(big.status, 200, "a request that needs more context")
+    check_eq((big.json["context_tokens"], big.json["diagnostics"]["grown"], big.json["diagnostics"]["grow_by_copy"],
+              big.json["diagnostics"]["state_source"]), (2048, True, True, "moved"), "grown, with the state restored into the larger context")
+    # with moves off there is nothing to restore and the option has no effect
+    off = moves_off
+    sid6 = off.put_session().json["id"]
+    off.cont(sid6, [user("one")], EMPTY_ETAG, 8)
+    r6 = off.cont(sid6, [user("two")], off.get(sid6).json["etag"], 8)
+    check_eq(r6.json["diagnostics"]["state_source"], "reused", "with --state-moves off a live session keeps its context")
+
+
 def scenario_single_instance():
     """Two servers on one data directory would corrupt each other's records; the port must be exclusive too."""
     print("single instance: a second server is refused")
@@ -915,7 +973,9 @@ def main():
 
     def start(name, *flags):
         index[0] += 1
-        s = Server(name, PORT + index[0], *flags).start()
+        # the scenarios written for plain contexts: a session in vram keeps its context
+        extra = [] if any("canonical-state" in f for f in flags) else ["--canonical-state", "off"]
+        s = Server(name, PORT + index[0], *extra, *flags).start()
         servers.append(s)
         return ServerClient(s)
 
@@ -967,6 +1027,9 @@ def main():
         scenario_single_instance()
     if wants("channels"):
         scenario_channels(start("channels", "--fake-channels", "on"))
+    if wants("canonical"):
+        scenario_canonical(start("canonical", "--canonical-state", "on"), start("canonical-plain", "--canonical-state", "off"),
+                           start("canonical-movesoff", "--state-moves", "off"))
     if wants("restart"):
         scenario_restart(start("restart"))
     if wants("never"):

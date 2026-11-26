@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# run.sh -- everything that needs no model and no GPU: the unit tests in both configurations and the
-# end-to-end HTTP API test against the fake engine.
+# run.sh -- everything that needs no GPU: the unit tests in both configurations, the offline test of the
+# model backend (the vocabulary of the model only, no weights) and the end-to-end HTTP API test against
+# the fake engine.
 #
 #   tests/run.sh            unit tests (release and ASan/UBSan) and the API test (ASan/UBSan server)
-#   tests/run.sh unit       unit tests only, both configurations
+#   tests/run.sh unit       unit tests only, both configurations, and the offline test
 #   tests/run.sh api        the API test only
 #   tests/run.sh build      build both configurations, run nothing
 #
@@ -29,6 +30,8 @@ case "$WHAT" in
     ./bin/kv-unit-tests
     echo "== unit tests, ASan + UBSan"
     ./bin-asan/kv-unit-tests
+    echo "== model backend on the vocabulary alone (no weights, no GPU)"
+    CUDA_VISIBLE_DEVICES="" ./bin/kv-offline-tests
     ;;
   api)
     echo "== HTTP API test against bin-asan/kv-server (fake engine)"
@@ -40,6 +43,8 @@ case "$WHAT" in
     ./bin/kv-unit-tests | tail -1
     echo "== unit tests, ASan + UBSan"
     ./bin-asan/kv-unit-tests | tail -1
+    echo "== model backend on the vocabulary alone (no weights, no GPU)"
+    CUDA_VISIBLE_DEVICES="" ./bin/kv-offline-tests | grep -v "^ok"
     echo "== HTTP API test against bin-asan/kv-server (fake engine)"
     KV_SERVER_BIN=bin-asan/kv-server python3 tests/api_test.py | tail -3
     ;;

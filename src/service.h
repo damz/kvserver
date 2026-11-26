@@ -31,10 +31,10 @@ enum class EvictPolicy { lru, never };
 struct ServiceConfig {
     bool state_moves = true;              // --state-moves on|off
     EvictPolicy evict = EvictPolicy::lru; // --evict lru|never
-    // --canonical-state on: every turn continues from a restored state, so what a turn computes does not
-    // depend on where the state was before (a live context and a restored one differ slightly in the
-    // numerics above the sliding window). Costs one state copy per turn.
-    bool canonical_state = false;
+    // --canonical-state (on by default): every turn continues from a restored state, so what a turn
+    // computes does not depend on where the state was before (a live context and a restored one differ
+    // in the numerics above the sliding window). Costs one state copy per turn.
+    bool canonical_state = true;
     Limits limits;
 };
 
@@ -108,6 +108,8 @@ private:
     ContextId make_room_and_create(uint32_t n_ctx, const Session * keep, std::vector<std::string> & evicted);
     void free_with_room(Session & s, uint32_t n_ctx, std::vector<std::string> & evicted);
     StateSource seat(Session & s, uint32_t capacity, std::vector<std::string> & evicted, bool & grown, bool & grow_by_copy);
+    // The session has no live context, or needs a larger one: create one, and restore a parked state into it.
+    StateSource seat_parked(Session & s, uint32_t capacity, std::vector<std::string> & evicted, bool & grown, bool & grow_by_copy);
 
     Engine & engine_;
     Store & store_;

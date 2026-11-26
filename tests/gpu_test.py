@@ -62,6 +62,15 @@ def long_text():
 SERVER_FLAGS = os.environ.get("KV_SERVER_FLAGS", "").split()   # the configuration under test
 
 
+def plain_contexts():
+    """True when the server runs with --canonical-state off: a session that stays in vram then keeps its
+    context and reports "reused". With the default every turn continues from a restored state: "moved"."""
+    return "--canonical-state" in SERVER_FLAGS and SERVER_FLAGS[SERVER_FLAGS.index("--canonical-state") + 1] == "off"
+
+
+LIVE = "reused" if plain_contexts() else "moved"   # what a turn of a session that is in vram reports
+
+
 def log_mark(server):
     return os.path.getsize(server.log)
 
@@ -120,7 +129,7 @@ def turn(c, sid, message, max_tokens, label):
     })
     T.check_eq(after["tier"], "vram", label + ": the session is in vram after the turn")
     T.check(0 <= after["kv_tokens"] <= after["n_tokens"], label + ": the state covers the token stream (the pending token excepted)")
-    return r.json["message"]["content"]
+    return r.json["message"]   # the whole reply: the answer and, when the model wrote any, its thinking
 
 
 def compare_logits(a, b, label):
@@ -148,6 +157,12 @@ def compare_logits(a, b, label):
 # ---- the A/B test: three sessions with identical messages -----------------------------------------------------------
 EVAL = re.compile(r"eval ctx=(\d+) n_ctx=(\d+) pos_max_before=(-?\d+) state_bytes=(\d+) new_tokens=(\d+): (.*)")
 RESTORE = re.compile(r"restore ctx=(\d+): set (\d+) bytes, read back: (.*); the sequence now holds (\d+) tokens")
+
+
+def said(message):
+    """The answer and the thinking as one text: a reply cut off in its thinking has an empty answer, so
+    comparing answers alone would not show whether two sampled streams diverged."""
+    return message["content"] + ("\n" + message["reasoning_content"] if message.get("reasoning_content") else "")
 
 
 def first_difference(a, b):
@@ -210,14 +225,14 @@ def stage_ab(c, server, chars, tag, turn1_tokens=32, turn2_tokens=64):
             T.check(same, "ab %s: what is evaluated in turn 2 of %s is identical to A's (tokens, positions, position count, n_ctx, state size)" % (tag, name))
             res = compare_logits(call_of["ab-%s-A2" % tag], call_of["ab-%s-%s2" % (tag, name)], "ab %s: turn 2, A against %s" % (tag, name))
             if res:
-                k = first_difference(t2[name], t2["A"])
-                res["text_identical"] = t2[name] == t2["A"]
+                k = first_difference(said(t2[name]), said(t2["A"]))
+                res["text_identical"] = t2[name] == t2["A"]   # answer and thinking, exactly
                 res["first_difference_char"] = k if not res["text_identical"] else None
                 res["generated"] = records[-3 + i]["generated"]
                 result[name] = {"logits": res, "state_source": records[-3 + i]["state_source"]}
                 print("    %s against A: state_source %s, first-token logits max |d| %.4g mean %.4g argmax same %s; reply %s" %
                       (name, records[-3 + i]["state_source"], res["max_abs"], res["mean_abs"], res["argmax_same"],
-                       "IDENTICAL" if res["text_identical"] else "DIFFERENT from character %d of %d" % (k, len(t2["A"]))))
+                       "IDENTICAL" if res["text_identical"] else "DIFFERENT from character %d of %d" % (k, len(said(t2["A"])))))
     ab.append(result)
     return result
 
@@ -256,7 +271,7 @@ def stage_channels(c, tag):
     T.check_eq(r2.status, 200, "the next turn succeeds: " + r2.describe())
     if r2.status == 200:
         d = r2.json["diagnostics"]
-        T.check_eq(d["state_source"], "reused", "the state of the first turn is reused")
+        T.check_eq(d["state_source"], LIVE, "the state of the first turn is what the second turn continues from")
         T.check_eq(d["prefix_mismatch"], False, "the reply was found in the rendering of the conversation")
         T.check_eq(r2.json["etag"], T.etag_of([question, message, second, r2.json["message"]]), "the etag covers the reply with its thinking")
         row["second"] = {"diagnostics": d, "message": r2.json["message"], "stop_reason": d["stop_reason"]}
@@ -299,11 +314,11 @@ def stage_a(c):
     texts = [turn(c, sid, m, 32, "a%d" % (i + 1)) for i, m in enumerate(messages)]
     history = []
     for m, text in zip(messages, texts):
-        history += [m, {"role": "assistant", "content": text}]
+        history += [m, text]   # the reply exactly as the server stored it
     T.check_eq(c.get(sid).json["etag"], T.etag_of(history), "(a) the etag equals the Python etag of the conversation")
     for i in range(4):
         rec = records[len(records) - 4 + i]
-        T.check_eq(rec["state_source"], "reused", "(a) turn %d reused the state" % (i + 1))
+        T.check_eq(rec["state_source"], "reused" if i == 0 else LIVE, "(a) turn %d: %s" % (i + 1, "a new session has no state to restore" if i == 0 else "the state of the turn before"))
         T.check_eq(rec["cached_tokens"], rec["kv_tokens_before"], "(a) turn %d: everything the context held was cached" % (i + 1))
     return {"sid": sid, "messages": messages, "texts": texts, "history": history}
 
@@ -331,7 +346,7 @@ def stage_b(c, ref):
     patch(c, sid, "memory", "b: vram -> memory, again")
     patch(c, sid, "vram", "b: memory -> vram through PATCH")
     texts.append(turn(c, sid, messages[3], 32, "b4"))
-    T.check_eq(records[-1]["state_source"], "reused", "(b) turn 4 reused the state loaded by PATCH")
+    T.check_eq(records[-1]["state_source"], LIVE, "(b) turn 4 continued from the state loaded by PATCH")
     for i in range(4):
         T.check_eq(texts[i], ref["texts"][i], "(b) the text of turn %d is identical to (a)" % (i + 1))
     T.check_eq(c.get(sid).json["etag"], T.etag_of(ref["history"]), "(b) same conversation, same etag")
@@ -424,7 +439,7 @@ def stage_e(c):
                     "kv_tokens_before": None, "kv_tokens_after": after["kv_tokens"], "n_tokens": after["n_tokens"],
                     "tier_before": "vram", "tier_after": after["tier"]})
     turn(c, sid, T.user("Thanks."), 16, "e3")
-    T.check_eq(records[-1]["state_source"], "reused", "(e) the grown context is reused")
+    T.check_eq(records[-1]["state_source"], LIVE, "(e) the grown context is what the next turn continues from")
     T.check_eq(records[-1]["context_tokens"], 4096, "(e) still 4096")
 
 
@@ -436,13 +451,13 @@ def stage_f(c):
     n = c.get(sid).json["kv_tokens"]
     T.check(n > BIG // 6, "(f) the session holds a long context (%d tokens)" % n)
     turn(c, sid, T.user("In one word: what is the passage about?"), 16, "f2")
-    T.check_eq(records[-1]["state_source"], "reused", "(f) the second turn reused the state")
+    T.check_eq(records[-1]["state_source"], LIVE, "(f) the second turn continued from the state")
     T.check_eq(records[-1]["cached_tokens"], n, "(f) everything was cached")
     patch(c, sid, "memory", "f: vram -> memory")
     patch(c, sid, "disk", "f: memory -> disk")
     patch(c, sid, "vram", "f: disk -> vram")
     turn(c, sid, T.user("And in two words?"), 16, "f3")
-    T.check_eq(records[-1]["state_source"], "reused", "(f) the state loaded by PATCH is reused")
+    T.check_eq(records[-1]["state_source"], LIVE, "(f) the state loaded by PATCH is what the next turn continues from")
     patch(c, sid, "disk", "f: vram -> disk")
     patch(c, sid, "memory", "f: disk -> memory")
     patch(c, sid, "vram", "f: memory -> vram")
@@ -502,9 +517,9 @@ def main():
         print("smoke: load the model, one turn")
         c, server = start("smoke", "--ubatch", ubatch)
         sid = c.put_session(8192).json["id"]
-        text = turn(c, sid, T.user("Complete this sentence in five words: The capital of France is"), 12, "smoke")
-        print("    reply: %r" % text)
-        T.check(text and len(text) > 0, "the reply is not empty")
+        reply = turn(c, sid, T.user("Complete this sentence in five words: The capital of France is"), 12, "smoke")
+        print("    reply: %r" % said(reply))
+        T.check(said(reply).strip() != "", "the reply is not empty")
         T.check_eq(server.stop(), 0, "exit code after SIGTERM")
         log = open(server.log, encoding="utf-8", errors="replace").read()
         out["smoke_log"] = [line for line in log.splitlines() if "state layout" in line or "context 1:" in line or "loaded in" in line]

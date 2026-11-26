@@ -23,7 +23,7 @@ QUESTION = re.compile(r"^    second turn: (.*)$")
 AGAINST = re.compile(r"^    ([BC]) against A: state_source (\S+), first-token logits max \|d\| (\S+) mean (\S+) argmax same (\S+); "
                      r"reply (IDENTICAL|DIFFERENT from character (\d+) of (\d+))")
 POSITIONS = re.compile(r"A turn 2: n_ctx (\d+), position count (\d+), state (\d+) bytes, (\d+) new tokens")
-ORDER = ["short-64", "long-64", "long-256", "long-512", "movesoff", "oldq-64", "long-16", "canon-64", "canon-oldq"]
+ORDER = ["short-64", "long-64", "long-256", "long-512", "movesoff", "oldq-64", "long-16", "canon-64", "canon-oldq", "canon-default"]
 
 
 def question_name(text):
@@ -34,11 +34,13 @@ def question_name(text):
     return text[:48]
 
 
-def config(flags):
+def config(flags, tag):
     micro_batch = re.search(r"--ubatch (\d+)", flags)
     parts = ["micro-batch " + (micro_batch.group(1) if micro_batch else "64")]
     parts += [name for flag, name in (("--state-moves off", "`--state-moves off`"), ("--canonical-state on", "`--canonical-state on`"))
               if flag in flags]
+    if tag.startswith("canon") and "`--canonical-state on`" not in parts:
+        parts.append("`--canonical-state on` (the default)")   # a run with the default settings
     return ", ".join(parts)
 
 
@@ -72,7 +74,7 @@ print("|---|---:|---|---|---:|---|---:|---|")
 for r in rows:
     b, c = r["B"], r["C"]
     print("| %s | %d tokens | %s | %s | %s / %s | %s | %s / %s | %s |" % (
-        r["tag"], r.get("tokens", 0), config(r["flags"]), question_name(r["question"]), b["max"], b["mean"], reply(b),
+        r["tag"], r.get("tokens", 0), config(r["flags"], r["tag"]), question_name(r["question"]), b["max"], b["mean"], reply(b),
         c["max"], c["mean"], reply(c)))
 print()
 for r in rows:
