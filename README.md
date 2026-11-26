@@ -84,7 +84,7 @@ messages` and in a fork), data and logs under `/mnt/nvme/optimize/kv-server-data
 | `--max-context-tokens N` | `65536` | the upper bound of `context_tokens` |
 | `--memory-budget-mb N`, `--disk-budget-mb N` | `0` (no limit) | beyond: `PATCH memory` answers 409 `memory_full`, `PATCH disk` 409 `disk_full` |
 | `--shutdown-grace S` | `10` | turns in flight get this long after `SIGINT` / `SIGTERM` |
-| `--ubatch N` | `64` | micro-batch of the model: 64 = little VRAM per context, 512 = faster prompt processing (trade-off below) |
+| `--ubatch N` | `64` | micro-batch of the model: 64 = little VRAM per context, 512 = faster prompt processing (trade-off below); the ceiling: a large context gets a smaller one ("Long contexts") |
 | `--threads N` | `16` | CPU threads of the model, at most 16 |
 | `--fake-vram-mib N`, `--fake-corrupt-states`, `--fake-channels`, `--fake-step-us N` | | fake engine test hooks: emulated VRAM; saved states fail validation; half of every reply is thinking; every evaluation takes this long |
 | `--debug-feed`, `--debug-verify-state`, `--debug-logits DIR` | `off` | test hooks: a log line per prompt evaluation; every loaded state is read back and compared; the logits that select the first token of each reply |
@@ -121,7 +121,11 @@ tools/kv-server/tests/run-gpu.sh agent   # the real model: one stage per call, o
   cancellation, lifecycle), `bench-{4k,16k}-{serial,plain,batching}` (throughput of 1, 2 and 4
   sessions), and the stages of `tests/gpu_test.py`: `final` (the six measurements (a) to (f) and the
   A/B test of state moves with the default settings), `plain`, `diag`, `diag2` (the A/B test with plain
-  contexts and other micro-batches). `KV_FAKE=1` runs the Python scripts against the fake engine.
+  contexts and other micro-batches), `ephemeral` (an ephemeral turn and a cancelled one against a
+  session that never had them: evaluated tokens, first-token logits, reply, etag), `long-sizes`
+  (capacities and growth up to 400,000), `deep` (one session filled to 299,000 tokens in jobs of less
+  than 10 minutes; `deep-reset` starts over). `KV_FAKE=1` runs the Python scripts against the fake
+  engine.
 * `bench/sched-bench-run` (`bin/kv-sched-bench`): the library alone, without the server: one context
   per session in turn, one thread per session, or one batch.
 
@@ -510,7 +514,7 @@ fork is not possible: it needs no second context.
   way; the partial reply is returned with `stop_reason: "cancelled"`.
 * It leaves no checkpoint and drops none.
 * Cost over a normal turn: one load of the state at the end (the save at the start is the round trip
-  of every turn). Host RAM while it runs: one serialized state.
+  of every turn): about 1.3 s at 154,000 tokens and 2.3 s at 299,000. Host RAM while it runs: one serialized state.
 * On an empty session the turn leaves an empty session, without a context. 400
   `ephemeral_not_supported` with `--state-moves off`. If the state does not load back, the session
   goes to `none` with a `state_lost` history entry, as for any turn that cannot be taken back.
@@ -542,13 +546,34 @@ million:
   Without a checkpoint `PUT messages` empties the context and the next continuation processes the
   conversation again; an ephemeral turn does not need one (it keeps its own state while it runs).
   Raise the budget on a host that has the RAM.
-* **VRAM** is the limit that binds. A context costs about 190 MiB plus 29 KiB per token on the fuller
-  GPU of this host (micro-batch 64, F16 cache). With the q8 model 8.5 GiB are free there: contexts up
-  to 250,000 tokens fit, 300,000 do not (409 `vram_full`). Measured figures, growth included:
+* **VRAM** is the limit that binds. With the q8 model 8.5 GiB are free on the fuller GPU of this
+  host. A context takes there 3.0 GiB at 100,000 tokens, 5.2 GiB at 200,000, 6.7 GiB at 300,000 and
+  7.2 GiB at 350,000 (F16 cache, the micro-batch of the capacity, see below). Contexts up to 350,000
+  tokens fit; 400,000 do not (409 `vram_full`). Measured figures, growth included:
   `../../results/kv-server.md`.
+* **Micro-batch at depth.** The attention bias of a prompt evaluation is cells x tokens x 24 heads in
+  F32, and the library reserves it for the whole capacity when it creates a context: 14.7 GB for a
+  micro-batch of 512 at 300,000 cells, 1.8 GB for 64. A context therefore gets the micro-batch
+  `micro_batch_for(capacity)` (`src/engine.h`): about 2^26 / (6 x capacity) tokens, a multiple of 8,
+  at least 8, at most `--ubatch`. The bias then stays below 1 GiB. With the default 64: 64 up to
+  174,762 tokens, 48 at 200,000, 32 at 300,000, 24 at 400,000, 8 at 1,000,000. The log line of a new
+  context names it. The prompt chunk of a context is its micro-batch (`--prefill-chunk` sets the chunk,
+  not the micro-batch). The value comes from the capacity, not from the cells in use: the reserve is
+  made for the capacity, and the library splits a chunk larger than the micro-batch of the context.
+  Two contexts of the same capacity compute the same; after a growth the prompts of the session are
+  processed in the micro-batch of the new capacity.
 * **Growth.** `PATCH context_tokens` on a session in `vram` holds the old and the new context for a
-  moment. When the two do not fit: `PATCH memory`, `PATCH context_tokens` (the record only), `PATCH
-  vram` (one context).
+  moment: its peak is the sum of the two contexts, and the state goes through host RAM once. With
+  the q8 model a growth to 200,000 or more never fits live (100,000 to 200,000: 3.0 + 5.2 GiB and
+  the reserve against 8.5 free): 409 `vram_full`, nothing changes. Then: `PATCH memory`, `PATCH context_tokens` (the record only),
+  `PATCH vram`: one context at a time, the peak is the new context. At 93,700 tokens that is 9.9 s +
+  0.03 s + 10.2 s, at 185,000 tokens 19.4 s + 0.05 s + 22.9 s (serialize, SHA-256, load).
+* **Measured at depth** (`tests/run-gpu.sh deep`: one session filled through the API in four GPU
+  jobs, parked on disk between them). 299,254 tokens in a context of 300,000 on the q8 model: prompt
+  processing falls from 533 tok/s (first 23,000 tokens, micro-batch 64) to 164 tok/s (at 293,000,
+  micro-batch 32), 1,176 s for the whole conversation; the state round trip of a turn takes 8.8 s
+  there, a turn of 48 tokens 10.9 s, an ephemeral turn 13.4 s with the same reply; the shutdown
+  writes the state in 62 s, `PATCH vram` from disk takes 34 s.
 
 ## Several turns at once
 

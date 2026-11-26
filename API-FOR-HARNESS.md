@@ -328,6 +328,52 @@ the model: a fresh session against a session after an ephemeral turn).
 - Preconditions and refusals are those of any continuation (428 / 412, `not_resident`,
   `context_full`: the side request and its reply must fit the context).
 
+### Ephemeral turn or fork
+
+| | `"commit": false` | `POST .../fork` |
+|---|---|---|
+| VRAM | none beyond the session's context | a second context of the same capacity |
+| host RAM while it runs | one serialized state (32 KiB per token) | one serialized state, during the copy |
+| side work | one turn | several turns, tools, its own history |
+| the session meanwhile | busy (409 `session_busy`, continuations wait) | free: the parent can run turns |
+| at 150,000 tokens and more | the way to do it | does not fit beside the parent (409 `vram_full`) |
+
+Use the ephemeral turn for the summary of a compaction: generate the summary with `"commit": false`,
+then `PUT /sessions/{id}/messages` with `[system, summary]` (the checkpoint after the system
+messages makes that rewrite cheap; see "Long conversations").
+
+## Long conversations
+
+For agents that compact at 200,000 tokens and stop at 300,000. Start the server with
+`--max-context-tokens 400000` (default 65,536). Figures for the q8 model on 2 x A4000, F16 cache,
+`--canonical-state on`; details in `README.md` ("Long contexts") and the results file.
+
+- **What fits.** A context of up to 350,000 tokens fits in VRAM beside the model (6.6 GiB on the
+  fuller GPU at 300,000), 400,000 does not (409 `vram_full`). The KV state is 32 KiB per token: one
+  session at 200,000 tokens or more leaves room for small sessions only. Park the others first.
+- **Size the context once.** A growth to 200,000 or more never fits live (two contexts), so it is
+  `PATCH memory`, `PATCH context_tokens`, `PATCH vram`: 20 s at 94,000 tokens, 42 s at 185,000 (the state goes through host RAM).
+  Create an agent's session with the capacity it may need (300,000 plus the reply).
+- **Prompt speed falls with depth.** About 530 tok/s up to 23,000 tokens, 385 at 90,000, 250 at
+  185,000, 200 at 207,000, 164 at 293,000 (the micro-batch of a context shrinks with its capacity:
+  64, 48, 32). Processing 292,800 tokens took 1,130 s in all: a replay of a conversation of 300,000
+  tokens takes about 20 minutes. Give requests a client timeout of an hour.
+- **Every turn pays a state round trip** under `--canonical-state on`: 2.3 s at 94,000 tokens, 5.0 s
+  at 185,000, 8.0 s at 293,000. It is what makes a reply independent of where the state was parked.
+- **Request bodies.** About 4 bytes of JSON per token: 1.2 MB for 300,000 tokens, far below the
+  64 MiB limit.
+- **Checkpoints.** A session keeps at most `--checkpoint-session-share` (50 %) of
+  `--checkpoint-budget-mb` (16 GiB): no checkpoint of a state above about 257,000 tokens. The
+  checkpoint after the opening system messages is small and stays. So a compaction is cheap
+  (`PUT [system, summary]` loads that checkpoint and processes the summary only), and dropping the last
+  turn of a long session by `PUT messages` processes the whole conversation again.
+- **Compaction, the whole sequence.** `POST .../continuation` with `"commit": false` and the request
+  for a summary; `PUT /sessions/{id}/messages` with `[system, summary]`; continue. No second context
+  at any point.
+- **Parking.** `PATCH memory` and `PATCH disk` hash the state (SHA-256): about 10 s per 3 GiB. A
+  shutdown writes every state in VRAM to disk: 45 s at 207,000 tokens, 63 s at 293,000. A start
+  then finds the session in `disk`; `PATCH vram` took 25 s at 207,000 tokens.
+
 ## Concurrency, queue, capacity signals
 
 - Up to `--max-active` (4) turns are evaluated at once, the others wait in arrival order within

@@ -833,7 +833,7 @@
             "type": "integer",
             "minimum": 1024,
             "default": 8192,
-            "description": "Capacity of the context; the maximum is the server's --max-context-tokens At most `--max-context-tokens` (default 65536; the flag accepts up to 16777216)."
+            "description": "Capacity of the context. At most `--max-context-tokens` (default 65536; the flag accepts up to 16777216). A large context gets a smaller micro-batch (about 2^26 / (6 x capacity), at most `--ubatch`: below 64 above 174,762 tokens): its VRAM stays near the KV cache, and its prompts are processed more slowly."
           }
         },
         "additionalProperties": false
@@ -853,7 +853,7 @@
           "context_tokens": {
             "type": "integer",
             "minimum": 1024,
-            "description": "The capacity of the session's context At most `--max-context-tokens` (default 65536; the flag accepts up to 16777216)."
+            "description": "The capacity of the session's context. At most `--max-context-tokens` (default 65536; the flag accepts up to 16777216). A large context gets a smaller micro-batch (about 2^26 / (6 x capacity), at most `--ubatch`: below 64 above 174,762 tokens): its VRAM stays near the KV cache, and its prompts are processed more slowly."
           }
         },
         "additionalProperties": false
