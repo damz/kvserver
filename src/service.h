@@ -1,17 +1,29 @@
-// service.h - the sessions: tiers, persistence, the engine mutex, the LRU policy and the hash-checked
+// service.h - the sessions: tiers, persistence, the scheduler of the turns and the hash-checked
 // continuation. Independent of HTTP: every failure is an ApiError.
 //
-// Locks (always taken in this order, never the reverse):
-//   engine_mutex_     one mutating operation at a time. Every engine call happens under it.
-//   Session::mutex    one per session. Readers (GET) take it shared; the operation that changes the
-//                     session takes it unique while it touches the session's fields. It is released
-//                     during long engine work (generation), so a GET never waits for a generation: it
-//                     returns the state before the turn.
-//   registry_mutex_   guards the id -> session map only.
-// While a thread holds engine_mutex_ it is the only writer, so it may read a session's immutable
-// snapshot fields without that session's lock (never while another writer could exist).
+// The KV lifecycle is manual. A state changes its tier, a context its capacity and a session its
+// existence only by an explicit call (PATCH, DELETE), with two documented exceptions: the write of
+// every state to disk at a graceful shutdown, and the loss of a state that cannot be kept (a damaged
+// state file, a turn cancelled while its prompt was processed without --canonical-state). Nothing is
+// evicted, promoted or grown on behalf of a request: a request that needs it fails and says what to do.
+// Every transition is recorded in the session's history.
+//
+// Threads. One engine thread (EngineThread) makes every call into the engine and every change to a
+// session. Public methods hand their work to it and wait. A generation is not one call: it is a Turn
+// that the engine thread advances in rounds, one evaluation per round for all active turns, so several
+// sessions generate at once and a request for another session waits for one round at most.
+//
+// Locks:
+//   Session::mutex    one per session. Readers (GET) take it shared from any thread; the engine thread
+//                     takes it unique while it changes the session's fields.
+//   registry_mutex_   guards the id -> session map.
+//   Turn::mutex       guards what a turn shares with the thread that waits for it.
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,46 +32,128 @@
 #include <vector>
 
 #include "engine.h"
+#include "engine_thread.h"
 #include "headers.h"
 #include "store.h"
 #include "validate.h"
 
 namespace kv {
 
-enum class EvictPolicy { lru, never };
-
 struct ServiceConfig {
     bool state_moves = true;              // --state-moves on|off
-    EvictPolicy evict = EvictPolicy::lru; // --evict lru|never
     // --canonical-state (on by default): every turn continues from a restored state, so what a turn
     // computes does not depend on where the state was before (a live context and a restored one differ
-    // in the numerics above the sliding window). Costs one state copy per turn.
+    // in the numerics above the sliding window). Costs one state copy per turn. The tier never changes.
     bool canonical_state = true;
     Limits limits;
+    size_t max_active = 4;                // turns that are evaluated at once; the others wait
+    size_t max_queue = 64;                // turns that may wait; beyond: 429 queue_full
+    double queue_timeout_s = 120.0;       // a turn that waited this long fails with 503 overloaded
+    uint32_t prefill_chunk = 0;           // prompt tokens per evaluation; 0: the engine's choice
+    uint64_t memory_budget = 0;           // bytes of serialized states in RAM; beyond: 409 memory_full. 0: no limit
+    uint64_t disk_budget = 0;             // bytes of state files; beyond: 409 disk_full. 0: no limit
+    double shutdown_grace_s = 10.0;       // turns in flight get this long after a stop signal
 };
+
+// What a turn is asked to do: new messages for one session, under an etag precondition.
+struct TurnRequest {
+    std::string request_id;
+    std::string session;
+    std::optional<std::string> etag;
+    std::optional<std::vector<ETag>> if_match;
+    std::vector<Message> messages;
+    GenParams gen;
+    PromptOptions options;
+    Priority priority = Priority::normal;
+};
+
+// One generation, from the request to the committed reply. Created by Service::submit().
+class Turn {
+public:
+    // ---- for the thread that waits ----
+    // Blocks until the turn has passed its preconditions and has its context (returns), or failed
+    // before that (throws the ApiError).
+    void wait_started();
+    // Blocks until the turn has sampled more than `have` tokens, is over, or `timeout` passed. Copies
+    // the tokens beyond `have` to `out`. Returns true when the turn is over.
+    bool wait_tokens(size_t have, std::chrono::milliseconds timeout, std::vector<Token> & out);
+    // Valid after wait_tokens() returned true: the response body. Throws the ApiError of a turn that failed.
+    Json result();
+    void cancel() { cancelled_.store(true); }
+    bool cancelled() const { return cancelled_.load(); }
+    // The id of tool call `index` of this turn's reply: the same for every caller.
+    std::string tool_call_id(size_t index);
+
+    // valid after wait_started()
+    struct Start {
+        std::string session;
+        std::string state_source;   // reused | moved | reprefilled
+        size_t prompt_tokens = 0;
+        size_t cached_tokens = 0;
+        uint32_t context_tokens = 0;
+    };
+    const Start & start() const { return start_; }
+    const std::shared_ptr<const ReplyParser> & parser() const { return parser_; }
+    const TurnRequest & request() const { return request_; }
+
+private:
+    friend class Service;
+    explicit Turn(TurnRequest request) : request_(std::move(request)) {}
+
+    TurnRequest request_;
+    std::atomic<bool> cancelled_{false};
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool started_ = false;
+    bool done_ = false;
+    std::exception_ptr error_;
+    std::vector<Token> sampled_;
+    std::vector<std::string> call_ids_;
+    Start start_;
+    std::shared_ptr<const ReplyParser> parser_;
+    Json result_;
+};
+
+using TurnPtr = std::shared_ptr<Turn>;
+
+// Cuts `text` before the first stop string. Returns true when one was found.
+bool cut_at_stop(std::string & text, const std::vector<std::string> & stop);
+// How much of `text` may be shown while more text can follow: not the tail that could be the
+// beginning of a stop string.
+size_t safe_length(const std::string & text, const std::vector<std::string> & stop);
 
 class Service {
 public:
     Service(Engine & engine, Store & store, ServiceConfig config);
+    ~Service();
 
     // Loads the sessions found on disk. Call once before serving.
     void open();
-    // Parks every live state on disk. Call once after the HTTP server has stopped.
+    // New turns are refused from now on (503); turns in flight are cancelled after the grace period.
+    void begin_shutdown();
+    // Ends every turn and writes every live state to disk. Call once after the HTTP server has stopped.
     void shutdown();
     size_t session_count() const;
+    size_t turns_in_flight() const { return in_flight_.load(); }
     const Limits & limits() const { return cfg_.limits; }
+    const ServiceConfig & config() const { return cfg_; }
     // tests only: the stored token stream of a session
     std::vector<Token> session_tokens(const std::string & id);
 
     Json create_session(const CreateSessionRequest & request);   // 201, the session resource
     Json list_sessions();                                        // 200
     Json get_session(const std::string & id);                    // 200
-    void delete_session(const std::string & id);                 // 204
-    Json patch_session(const std::string & id, Tier target);     // 200, the updated resource
+    void delete_session(const std::string & id);                 // 204; a turn of the session is cancelled first
+    Json patch_session(const std::string & id, const PatchSessionRequest & request);   // 200, the updated resource
     // `if_match` is the parsed If-Match header: nullopt when the header is absent, an empty list
     // when it is present and empty (which, per RFC 9110, never matches).
     Json continuation(const std::string & id, const ContinuationRequest & request,
                       const std::optional<std::vector<ETag>> & if_match);   // 200
+
+    // Queues a turn. Throws 429 queue_full or 503 shutting_down. Everything else is reported by the turn.
+    TurnPtr submit(TurnRequest request);
+    Json stats();   // GET /stats
 
 private:
     struct Session {
@@ -68,11 +162,11 @@ private:
         ContextId ctx = 0;           // live context: tier vram
         std::vector<uint8_t> blob;   // serialized state in host RAM: tier memory
         bool on_disk = false;        // state.bin corresponds to `data`: tier disk
-        uint64_t last_used = 0;      // LRU stamp
+        bool busy = false;           // a turn is running on it: not moved, not resized, not deleted
         Tier tier() const {
             if (ctx) return Tier::vram;
             // A session that was never fed anything has no state to hold and nothing to restore: it is
-            // ready to continue, which is what "vram" means.
+            // ready to continue, which is what "vram" means. Its context is created by its first turn.
             if (data.tokens.empty()) return Tier::vram;
             if (!blob.empty()) return Tier::memory;
             if (on_disk) return Tier::disk;
@@ -81,43 +175,95 @@ private:
     };
     using SessionPtr = std::shared_ptr<Session>;
 
+    // Engine-thread view of a turn.
+    struct Work {
+        TurnPtr turn;
+        enum class Phase { waiting, prefill, decode } phase = Phase::waiting;
+        std::chrono::steady_clock::time_point queued_at;
+        std::chrono::steady_clock::time_point started_at;
+        SessionPtr s;
+        Prompt prompt;                 // tokens: the whole stream the context has to hold before sampling
+        size_t next = 0;               // prompt.tokens[next..] are still to be fed
+        SamplerId sampler = 0;
+        std::vector<Token> sampled;
+        Token pending = 0;             // sampled, to be fed by the next evaluation
+        bool has_pending = false;
+        bool stop_hit = false;
+        std::string end;               // not empty: the turn is over, for this reason
+        std::vector<uint8_t> pre_state;   // the state the turn started from, when the turn serialized it
+        bool fed = false;              // the context no longer holds what the record says
+        StateSource source = StateSource::reused;
+        bool cached = false;
+        size_t held_before = 0;
+        bool prefix_mismatch = false;
+        double t_seat = 0, t_prefill = 0;
+        std::chrono::steady_clock::time_point decode_started;
+    };
+    using WorkPtr = std::shared_ptr<Work>;
+    enum class StartOutcome { started, blocked };
+
     SessionPtr find(const std::string & id) const;
     [[noreturn]] static void not_found(const std::string & id);
     [[noreturn]] static void precondition_required();
     [[noreturn]] static void precondition_failed(bool disagree);
-    [[noreturn]] void vram_full() const;
+    [[noreturn]] static void vram_full();
+    [[noreturn]] static void session_busy(const std::string & id);
 
     Json resource(const Session & s) const;
     Json summary(const Session & s) const;
     void persist(Session & s);
-    void touch(Session & s) { s.last_used = ++clock_; }
+    // Appends a transition to the session's history: what happened, the tier before and after.
+    void record(Session & s, const std::string & event, Tier from, const std::string & detail = {});
+    uint64_t ram_bytes() const;    // serialized states in RAM
+    uint64_t disk_bytes() const;   // state files
 
-    // Tier moves. The caller holds engine_mutex_ and the session's unique lock.
+    // Tier moves, on the engine thread, under the session's unique lock.
+    ContextId create_context(uint32_t n_ctx);   // 409 vram_full when it does not fit: nothing is evicted
     void discard_context(Session & s);     // frees the live context
     void ensure_blob(Session & s);         // memory: the serialized state in RAM
     void ensure_on_disk(Session & s);      // disk: the serialized state in state.bin
     void drop_copies(Session & s);         // a parked copy failed verification: remove every copy
     bool restore_into(ContextId ctx, const std::vector<uint8_t> & state, size_t n_tokens,
                       const std::optional<StateRef> & record, std::string & why);
-    void promote(Session & s, std::vector<std::string> & evicted);
+    std::string promote(Session & s);                       // PATCH vram; returns how the state got there
+    void resize(Session & s, uint32_t context_tokens);      // PATCH context_tokens
 
-    // VRAM planning. `keep` is the session being served: it is never evicted.
-    std::vector<SessionPtr> evictable(const Session * keep) const;
-    size_t live_bytes(const std::vector<SessionPtr> & sessions) const;   // VRAM held by their contexts
-    void evict(Session & s, std::vector<std::string> & evicted);
-    ContextId make_room_and_create(uint32_t n_ctx, const Session * keep, std::vector<std::string> & evicted);
-    void free_with_room(Session & s, uint32_t n_ctx, std::vector<std::string> & evicted);
-    StateSource seat(Session & s, uint32_t capacity, std::vector<std::string> & evicted, bool & grown, bool & grow_by_copy);
-    // The session has no live context, or needs a larger one: create one, and restore a parked state into it.
-    StateSource seat_parked(Session & s, uint32_t capacity, std::vector<std::string> & evicted, bool & grown, bool & grow_by_copy);
+    // The scheduler, on the engine thread.
+    bool round();
+    StartOutcome start(Work & w);
+    void after_feed(Work & w, bool logits);
+    void finish(const WorkPtr & w, const std::string & reason);
+    void fail(const WorkPtr & w, std::exception_ptr error);
+    void abandon(Work & w);   // the turn ends without a reply: the context goes back to the record
+    uint32_t chunk() const;
 
     Engine & engine_;
     Store & store_;
     const ServiceConfig cfg_;
+    const std::string model_tag_;
     mutable std::mutex registry_mutex_;
     std::map<std::string, SessionPtr> sessions_;
-    std::mutex engine_mutex_;
-    uint64_t clock_ = 0;   // LRU clock, under engine_mutex_
+
+    std::deque<WorkPtr> waiting_;
+    std::vector<WorkPtr> active_;
+    std::atomic<size_t> queued_{0};
+    std::atomic<size_t> in_flight_{0};   // turns that were submitted and have not ended
+    std::atomic<bool> stopping_{false};
+    std::chrono::steady_clock::time_point stop_at_;
+    uint64_t rounds_ = 0;
+    size_t prefill_turn_ = 0;   // rotates the prompt chunks between the turns that have one
+
+    struct Counters {
+        uint64_t turns = 0, failed = 0, cancelled = 0;
+        uint64_t reused = 0, moved = 0, reprefilled = 0;
+        uint64_t prompt_tokens = 0, cached_tokens = 0, prefill_tokens = 0, completion_tokens = 0;
+        uint64_t states_lost = 0;
+        uint64_t queue_rejections = 0, queue_timeouts = 0;
+        double prefill_s = 0, decode_s = 0, decode_wall_s = 0;
+        uint64_t evaluations = 0;
+    } counters_;
+
+    EngineThread thread_;   // last: it runs round(), which uses everything above
 };
 
 // Frees a context unless it was handed over to a session (keep = true).
@@ -131,6 +277,5 @@ struct CtxGuard {
         }
     }
 };
-
 
 }   // namespace kv

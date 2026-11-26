@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "kv-server API",
-    "version": "1.0.0",
-    "description": "Sessions with an explicit KV cache tier (disk / memory / vram) and hash-checked continuations.\n\nThe etag of a session is a pure function of its message history: the lowercase hex SHA-256 of the stream `\"kvstore-etag-v1\" || u64_be(len) || canonical(message) ...`, where canonical is compact JSON with keys sorted bytewise. The same history always has the same etag, whatever the session id.\n\nA continuation must carry the session's current etag, in the body (`etag`) or in the `If-Match` header (strong comparison). A mismatch is a 412 that changes nothing; there is no repair path (delete the session and create a new one)."
+    "version": "2.0.0",
+    "description": "Sessions with an explicit KV cache tier (disk / memory / vram) and hash-checked continuations.\n\nThe etag of a session is a pure function of its message history: the lowercase hex SHA-256 of the stream `\"kvstore-etag-v1\" || u64_be(len) || canonical(message) ...`, where canonical is compact JSON with keys sorted bytewise. Tool calls and tool results are members of messages, so the etag covers them. The same history always has the same etag, whatever the session id.\n\nA continuation must carry the session's current etag, in the body (`etag`) or in the `If-Match` header (strong comparison). A mismatch is a 412 that changes nothing.\n\nThe KV lifecycle is manual. A continuation never moves a state between tiers, never grows a context and never evicts another session: a session that is not in `vram` answers 409 `not_resident`, a context that is too small 409 `context_full`, a full VRAM 409 `vram_full`. The client changes tiers and capacities with `PATCH`. The server moves a state on its own in two cases only: every state is written to disk at a graceful shutdown, and a state that cannot be kept is lost (tier `none`). Every transition is in the `history` of the session."
   },
   "servers": [
     {
@@ -119,8 +119,8 @@
       },
       "patch": {
         "operationId": "patchSession",
-        "summary": "Move the session's state to another tier",
-        "description": "`vram`: a live context holding the state (a parked state is loaded, or the tokens are prefetched again when no valid state exists). `memory`: the serialized state in host RAM, no GPU context. `disk`: the serialized state in state.bin, nothing large in RAM. A session without tokens has no state: the request is a no-op and the tier stays `vram`. A PATCH to the current tier is a no-op.",
+        "summary": "Move the session's state to another tier, or change the capacity of its context",
+        "description": "`tier`: `vram` is a live context holding the state (a parked state is loaded, or the tokens are processed again when no valid state exists); `memory` is the serialized state in host RAM, no GPU context; `disk` is the serialized state in state.bin, nothing large in RAM. A session without tokens has no state: the request is a no-op and the tier stays `vram`. A PATCH to the current tier is a no-op.\n\n`context_tokens`: a parked session only changes its record. A session in `vram` gets a new context that receives a copy of its state; both contexts exist for a moment.\n\nNothing is evicted to make room. Errors that change nothing: 409 `vram_full` (no room for the context), 409 `memory_full` and 409 `disk_full` (the budgets `--memory-budget-mb`, `--disk-budget-mb`), 409 `context_too_small` (the session holds more tokens), 409 `context_fixed` (`--batching on`: larger than a slot), 409 `session_busy` (a generation is in progress). 409 `state_lost`: the state file does not match its record; the session is now in tier `none`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -157,7 +157,7 @@
       "post": {
         "operationId": "continuation",
         "summary": "Append messages and generate the assistant's reply",
-        "description": "Checks the precondition, appends the messages, renders the conversation with the model's chat template, feeds only the tokens that are not cached yet, generates, appends the reply and updates the etag.\n\nA session in tier `memory`, `disk` or `none` is promoted first: its state is loaded (or rebuilt from the stored tokens) and the session is in tier `vram` afterwards. One call per turn is enough.\n\nWhen the request needs more context than the session has, the context is grown by doubling its capacity, as long as that stays within the maximum.",
+        "description": "Checks the precondition, appends the messages, renders the conversation with the model's chat template, processes only the tokens the KV state does not cover yet, generates, appends the reply and updates the etag.\n\nThe session must be in tier `vram` (409 `not_resident`, the detail names the tier) and the request must fit its context (409 `context_full`, the detail gives the tokens needed). Neither is repaired by the server. A session without tokens gets its context here (409 `vram_full` when it does not fit). A second continuation for a session that is generating waits for the first one; its etag is stale by then (412).\n\nWith `stream: true` the response is `text/event-stream`. Events, each `event: <name>` and `data: <json>`: `start` {session, state_source, prompt_tokens, cached_tokens, tier, context_tokens}, sent when the preconditions hold and before the prompt is processed; `delta` {reasoning_content} or {content}; `tool_call` {index, id, name}; `tool_call_delta` {index, arguments}: the next fragment of the JSON arguments; `tool_call_done` {index, id, name, arguments, valid}; `done`: the body of the response without stream; `error`: an error object. A refusal before the turn starts is an ordinary error response, not a stream.\n\nClosing the connection cancels the generation within one token, streamed or not. When at least one token was generated, the messages of the request and the partial reply are committed, the etag advances and `stop_reason` is `cancelled`: read the session to get its etag and its last message. When no token was generated, nothing is committed and the etag is unchanged.\n\nQueue: at most `--max-active` turns are evaluated at once, the others wait. 429 `queue_full` and 503 `overloaded` / `shutting_down` carry `Retry-After`.",
         "parameters": [
           {
             "name": "If-Match",
@@ -175,6 +175,30 @@
                 "value": "*"
               }
             }
+          },
+          {
+            "name": "X-Priority",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "low",
+                "normal",
+                "high"
+              ]
+            },
+            "description": "Place in the queue; a `low` turn takes every other evaluation while a higher one is active"
+          },
+          {
+            "name": "X-Request-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "description": "Echoed in the response and written in the log lines of the request; generated when absent"
           }
         ],
         "requestBody": {
@@ -202,11 +226,52 @@
                 "schema": {
                   "$ref": "#/components/schemas/ContinuationResponse"
                 }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
               }
             }
           },
           "default": {
             "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/stats": {
+      "get": {
+        "operationId": "getStats",
+        "summary": "Sessions per tier, memory in use, cache hit rate, throughput",
+        "responses": {
+          "200": {
+            "description": "The statistics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Liveness",
+        "responses": {
+          "200": {
+            "description": "`{\"status\": \"ok\"}`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
           }
         }
       }
@@ -444,7 +509,9 @@
           "n_messages",
           "n_tokens",
           "context_tokens",
-          "updated_at"
+          "updated_at",
+          "busy",
+          "kv_tokens"
         ],
         "properties": {
           "id": {
@@ -474,6 +541,15 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "busy": {
+            "type": "boolean",
+            "description": "A generation is in progress on the session"
+          },
+          "kv_tokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "How many of the tokens the KV state covers"
           }
         },
         "additionalProperties": false
@@ -507,7 +583,9 @@
           "created_at",
           "messages",
           "usage",
-          "state"
+          "state",
+          "busy",
+          "history"
         ],
         "properties": {
           "id": {
@@ -565,6 +643,17 @@
               }
             ],
             "description": "Null when no serialized state exists"
+          },
+          "busy": {
+            "type": "boolean",
+            "description": "A generation is in progress on the session"
+          },
+          "history": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HistoryEntry"
+            },
+            "description": "The last 32 transitions of the session's state, oldest first"
           }
         },
         "additionalProperties": false
@@ -584,9 +673,7 @@
       },
       "PatchSessionRequest": {
         "type": "object",
-        "required": [
-          "tier"
-        ],
+        "description": "At least one member. With both, the capacity changes first.",
         "properties": {
           "tier": {
             "type": "string",
@@ -595,6 +682,11 @@
               "memory",
               "disk"
             ]
+          },
+          "context_tokens": {
+            "type": "integer",
+            "minimum": 1024,
+            "description": "The capacity of the session's context"
           }
         },
         "additionalProperties": false
@@ -646,6 +738,56 @@
             "minimum": 0,
             "maximum": 4294967295,
             "default": 0
+          },
+          "min_p": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "frequency_penalty": {
+            "type": "number",
+            "minimum": -2,
+            "maximum": 2
+          },
+          "presence_penalty": {
+            "type": "number",
+            "minimum": -2,
+            "maximum": 2
+          },
+          "stop": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Generation ends before the first of these appears in the answer text (not in the thinking, not in a tool call)"
+          },
+          "stream": {
+            "type": "boolean",
+            "default": false,
+            "description": "The reply as server-sent events (see the operation)"
+          },
+          "tools": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "$ref": "#/components/schemas/Tool"
+            },
+            "description": "Rendered with the model's chat template. Part of the prompt: a turn with other tools than the previous one processes the whole conversation again."
+          },
+          "tool_choice": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "none",
+              "required"
+            ],
+            "default": "auto"
+          },
+          "parallel_tool_calls": {
+            "type": "boolean",
+            "default": true
           }
         },
         "additionalProperties": false
@@ -656,16 +798,17 @@
           "seat",
           "prefill",
           "generate",
-          "total"
+          "total",
+          "queue"
         ],
         "properties": {
           "seat": {
             "type": "number",
-            "description": "Milliseconds: getting or growing the context, loading a state, evicting"
+            "description": "Milliseconds until the turn had its context (cumulative): the wait, the round trip of the state"
           },
           "prefill": {
             "type": "number",
-            "description": "Milliseconds until the new tokens are processed (cumulative)"
+            "description": "Milliseconds until the prompt was processed and the first token sampled (cumulative): the time to the first token"
           },
           "generate": {
             "type": "number",
@@ -674,6 +817,10 @@
           "total": {
             "type": "number",
             "description": "Milliseconds (cumulative)"
+          },
+          "queue": {
+            "type": "number",
+            "description": "Milliseconds the turn waited for a place or for its session"
           }
         },
         "additionalProperties": false
@@ -683,12 +830,11 @@
         "required": [
           "state_source",
           "cached_tokens",
-          "grown",
-          "grow_by_copy",
           "prefix_mismatch",
-          "evicted",
           "stop_reason",
-          "timings_ms"
+          "timings_ms",
+          "malformed_tool_calls",
+          "unparsed"
         ],
         "properties": {
           "state_source": {
@@ -699,34 +845,33 @@
             "minimum": 0,
             "description": "Prompt tokens that were not processed again"
           },
-          "grown": {
-            "type": "boolean",
-            "description": "The context capacity was doubled"
-          },
-          "grow_by_copy": {
-            "type": "boolean",
-            "description": "The grown context received a copy of the state (false: rebuilt from the tokens)"
-          },
           "prefix_mismatch": {
             "type": "boolean",
-            "description": "The rendered conversation did not extend the stored tokens: everything was fed again"
-          },
-          "evicted": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Sessions demoted to memory to make room"
+            "description": "The rendered conversation did not extend the stored tokens (the tools changed, or the template): everything was processed again"
           },
           "stop_reason": {
             "type": "string",
             "enum": [
               "stop",
-              "length"
-            ]
+              "length",
+              "tool_calls",
+              "cancelled"
+            ],
+            "description": "`stop`: the model ended its turn, or a stop string appeared. `length`: max_tokens. `tool_calls`: the model ended its turn with calls. `cancelled`: the client closed the connection, or the server stopped; the reply is what was generated until then."
           },
           "timings_ms": {
             "$ref": "#/components/schemas/Timings"
+          },
+          "malformed_tool_calls": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "Indexes of the tool calls whose arguments are not a JSON object. They are returned as the model wrote them."
+          },
+          "unparsed": {
+            "type": "boolean",
+            "description": "The model's parser could not read the output: `content` is its text without the model's markers"
           }
         },
         "additionalProperties": false
@@ -738,7 +883,9 @@
           "message",
           "usage",
           "context_tokens",
-          "diagnostics"
+          "diagnostics",
+          "tier",
+          "kv_tokens"
         ],
         "properties": {
           "etag": {
@@ -761,6 +908,13 @@
               "reasoning_content": {
                 "type": "string",
                 "description": "The model's thinking before the answer, when it wrote any; left out when empty"
+              },
+              "tool_calls": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ToolCall"
+                },
+                "description": "The calls the model made, in order; left out when there are none. Send each result as a message {role: tool, tool_call_id, content}."
               }
             },
             "additionalProperties": false,
@@ -771,7 +925,8 @@
             "required": [
               "prompt_tokens",
               "generation_tokens",
-              "total_tokens"
+              "total_tokens",
+              "cached_tokens"
             ],
             "properties": {
               "prompt_tokens": {
@@ -786,6 +941,11 @@
               "total_tokens": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "cached_tokens": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Prompt tokens that the KV state already covered"
               }
             },
             "additionalProperties": false
@@ -797,6 +957,14 @@
           },
           "diagnostics": {
             "$ref": "#/components/schemas/Diagnostics"
+          },
+          "tier": {
+            "$ref": "#/components/schemas/Tier"
+          },
+          "kv_tokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "How many tokens the KV state covers after the turn"
           }
         },
         "additionalProperties": false
@@ -850,6 +1018,127 @@
               }
             },
             "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "HistoryEntry": {
+        "type": "object",
+        "required": [
+          "at",
+          "event",
+          "from",
+          "to",
+          "kv_tokens",
+          "context_tokens"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "event": {
+            "type": "string",
+            "enum": [
+              "created",
+              "moved",
+              "resized",
+              "shutdown",
+              "startup",
+              "engine_changed",
+              "state_lost"
+            ],
+            "description": "`moved`: PATCH tier. `resized`: PATCH context_tokens. `shutdown`: the write to disk of a graceful stop. `startup`: the tier found at the start differs from the recorded one (a crash, a damaged file). `state_lost`: the state could not be kept."
+          },
+          "from": {
+            "$ref": "#/components/schemas/Tier"
+          },
+          "to": {
+            "$ref": "#/components/schemas/Tier"
+          },
+          "kv_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "context_tokens": {
+            "type": "integer",
+            "minimum": 1024
+          },
+          "detail": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Tool": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": {
+            "type": "string"
+          },
+          "parameters": {
+            "type": "object",
+            "description": "A JSON schema of the arguments"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Stats": {
+        "type": "object",
+        "description": "Counters since the start of the process and the present use of VRAM, RAM and disk.",
+        "required": [
+          "model",
+          "sessions",
+          "turns",
+          "limits",
+          "state_source",
+          "tokens",
+          "throughput",
+          "memory",
+          "states_lost"
+        ],
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "sessions": {
+            "type": "object",
+            "description": "`total`, `busy`, `by_tier` {vram, memory, disk, none}"
+          },
+          "turns": {
+            "type": "object",
+            "description": "`active`, `queued`, `completed`, `failed`, `cancelled`, `queue_rejections`, `queue_timeouts`"
+          },
+          "limits": {
+            "type": "object",
+            "description": "`max_active`, `max_queue`, `memory_budget_bytes`, `disk_budget_bytes`, `max_context_tokens`, `batching`, `canonical_state`"
+          },
+          "state_source": {
+            "type": "object",
+            "description": "Turns by `reused`, `moved`, `reprefilled`"
+          },
+          "tokens": {
+            "type": "object",
+            "description": "`prompt`, `cached`, `prefilled`, `completion`, `cache_hit_rate`"
+          },
+          "throughput": {
+            "type": "object",
+            "description": "`prefill_tokens_per_second`, `decode_tokens_per_second_per_stream`, `decode_tokens_per_second_engine`, `evaluations`"
+          },
+          "memory": {
+            "type": "object",
+            "description": "`vram_contexts_bytes`, `vram_free_bytes`, `vram_total_bytes`, `ram_states_bytes`, `disk_states_bytes`"
+          },
+          "states_lost": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "additionalProperties": false

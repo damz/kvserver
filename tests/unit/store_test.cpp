@@ -81,8 +81,9 @@ KV_TEST(store_meta_roundtrip) {
     for (auto it = on_disk.begin(); it != on_disk.end(); ++it) {
         keys.push_back(it.key());
     }
-    KV_CHECK_EQ(keys, std::vector<std::string>({"context_tokens", "created_at", "engine", "etag", "hash_state", "held_tokens", "id",
-                                                "messages", "state", "tier", "tokens", "updated_at", "usage", "version"}));
+    KV_CHECK_EQ(keys, std::vector<std::string>({"context_tokens", "created_at", "engine", "etag", "hash_state", "held_tokens",
+                                                "history", "id", "messages", "prompt_key", "state", "tier", "tokens", "updated_at", "usage",
+                                                "version"}));
     KV_CHECK_EQ(on_disk.at("version"), Json(1));
     KV_CHECK_EQ(on_disk.at("hash_state"), Json(base64_encode(serialize_sha256_state(d.hash_state))));
     KV_CHECK_EQ(on_disk.at("state"), Json::parse(R"({"bytes":1234,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})"));

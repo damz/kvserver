@@ -8,39 +8,58 @@ std::string token_text(const llama_vocab & vocab, int32_t token, bool special) {
     return n > 0 ? std::string(buf, size_t(n)) : std::string();
 }
 
-ReplySplitter::ReplySplitter(const common_chat_params & applied) :
-    parser_(applied.parser), format_(applied.format), generation_prompt_(applied.generation_prompt) {}
+LlamaReplyParser::LlamaReplyParser(std::shared_ptr<const common_chat_session> session, const llama_vocab * vocab)
+    : session_(std::move(session)), vocab_(vocab) {
+    if (session_) {
+        generation_prompt_ = common_chat_input_tokenize(vocab_, session_->generation_prompt());
+    }
+}
 
-std::pair<std::string, std::string> ReplySplitter::split(const llama_vocab & vocab, const std::vector<int32_t> & sampled,
-                                                         std::string * raw) const {
+std::string LlamaReplyParser::raw(const std::vector<Token> & sampled) const {
+    std::string text;
+    for (const Token id : sampled) {
+        text += token_text(*vocab_, id, true);
+    }
+    return text;
+}
+
+ParsedReply LlamaReplyParser::parse(const std::vector<Token> & sampled, bool partial) const {
     common_chat_input input;
-    for (const int32_t id : sampled) {
-        input.append(token_text(vocab, id, true), llama_token(id));
+    for (const Token id : sampled) {
+        input.append(token_text(*vocab_, id, true), llama_token(id));
     }
-    if (raw) {
-        *raw = input.text;
-    }
-    if (parser_.empty() || input.text.empty()) {
-        return {input.text, std::string()};
+    ParsedReply reply;
+    if (!session_ || session_->parser().empty() || input.text.empty()) {
+        reply.content = input.text;
+        return reply;
     }
     common_chat_parser_params params;
-    params.format = format_;
-    params.generation_prompt = common_chat_input_tokenize(&vocab, generation_prompt_);
-    for (const bool partial : {false, true}) {
+    params.format = session_->format();
+    params.generation_prompt = generation_prompt_;
+    for (const bool as_partial : {partial, true}) {
         try {
-            const common_chat_msg msg = common_chat_peg_parse(parser_, input, partial, params);
+            const common_chat_msg msg = common_chat_peg_parse(session_->parser(), input, as_partial, params);
             if (msg.empty()) {
                 continue;
             }
-            const std::string answer = msg.content_parts.empty() ? msg.content : msg.render_content();
-            return {answer, msg.reasoning_content};
+            reply.content = msg.content_parts.empty() ? msg.content : msg.render_content();
+            reply.reasoning = msg.reasoning_content;
+            for (const common_chat_tool_call & call : msg.tool_calls) {
+                reply.tool_calls.push_back(ToolCall{call.id, "function", {call.name, call.arguments}});
+            }
+            return reply;
         } catch (const std::exception &) {
-            if (partial) {
+            if (as_partial) {
                 break;
             }
         }
     }
-    return {input.text, std::string()};
+    // what the parser cannot read: the text without the model's markers (a lone turn header is nothing yet)
+    reply.unparsed = !partial;
+    for (const Token id : sampled) {
+        reply.content += token_text(*vocab_, id, false);
+    }
+    return reply;
 }
 
 }   // namespace kv

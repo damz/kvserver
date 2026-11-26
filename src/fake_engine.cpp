@@ -6,6 +6,8 @@
 #include <cstring>
 #include <map>
 
+#include <unistd.h>
+
 namespace kv {
 
 namespace {
@@ -14,7 +16,9 @@ namespace {
 constexpr Token kEos = 0;
 constexpr Token kMarkerBase = 300;
 
-const std::array<const char *, 5> kMarkers = {"<|system|>", "<|user|>", "<|assistant|>", "<|tool|>", "<|end|>"};
+const std::array<const char *, 7> kMarkers = {"<|system|>", "<|user|>", "<|assistant|>", "<|tool|>", "<|end|>", "<|call|>", "<|answer|>"};
+constexpr size_t kCall = 5;     // what follows is a tool call: {"name": ..., "arguments": {...}}
+constexpr size_t kAnswer = 6;   // what precedes is thinking, what follows is the answer
 
 size_t marker_at(std::string_view text, size_t pos) {
     for (size_t i = 0; i < kMarkers.size(); i++) {
@@ -42,6 +46,12 @@ std::string render(const std::vector<Message> & messages, bool prompt, bool garb
         out += marker(m.role);
         out += "\n";
         out += m.text;
+        if (m.tool_calls) {
+            // a call is rendered as the model writes it
+            for (const ToolCall & call : *m.tool_calls) {
+                out += std::string(kMarkers[kCall]) + "{\"name\":\"" + call.function.name + "\",\"arguments\":" + call.function.arguments + "}";
+            }
+        }
         if (garble_replies && m.role == Role::assistant) {
             out += '?';   // test hook: not what the model sampled
         }
@@ -149,14 +159,127 @@ uint32_t FakeEngine::max_context_tokens() const { return cfg_.max_context_tokens
 
 uint32_t FakeEngine::closing_headroom() const { return 4; }
 
-std::vector<Token> FakeEngine::render_prompt(const std::vector<Message> & messages) {
-    const bool garble = garble_;
-    garble_ = false;
-    return tokenize(render(messages, true, garble));
+namespace {
+
+// What a prompt decides about the reply: carried from the rendering to the sampler.
+struct FakeConstraint {
+    std::string forced;   // the reply is this text; empty: the words
+};
+
+class FakeParser final : public ReplyParser {
+public:
+    explicit FakeParser(bool channels) : channels_(channels) {}
+
+    // The reply: thinking, the answer marker, the answer, then one segment per tool call, each
+    // `<|call|>{"name":"N","arguments":ARGS}`. A segment that is not complete yet gives the name once it
+    // is written and the arguments written so far.
+    ParsedReply parse(const std::vector<Token> & sampled, bool partial) const override {
+        static const std::string kCallMarker = kMarkers[kCall];
+        static const std::string kOpen = "{\"name\":\"";
+        static const std::string kArguments = "\",\"arguments\":";
+        ParsedReply reply;
+        std::string text = FakeEngine::detokenize(sampled);
+        const size_t first_call = text.find(kCallMarker);
+        for (size_t at = first_call; at != std::string::npos;) {
+            const size_t next = text.find(kCallMarker, at + kCallMarker.size());
+            const std::string segment = text.substr(at + kCallMarker.size(), next == std::string::npos ? next : next - at - kCallMarker.size());
+            const bool last = next == std::string::npos;
+            const size_t name_end = segment.find(kArguments);
+            if (segment.starts_with(kOpen) && name_end != std::string::npos) {
+                std::string arguments = segment.substr(name_end + kArguments.size());
+                // the brace that closes the call is not part of the arguments; while more may follow, a
+                // closing brace at the end is held back, as it may be that one
+                if (!arguments.empty() && arguments.back() == '}') {
+                    arguments.pop_back();
+                }
+                reply.tool_calls.push_back(ToolCall{"", "function", {segment.substr(kOpen.size(), name_end - kOpen.size()), arguments}});
+            } else if (!(partial && last)) {
+                reply.unparsed = true;   // a call marker that no call follows
+            }
+            at = next;
+        }
+        if (first_call != std::string::npos) {
+            text.resize(first_call);
+        }
+        const size_t answer = text.find(kMarkers[kAnswer]);
+        if (answer != std::string::npos) {
+            reply.reasoning = text.substr(0, answer);
+            reply.content = text.substr(answer + std::string_view(kMarkers[kAnswer]).size());
+        } else if (channels_ && partial && first_call == std::string::npos) {
+            reply.reasoning = text;   // the thinking comes first; the marker of the answer is still to come
+        } else {
+            reply.content = text;
+        }
+        return reply;
+    }
+
+private:
+    bool channels_;
+};
+
+std::string tools_header(const PromptOptions & options) {
+    if (options.tools.empty()) {
+        return {};
+    }
+    std::string out = std::string(kMarkers[0]) + "\ntools:";
+    for (const Json & tool : options.tools) {
+        out += " " + (tool.is_object() && tool.contains("name") && tool.at("name").is_string() ? tool.at("name").get<std::string>() : "?");
+    }
+    return out + kMarkers[4] + "\n";
 }
 
-std::optional<std::vector<Token>> FakeEngine::continue_prompt(const std::vector<Message> & messages, size_t last_reply,
-                                                               const std::vector<Token> & prefix) {
+}   // namespace
+
+// The script of the fake model, read from the last user message when the request has tools:
+//   "CALL <name> <json>"           the reply is that call; several, separated by " ; ", are several calls
+//   "BADCALL <name>"               a call whose arguments are not JSON
+//   "SAY <text> CALL <name> <json>" an answer, then the call
+Prompt FakeEngine::prompt_of(std::vector<Token> tokens, const std::vector<Message> & messages, const PromptOptions & options) const {
+    Prompt prompt;
+    prompt.tokens = std::move(tokens);
+    prompt.parser = std::make_shared<FakeParser>(cfg_.channels);
+    auto constraint = std::make_shared<FakeConstraint>();
+    if (!options.tools.empty() && options.tool_choice != "none" && !messages.empty() && messages.back().role == Role::user) {
+        std::string script = messages.back().text;
+        std::string said;
+        if (script.starts_with("SAY ")) {
+            const size_t call = script.find(" CALL ");
+            said = script.substr(4, call == std::string::npos ? call : call - 4);
+            script = call == std::string::npos ? std::string() : script.substr(call + 1);
+        }
+        std::string calls;
+        size_t count = 0;
+        while (script.starts_with("CALL ") || script.starts_with("BADCALL ")) {
+            const bool bad = script.starts_with("BADCALL ");
+            const size_t end = script.find(" ; ");
+            const std::string one = script.substr(bad ? 8 : 5, end == std::string::npos ? end : end - (bad ? 8 : 5));
+            const size_t space = one.find(' ');
+            const std::string name = one.substr(0, space);
+            const Json arguments = space == std::string::npos ? Json::object() : Json::parse(one.substr(space + 1), nullptr, false);
+            calls += std::string(kMarkers[kCall]) + "{\"name\":\"" + name + "\",\"arguments\":" +
+                     (bad || arguments.is_discarded() ? std::string("{\"broken\": ") : arguments.dump()) + "}";
+            count++;
+            script = end == std::string::npos ? std::string() : script.substr(end + 3);
+            if (!options.parallel_tool_calls) {
+                break;
+            }
+        }
+        if (count > 0) {
+            constraint->forced = said + calls;
+        }
+    }
+    prompt.constraint = constraint;
+    return prompt;
+}
+
+Prompt FakeEngine::render_prompt(const std::vector<Message> & messages, const PromptOptions & options) {
+    const bool garble = garble_;
+    garble_ = false;
+    return prompt_of(tokenize(tools_header(options) + render(messages, true, garble)), messages, options);
+}
+
+std::optional<Prompt> FakeEngine::continue_prompt(const std::vector<Message> & messages, size_t last_reply, const std::vector<Token> & prefix,
+                                                  const PromptOptions & options) {
     if (lose_reply_) {
         lose_reply_ = false;
         return std::nullopt;
@@ -178,8 +301,11 @@ std::optional<std::vector<Token>> FakeEngine::continue_prompt(const std::vector<
     std::vector<Token> out = prefix;
     const std::vector<Token> tail_tokens = tokenize(tail);
     out.insert(out.end(), tail_tokens.begin(), tail_tokens.end());
-    return out;
+    return prompt_of(std::move(out), messages, options);
 }
+
+bool FakeEngine::is_end(Token token) const { return token == kEos; }
+
 
 MemoryPicture FakeEngine::memory_picture() {
     MemoryPicture p;
@@ -239,6 +365,7 @@ void FakeEngine::prefill(ContextId ctx, const std::vector<Token> & tokens) {
                  " from position 0: " + feed_list(tokens.data(), tokens.size(), 0));
     }
     c.tokens = tokens;
+    c.logits = !tokens.empty();
 }
 
 std::vector<uint8_t> FakeEngine::save_state(ContextId ctx) {
@@ -311,19 +438,76 @@ bool FakeEngine::reload_state(ContextId ctx, const std::vector<uint8_t> & state,
 
 bool FakeEngine::context_holds(ContextId ctx, size_t n_tokens) { return at(ctx).tokens.size() == n_tokens; }
 
-Generation FakeEngine::continue_generation(ContextId ctx, const std::vector<Token> & new_tokens, const GenParams & params) {
-    Ctx & c = at(ctx);
-    if (c.tokens.size() + new_tokens.size() + size_t(params.max_tokens) + closing_headroom() > c.n_ctx) {
-        throw EngineException(EngineError::engine, "fake: the request does not fit into the context");
-    }
-    if (cfg_.debug_feed) {
-        log_line("eval ctx=" + std::to_string(ctx) + " n_ctx=" + std::to_string(c.n_ctx) + " pos_max_before=" + std::to_string(int64_t(c.tokens.size()) - 1) +
-                 " state_bytes=" + std::to_string(c.tokens.empty() ? 0 : save_state(ctx).size()) + " new_tokens=" + std::to_string(new_tokens.size()) +
-                 ": " + feed_list(new_tokens.data(), new_tokens.size(), int64_t(c.tokens.size())));
-    }
-    c.tokens.insert(c.tokens.end(), new_tokens.begin(), new_tokens.end());
+size_t FakeEngine::held(ContextId ctx) { return at(ctx).tokens.size(); }
 
-    // Deterministic: a function of the whole sequence and of the sampling parameters.
+void FakeEngine::clear(ContextId ctx) {
+    Ctx & c = at(ctx);
+    c.tokens.clear();
+    c.logits = false;
+}
+
+void FakeEngine::decode(std::span<const Feed> feeds) {
+    evaluations_++;
+    if (cfg_.step_us > 0) {
+        usleep(cfg_.step_us);
+    }
+    for (const Feed & feed : feeds) {
+        Ctx & c = at(feed.ctx);
+        if (c.tokens.size() + feed.n + closing_headroom() > c.n_ctx) {
+            throw EngineException(EngineError::engine, "fake: the tokens do not fit into the context");
+        }
+        if (cfg_.debug_feed && feed.n > 1) {
+            log_line("eval ctx=" + std::to_string(feed.ctx) + " n_ctx=" + std::to_string(c.n_ctx) + " pos_max_before=" +
+                     std::to_string(int64_t(c.tokens.size()) - 1) + " state_bytes=" + std::to_string(c.tokens.empty() ? 0 : save_state(feed.ctx).size()) +
+                     " new_tokens=" + std::to_string(feed.n) + ": " + feed_list(feed.tokens, feed.n, int64_t(c.tokens.size())));
+        }
+        c.tokens.insert(c.tokens.end(), feed.tokens, feed.tokens + feed.n);
+        c.logits = feed.logits;
+    }
+}
+
+SamplerId FakeEngine::create_sampler(const Prompt & prompt, const GenParams & params) {
+    Sampler s;
+    s.params = params;
+    if (prompt.constraint) {
+        s.forced = std::static_pointer_cast<const FakeConstraint>(prompt.constraint)->forced;
+    }
+    const SamplerId id = next_sampler_++;
+    samplers_.emplace(id, std::move(s));
+    return id;
+}
+
+void FakeEngine::free_sampler(SamplerId sampler) {
+    if (samplers_.erase(sampler) != 1) {
+        throw EngineException(EngineError::engine, "fake: free of an unknown sampler");
+    }
+}
+
+Token FakeEngine::sample(ContextId ctx, SamplerId sampler) {
+    Ctx & c = at(ctx);
+    const auto it = samplers_.find(sampler);
+    if (it == samplers_.end()) {
+        throw EngineException(EngineError::engine, "fake: unknown sampler");
+    }
+    if (!c.logits) {
+        throw EngineException(EngineError::engine, "fake: the context has no logits to sample from");
+    }
+    c.logits = false;
+    Sampler & s = it->second;
+    if (!s.planned) {
+        s.plan = plan(c, s);
+        s.planned = true;
+    }
+    return s.next < s.plan.size() ? s.plan[s.next++] : kEos;
+}
+
+// The whole reply, decided when its first token is sampled: a function of the sequence the context
+// holds at that moment (the prompt) and of the sampling parameters.
+std::vector<Token> FakeEngine::plan(const Ctx & c, const Sampler & s) const {
+    if (!s.forced.empty()) {
+        return tokenize(s.forced);
+    }
+    const GenParams & params = s.params;
     Sha256 h;
     h.update("kv-fake-generation-v1");
     std::vector<uint8_t> bytes;
@@ -353,8 +537,6 @@ Generation FakeEngine::continue_generation(ContextId ctx, const std::vector<Toke
         return x * 0x2545F4914F6CDD1Dull;
     };
     // At most `max_tokens` tokens (one byte is one token here): words are appended while they fit.
-    // The count is a function of the sequence and the parameters, so the same conversation always
-    // gives the same reply.
     const size_t budget = size_t(params.max_tokens) >= 5 ? size_t(params.max_tokens) - size_t(next() % std::min<size_t>(size_t(params.max_tokens), 5))
                                                          : size_t(params.max_tokens);
     static constexpr std::array<const char *, 16> kWords = {"alpha", "bravo",  "charlie", "delta",  "echo",   "foxtrot", "golf",
@@ -375,33 +557,20 @@ Generation FakeEngine::continue_generation(ContextId ctx, const std::vector<Toke
     if (text.empty()) {   // a budget shorter than the first word
         text.assign(budget, char('a' + next() % 26));
     }
-    Generation g;
-    g.text = text;
-    g.tokens = tokenize(text);
+    std::vector<Token> out = tokenize(text);
     if (cfg_.channels) {
-        // the thinking is the first half of the words (none when the reply is a single word)
-        const size_t half = std::count(text.begin(), text.end(), ' ') / 2;
+        // the thinking is the first half of the words (none when the reply is a single word): the space
+        // between the halves becomes the marker of the answer
+        const size_t half = size_t(std::count(text.begin(), text.end(), ' ')) / 2;
         size_t spaces = 0;
-        size_t cut = std::string::npos;
-        for (size_t i = 0; i < text.size() && cut == std::string::npos; i++) {
-            spaces += text[i] == ' ';
-            cut = spaces > half ? i + 1 : std::string::npos;
+        for (size_t i = 0; i < text.size(); i++) {
+            if (text[i] == ' ' && spaces++ == half) {
+                out[i] = Token(kMarkerBase + kAnswer);
+                break;
+            }
         }
-        if (cut != std::string::npos) {
-            g.reasoning = text.substr(0, cut - 1);
-            g.content = text.substr(cut);
-        } else {
-            g.content = text;
-        }
-    } else {
-        g.content = text;
     }
-    g.stopped_at_limit = budget == size_t(params.max_tokens);
-    // the last sampled token stays pending: the context holds everything but it
-    const size_t fed = g.stopped_at_limit && !g.tokens.empty() ? g.tokens.size() - 1 : g.tokens.size();
-    c.tokens.insert(c.tokens.end(), g.tokens.begin(), g.tokens.begin() + std::ptrdiff_t(fed));
-    g.held = c.tokens.size();
-    return g;
+    return out;
 }
 
 }   // namespace kv

@@ -35,6 +35,7 @@ struct Options {
     int tokens = 64;
     int ubatch = 64;
     int batch = 2048;
+    int swa_full = 0;   // 1: the sliding-window cache keeps every token (the library default)
 };
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -57,6 +58,7 @@ Options parse(int argc, char ** argv) {
         else if (k == "--tokens") o.tokens = std::stoi(v);
         else if (k == "--ubatch") o.ubatch = std::stoi(v);
         else if (k == "--batch") o.batch = std::stoi(v);
+        else if (k == "--swa-full") o.swa_full = std::stoi(v);
         else die("unknown option " + k);
     }
     if (o.model.empty() || (o.mode != "rr" && o.mode != "threads" && o.mode != "batch") || o.streams < 1) {
@@ -165,7 +167,7 @@ int main(int argc, char ** argv) {
         p.type_k = GGML_TYPE_F16;
         p.type_v = GGML_TYPE_F16;
         p.offload_kqv = true;
-        p.swa_full = false;
+        p.swa_full = o.swa_full != 0;
         p.kv_unified = false;
         p.no_perf = true;
         llama_context * ctx = llama_init_from_model(model, p);
@@ -234,10 +236,10 @@ int main(int argc, char ** argv) {
     const double t_decode = now() - t1;
 
     const double aggregate = double(steps) * o.streams / t_decode;
-    std::printf("{\"mode\":\"%s\",\"streams\":%d,\"depth\":%d,\"tokens\":%d,\"ubatch\":%d,\"n_ctx_per_stream\":%u,"
+    std::printf("{\"mode\":\"%s\",\"streams\":%d,\"depth\":%d,\"tokens\":%d,\"ubatch\":%d,\"swa_full\":%d,\"n_ctx_per_stream\":%u,"
                 "\"prefill_tok_s\":%.1f,\"decode_aggregate_tok_s\":%.2f,\"decode_per_stream_tok_s\":%.2f,\"first_tokens\":[",
-                o.mode.c_str(), o.streams, o.depth, o.tokens, o.ubatch, per_stream, double(o.depth) * o.streams / t_prefill, aggregate,
-                aggregate / o.streams);
+                o.mode.c_str(), o.streams, o.depth, o.tokens, o.ubatch, o.swa_full, per_stream, double(o.depth) * o.streams / t_prefill,
+                aggregate, aggregate / o.streams);
     for (size_t i = 0; i < streams.size(); i++) {
         std::printf("%s[", i ? "," : "");
         for (size_t j = 0; j < streams[i].out.size() && j < 32; j++) {

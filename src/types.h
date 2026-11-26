@@ -48,21 +48,49 @@ struct GenParams {
     double temperature = 0.0;   // 0 = greedy
     std::optional<double> top_p;
     std::optional<int32_t> top_k;
+    std::optional<double> min_p;
     std::optional<uint32_t> seed;
+    double frequency_penalty = 0.0;
+    double presence_penalty = 0.0;
+    std::vector<std::string> stop;   // generation ends before the first of these appears in the answer
 };
+
+// What, besides the messages, changes the prompt and the way the model's output is read: the tools.
+// A session remembers key() of the options its tokens were rendered with; a turn with other options
+// cannot continue from its state.
+struct PromptOptions {
+    Json tools = Json::array();          // [{"name", "description", "parameters"}], as received
+    std::string tool_choice = "auto";    // auto | none | required
+    bool parallel_tool_calls = true;
+    std::string key() const;             // SHA-256 (hex) of the canonical JSON of the options
+};
+
+// What the model wrote, split by the model's own parser.
+struct ParsedReply {
+    std::string content;
+    std::string reasoning;
+    std::vector<ToolCall> tool_calls;
+    bool unparsed = false;   // the parser could not read the output: `content` is its text without the model's markers
+};
+
+// The place of a turn in the queue, and its share of the evaluations while others are active.
+enum class Priority { low, normal, high };
 
 struct CreateSessionRequest {
     uint32_t context_tokens = 8192;
 };
 
 struct PatchSessionRequest {
-    Tier target = Tier::vram;
+    std::optional<Tier> tier;
+    std::optional<uint32_t> context_tokens;
 };
 
 struct ContinuationRequest {
     std::optional<std::string> etag;
     std::vector<Message> messages;
     GenParams gen;
+    PromptOptions options;
+    bool stream = false;   // the reply as server-sent events
 };
 
 struct Issue {
@@ -81,12 +109,16 @@ public:
     const std::string & message() const { return message_; }
     Json to_json() const;   // {"error": {"code": string, "message": string, "details": [objects]}}
     const char * what() const noexcept override { return message_.c_str(); }
+    // seconds a client should wait before it retries (the Retry-After header); 0: no hint
+    ApiError & retry_after(int seconds) { retry_after_ = seconds; return *this; }
+    int retry_after() const { return retry_after_; }
 
 private:
     int status_;
     std::string code_;
     std::string message_;
     std::vector<Issue> details_;
+    int retry_after_ = 0;
 };
 
 }   // namespace kv

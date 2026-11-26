@@ -19,6 +19,11 @@ struct LlamaEngineConfig {
     // and about 0.4 GiB with 64 (results/agent-store-test.md, section 6). Small = more sessions.
     uint32_t n_ubatch = 64;
     uint32_t max_context_tokens = 65536;
+    // true: one context holds every live session as a sequence of its own (`slots` of them, each with
+    // `slot_context_tokens` of capacity), and one evaluation serves all of them. false: one context per session.
+    bool batching = false;
+    uint32_t slots = 4;
+    uint32_t slot_context_tokens = 16384;
     // Loads the vocabulary and the chat template only: no weights, no GPU, no context. For the offline
     // tests of rendering and parsing (kv-offline-tests).
     bool vocab_only = false;
@@ -30,9 +35,5 @@ struct LlamaEngineConfig {
 // Loads the model (blocks for tens of seconds) and returns the engine. Throws std::runtime_error
 // when the model cannot be loaded.
 std::unique_ptr<Engine> make_llama_engine(const LlamaEngineConfig & config);
-
-class ReplySplitter;
-// For the offline tests: the parser of the model's output, from the prompt the engine applied last.
-const ReplySplitter & llama_reply_splitter(const Engine & engine);
 
 }   // namespace kv

@@ -45,8 +45,11 @@ private:
 
 // Each returns the request when `v.failed()` is false afterwards (fields of a failed request are unspecified).
 CreateSessionRequest validate_create_session(const Json & body, const Limits & limits, Validator & v);
-PatchSessionRequest validate_patch_session(const Json & body, Validator & v);
+PatchSessionRequest validate_patch_session(const Json & body, const Limits & limits, Validator & v);
 ContinuationRequest validate_continuation(const Json & body, const Limits & limits, Validator & v);
+
+bool is_session_id(const std::string & id);                           // 32 lowercase hexadecimal digits
+bool priority_from(const std::string & text, Priority & priority);    // low | normal | high
 
 // The validated view of a message that was accepted earlier (stored in a session).
 Message message_view(const Json & message);

@@ -3,6 +3,9 @@
 #include <httplib.h>
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <ctime>
 #include <functional>
 #include <optional>
 #include <set>
@@ -18,6 +21,10 @@ constexpr char kJsonType[] = "application/json";
 constexpr char kCollection[] = R"(^/sessions$)";
 constexpr char kItem[] = R"(^/sessions/([^/]+)$)";
 constexpr char kContinuation[] = R"(^/sessions/([^/]+)/continuation$)";
+
+constexpr char kStats[] = R"(^/stats$)";
+constexpr char kHealth[] = R"(^/health$)";
+constexpr size_t kHttpThreads = 64;
 
 constexpr char kCollectionMethods[] = "GET, PUT";
 constexpr char kItemMethods[] = "GET, DELETE, PATCH";
@@ -36,6 +43,9 @@ void send_json(Response & res, int status, const Json & body, const std::string 
 }
 
 void send_error(Response & res, const ApiError & error) {
+    if (error.retry_after() > 0) {
+        res.set_header("Retry-After", std::to_string(error.retry_after()));
+    }
     send_json(res, error.status(), error.to_json(), "");
 }
 
@@ -153,18 +163,6 @@ std::optional<std::vector<ETag>> read_if_match(const Request & req) {
     return tags;
 }
 
-bool is_session_id(const std::string & id) {
-    if (id.size() != 32) {
-        return false;
-    }
-    for (const char c : id) {
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 std::string session_id(const Request & req) {
     const std::string id = req.matches[1].str();
     if (!is_session_id(id)) {
@@ -215,18 +213,236 @@ void delete_session(Service & service, const Request & req, Response & res) {
 void patch_session(Service & service, const Request & req, Response & res) {
     const std::string id = session_id(req);
     const PatchSessionRequest request = parse_request(
-        req, false, service.limits(), [](const Json & body, const Limits &, Validator & v) { return validate_patch_session(body, v); });
-    const Json session = service.patch_session(id, request.target);
+        req, false, service.limits(), [](const Json & body, const Limits & limits, Validator & v) { return validate_patch_session(body, limits, v); });
+    const Json session = service.patch_session(id, request);
     send_json(res, 200, session, member(session, "etag"));
 }
+
+void get_stats(Service & service, const Request &, Response & res) { send_json(res, 200, service.stats(), ""); }
+
+void get_health(Service &, const Request &, Response & res) { send_json(res, 200, Json{{"status", "ok"}}, ""); }
+
+// The id of a request: the client's X-Request-Id when it is a plain token, else a new one. It is
+// echoed in the response and written in every log line of the request.
+std::string request_id_of(const Request & req) {
+    const std::string given = req.get_header_value("X-Request-Id");
+    const bool usable = !given.empty() && given.size() <= 64 && std::all_of(given.begin(), given.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_' || c == '.';
+    });
+    return usable ? given : random_id();
+}
+
+// ---- the continuation as a stream of server-sent events ---------------------------------------------
+//
+//   event: start            the turn passed its preconditions and has its context
+//   event: delta            {"reasoning_content": "..."} or {"content": "..."}: text the model wrote
+//   event: tool_call        {"index", "id", "name"}: the model began a call
+//   event: tool_call_delta  {"index", "arguments": "..."}: the next fragment of its JSON arguments
+//   event: tool_call_done   {"index", "id", "name", "arguments", "valid"}: the call is complete; `valid` is
+//                           false when the arguments are not a JSON object
+//   event: done             the body of the response without stream: etag, message, usage, diagnostics
+//   event: error            an error object; the stream ends
+//
+// Nothing that was sent is taken back: text that could be the beginning of a stop string is held until
+// it is decided, and a UTF-8 character is never cut.
+class EventStream {
+public:
+    explicit EventStream(TurnPtr turn) : turn_(std::move(turn)) {}
+
+    std::string first() const {
+        const Turn::Start & start = turn_->start();
+        return event("start", Json{{"session", start.session},
+                                    {"state_source", start.state_source},
+                                    {"prompt_tokens", start.prompt_tokens},
+                                    {"cached_tokens", start.cached_tokens},
+                                    {"tier", "vram"},
+                                    {"context_tokens", start.context_tokens}});
+    }
+
+    // The events for what was sampled since the last call. `over`: the turn has ended.
+    std::string next(const std::vector<Token> & fresh, bool over) {
+        tokens_.insert(tokens_.end(), fresh.begin(), fresh.end());
+        std::string out;
+        if (!over) {
+            if (fresh.empty() || !turn_->parser()) {
+                return out;
+            }
+            ParsedReply reply = turn_->parser()->parse(tokens_, true);
+            // a stop string that is complete is cut here already: the turn ends with the next round
+            const std::vector<std::string> & stop = turn_->request().gen.stop;
+            if (!cut_at_stop(reply.content, stop)) {
+                reply.content.resize(safe_length(reply.content, stop));
+            }
+            emit(reply, false, out);
+            return out;
+        }
+        Json result;
+        try {
+            result = turn_->result();
+        } catch (const ApiError & e) {
+            return event("error", e.to_json());
+        } catch (const std::exception &) {
+            return event("error", ApiError(500, "internal_error", "an internal error occurred; its details are in the server log").to_json());
+        }
+        // the committed message is the authority for what the stream still owes
+        const Json & message = result.at("message");
+        ParsedReply reply;
+        reply.content = message.at("content").get<std::string>();
+        reply.reasoning = message.value("reasoning_content", std::string());
+        if (message.contains("tool_calls")) {
+            for (const Json & call : message.at("tool_calls")) {
+                reply.tool_calls.push_back(ToolCall{call.at("id").get<std::string>(), "function",
+                                                    {call.at("function").at("name").get<std::string>(), call.at("function").at("arguments").get<std::string>()}});
+            }
+        }
+        emit(reply, true, out);
+        out += event("done", result);
+        return out;
+    }
+
+private:
+    static std::string event(const char * name, const Json & data) { return std::string("event: ") + name + "\ndata: " + data.dump() + "\n\n"; }
+
+    // what `text` adds to what was sent; nothing when it does not extend it
+    static std::string added(const std::string & text, const std::string & sent) {
+        if (text.size() <= sent.size() || text.compare(0, sent.size(), sent) != 0) {
+            return {};
+        }
+        std::string more = text.substr(sent.size());
+        // never cut a UTF-8 character: its remaining bytes come with the next token
+        size_t lead = more.size();
+        while (lead > 0 && more.size() - lead < 3 && (static_cast<unsigned char>(more[lead - 1]) & 0xC0) == 0x80) {
+            lead--;
+        }
+        if (lead > 0) {
+            const unsigned char c = static_cast<unsigned char>(more[lead - 1]);
+            const size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+            if (more.size() - (lead - 1) < need) {
+                more.resize(lead - 1);
+            }
+        }
+        return more;
+    }
+
+    struct Call {
+        bool announced = false;
+        bool done = false;
+        std::string sent;   // the arguments sent so far
+    };
+
+    void emit(const ParsedReply & reply, bool final, std::string & out) {
+        const std::string reasoning = added(reply.reasoning, reasoning_sent_);
+        if (!reasoning.empty()) {
+            reasoning_sent_ += reasoning;
+            out += event("delta", Json{{"reasoning_content", reasoning}});
+        }
+        const std::string content = added(reply.content, content_sent_);
+        if (!content.empty()) {
+            content_sent_ += content;
+            out += event("delta", Json{{"content", content}});
+        }
+        if (calls_.size() < reply.tool_calls.size()) {
+            calls_.resize(reply.tool_calls.size());
+        }
+        for (size_t i = 0; i < reply.tool_calls.size(); i++) {
+            const ToolCall & call = reply.tool_calls[i];
+            Call & state = calls_[i];
+            // a call is complete when the next one began, or the turn ended
+            const bool complete = final || i + 1 < reply.tool_calls.size();
+            // its name is complete once its arguments began
+            if (!state.announced && (complete || !call.function.arguments.empty())) {
+                state.announced = true;
+                out += event("tool_call", Json{{"index", i}, {"id", turn_->tool_call_id(i)}, {"name", call.function.name}});
+            }
+            if (state.announced && !state.done) {
+                const std::string fragment = added(call.function.arguments, state.sent);
+                if (!fragment.empty()) {
+                    state.sent += fragment;
+                    out += event("tool_call_delta", Json{{"index", i}, {"arguments", fragment}});
+                }
+                if (complete) {
+                    state.done = true;
+                    out += event("tool_call_done", Json{{"index", i},
+                                                         {"id", turn_->tool_call_id(i)},
+                                                         {"name", call.function.name},
+                                                         {"arguments", call.function.arguments},
+                                                         {"valid", Json::parse(call.function.arguments, nullptr, false).is_object()}});
+                }
+            }
+        }
+    }
+
+    TurnPtr turn_;
+    std::vector<Token> tokens_;
+    std::string reasoning_sent_, content_sent_;
+    std::vector<Call> calls_;
+};
 
 void post_continuation(Service & service, const Request & req, Response & res) {
     const std::string id = session_id(req);
     const std::optional<std::vector<ETag>> if_match = read_if_match(req);
-    const ContinuationRequest request = parse_request(
+    ContinuationRequest request = parse_request(
         req, false, service.limits(),
         [](const Json & body, const Limits & limits, Validator & v) { return validate_continuation(body, limits, v); });
-    const Json result = service.continuation(id, request, if_match);
+
+    TurnRequest turn_request;
+    turn_request.request_id = res.get_header_value("X-Request-Id");
+    turn_request.session = id;
+    turn_request.etag = request.etag;
+    turn_request.if_match = if_match;
+    turn_request.messages = std::move(request.messages);
+    turn_request.gen = request.gen;
+    turn_request.options = std::move(request.options);
+    const std::string priority = req.get_header_value("X-Priority");
+    if (!priority.empty() && !priority_from(priority, turn_request.priority)) {
+        throw ApiError(400, "invalid_priority", "X-Priority must be one of: low, normal, high");
+    }
+
+    const TurnPtr turn = service.submit(std::move(turn_request));
+    // Until the turn has its context, a failure is an ordinary error response (404, 409, 412, 428, ...).
+    turn->wait_started();
+
+    if (request.stream) {
+        auto stream = std::make_shared<EventStream>(turn);
+        auto have = std::make_shared<size_t>(0);
+        auto opened = std::make_shared<bool>(false);
+        res.status = 200;
+        res.set_header("X-Accel-Buffering", "no");
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [turn, stream, have, opened](size_t, httplib::DataSink & sink) {
+                if (!*opened) {
+                    *opened = true;
+                    const std::string first = stream->first();
+                    if (!sink.write(first.data(), first.size())) {
+                        turn->cancel();
+                        return false;
+                    }
+                }
+                std::vector<Token> fresh;
+                const bool over = turn->wait_tokens(*have, std::chrono::milliseconds(250), fresh);
+                *have += fresh.size();
+                const std::string events = stream->next(fresh, over);
+                if (!sink.is_writable() || (!events.empty() && !sink.write(events.data(), events.size()))) {
+                    turn->cancel();   // the client is gone: the generation stops
+                    return false;
+                }
+                if (over) {
+                    sink.done();
+                }
+                return true;
+            },
+            [turn](bool) { turn->cancel(); });   // after the end of the turn this changes nothing
+        return;
+    }
+
+    std::vector<Token> ignored;
+    while (!turn->wait_tokens(SIZE_MAX, std::chrono::milliseconds(250), ignored)) {
+        if (req.is_connection_closed && req.is_connection_closed()) {
+            turn->cancel();   // the client is gone: the generation stops
+        }
+    }
+    const Json result = turn->result();   // throws the error of a turn that failed
     send_json(res, 200, result, member(result, "etag"));
 }
 
@@ -234,11 +450,23 @@ void post_continuation(Service & service, const Request & req, Response & res) {
 template <typename Handler>
 httplib::Server::Handler guarded(Service & service, Handler handler) {
     return [&service, handler](const Request & req, Response & res) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string request_id = request_id_of(req);
         res.set_header("Cache-Control", "no-store");
+        res.set_header("X-Request-Id", request_id);
+        const auto done = [&] {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            log_line("request id=" + request_id + " method=" + req.method + " path=" + req.path + " status=" + std::to_string(res.status) +
+                     " ms=" + std::to_string(int64_t(ms)));
+        };
         try {
             handler(service, req, res);
+            done();
+            return;
         } catch (const ApiError & e) {
             send_error(res, e);
+            done();
+            return;
         } catch (const std::exception & e) {
             log_line("internal error in " + req.method + " " + req.path + ": " + e.what());
             send_error(res, ApiError(500, "internal_error", "an internal error occurred; its details are in the server log"));
@@ -323,6 +551,11 @@ HttpServer::HttpServer(Service & service, const HttpConfig & config) : impl_(std
     svr.Delete(kItem, guarded(service, delete_session));
     svr.Patch(kItem, guarded(service, patch_session));
     svr.Post(kContinuation, guarded(service, post_continuation));
+    svr.Get(kStats, guarded(service, get_stats));
+    svr.Get(kHealth, guarded(service, get_health));
+    svr.Post(kStats, method_not_allowed("GET"));
+    // a stream holds its thread for as long as it lasts
+    svr.new_task_queue = [] { return new httplib::ThreadPool(kHttpThreads); };
 
     // A known path with another method is 405, with the methods that exist.
     svr.Post(kCollection, method_not_allowed(kCollectionMethods));

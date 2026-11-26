@@ -106,9 +106,9 @@ KV_TEST(validation_create_session) {
 
 KV_TEST(validation_patch_session) {
     Validator v;
-    KV_CHECK(validate_patch_session(parse(R"({"tier":"disk"})"), v).target == Tier::disk);
-    KV_CHECK(validate_patch_session(parse(R"({"tier":"memory"})"), v).target == Tier::memory);
-    KV_CHECK(validate_patch_session(parse(R"({"tier":"vram"})"), v).target == Tier::vram);
+    KV_CHECK(validate_patch_session(parse(R"({"tier":"disk"})"), Limits(), v).tier == Tier::disk);
+    KV_CHECK(validate_patch_session(parse(R"({"tier":"memory"})"), Limits(), v).tier == Tier::memory);
+    KV_CHECK(validate_patch_session(parse(R"({"tier":"vram"})"), Limits(), v).tier == Tier::vram);
     KV_CHECK(!v.failed());
 
     const Case cases[] = {
@@ -117,11 +117,12 @@ KV_TEST(validation_patch_session) {
         {R"({"tier":"VRAM"})", "tier", "enum"},
         {R"({"tier":1})", "tier", "type"},
         {R"({"tier":"disk","other":true})", "other", "unknown_field"},
-        {R"({"tier":"disk","context_tokens":2048})", "context_tokens", "unknown_field"},
+        {R"({"tier":"disk","context_tokens":12})", "context_tokens", "range"},
+        {R"({"context_tokens":"2048"})", "context_tokens", "type"},
         {R"(["disk"])", "", "type"},
     };
     for (const Case & c : cases) {
-        const Issues issues = issues_of(parse(c.body), [](const Json & j, Validator & v) { validate_patch_session(j, v); });
+        const Issues issues = issues_of(parse(c.body), [](const Json & j, Validator & v) { validate_patch_session(j, Limits(), v); });
         KV_CHECK_EQ(issues.size(), size_t(1));
         if (issues.size() == 1) {
             KV_CHECK_EQ(issues[0].first, std::string(c.field));
@@ -214,7 +215,8 @@ KV_TEST(validation_continuation_rejects) {
         {R"({"messages":[{"role":"user","content":"x"}],"seed":4294967296})", "seed", "range"},
         {R"({"messages":[{"role":"user","content":"x"}],"top-p":0.9})", "top-p", "unknown_field"},
         {R"({"messages":[{"role":"user","content":"x"}],"n":2})", "n", "unknown_field"},
-        {R"({"messages":[{"role":"user","content":"x"}],"stream":false})", "stream", "unknown_field"},
+        {R"({"messages":[{"role":"user","content":"x"}],"stream":0})", "stream", "type"},
+        {R"({"messages":[{"role":"user","content":"x"}],"grammar":"root ::= x"})", "grammar", "unknown_field"},
         // role-specific members
         {R"({"messages":[{"role":"user","content":"x","tool_calls":[]}]})", "messages[0].tool_calls", "role_field"},
         {R"({"messages":[{"role":"user","content":"x","tool_call_id":"c"}]})", "messages[0].tool_call_id", "role_field"},

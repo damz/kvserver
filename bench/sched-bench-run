@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Runs kv-sched-bench for every mode, stream count and depth, one GPU job per run (bench/gpu-run.sh:
+the shared lock is taken and released for each run, so other jobs can go in between).
+
+    bench/sched-bench-run [--depths 4096,16384] [--streams 1,2,4] [--modes rr,batch,threads] [--tokens 96]
+
+Results: results/raw/kv-server/sched-<mode>-<streams>-<depth>.{out,err,log,mon.csv} and one line per run
+in results/raw/kv-server/sched-bench.jsonl.
+"""
+import argparse
+import json
+import os
+import pathlib
+import subprocess
+
+ROOT = pathlib.Path("/home/damz/Optimize")
+HERE = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "results/raw/kv-server"
+MODEL = ROOT / "models/inkling-2-mini/Inkling-2-Mini-IQ4_NL.gguf"
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--depths", default="4096,16384")
+    p.add_argument("--streams", default="1,2,4")
+    p.add_argument("--modes", default="rr,batch,threads")
+    p.add_argument("--tokens", type=int, default=96)
+    p.add_argument("--ubatch", type=int, default=64)
+    args = p.parse_args()
+    OUT.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, GPU_RUN_DIR=str(OUT))
+    for depth in [int(x) for x in args.depths.split(",")]:
+        for mode in args.modes.split(","):
+            for streams in [int(x) for x in args.streams.split(",")]:
+                if streams == 1 and mode != "rr":
+                    continue   # one stream is the same in every mode
+                tag = "sched-%s-%d-%d" % (mode, streams, depth)
+                cmd = [str(ROOT / "bench/gpu-run.sh"), tag, "timeout", "900", str(HERE / "bin/kv-sched-bench"), "--model", str(MODEL),
+                       "--mode", mode, "--streams", str(streams), "--depth", str(depth), "--tokens", str(args.tokens),
+                       "--ubatch", str(args.ubatch)]
+                code = subprocess.run(cmd, env=env, timeout=3600).returncode
+                text = (OUT / (tag + ".out")).read_text().strip()
+                row = {"tag": tag, "exit": code}
+                if code == 0 and text:
+                    row.update(json.loads(text.splitlines()[-1]))
+                with open(OUT / "sched-bench.jsonl", "a", encoding="utf-8") as f:
+                    f.write(json.dumps(row) + "\n")
+                print(json.dumps({k: v for k, v in row.items() if k != "first_tokens"}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

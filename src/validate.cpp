@@ -10,6 +10,8 @@ namespace {
 
 constexpr size_t kMaxIssues = 100;
 constexpr int64_t kTopKMax = 65536;
+constexpr size_t kMaxStops = 16;
+constexpr size_t kMaxTools = 256;
 
 bool role_from(const std::string & s, Role & role) {
     if (s == "system") { role = Role::system; return true; }
@@ -185,29 +187,35 @@ CreateSessionRequest validate_create_session(const Json & body, const Limits & l
     return r;
 }
 
-PatchSessionRequest validate_patch_session(const Json & body, Validator & v) {
+PatchSessionRequest validate_patch_session(const Json & body, const Limits & limits, Validator & v) {
     PatchSessionRequest r;
     if (!v.is_object(body, "")) {
         return r;
     }
-    v.reject_unknown(body, {"tier"}, "");
-    const Json * f = field(body, "tier");
-    if (!f) {
-        v.fail("tier", "required", "is required");
+    v.reject_unknown(body, {"tier", "context_tokens"}, "");
+    const Json * tier = field(body, "tier");
+    const Json * capacity = field(body, "context_tokens");
+    if (!tier && !capacity) {
+        v.fail("tier", "required", "tier or context_tokens is required");
         return r;
     }
     std::string s;
-    if (!v.get_string(*f, "tier", s)) {
-        return r;
+    if (tier && v.get_string(*tier, "tier", s)) {
+        if (s == "disk") {
+            r.tier = Tier::disk;
+        } else if (s == "memory") {
+            r.tier = Tier::memory;
+        } else if (s == "vram") {
+            r.tier = Tier::vram;
+        } else {
+            v.fail("tier", "enum", "must be one of: disk, memory, vram");
+        }
     }
-    if (s == "disk") {
-        r.target = Tier::disk;
-    } else if (s == "memory") {
-        r.target = Tier::memory;
-    } else if (s == "vram") {
-        r.target = Tier::vram;
-    } else {
-        v.fail("tier", "enum", "must be one of: disk, memory, vram");
+    if (capacity) {
+        int64_t n = 0;
+        if (v.get_int(*capacity, "context_tokens", limits.min_context_tokens, limits.max_context_tokens, n)) {
+            r.context_tokens = uint32_t(n);
+        }
     }
     return r;
 }
@@ -217,7 +225,8 @@ ContinuationRequest validate_continuation(const Json & body, const Limits & limi
     if (!v.is_object(body, "")) {
         return r;
     }
-    v.reject_unknown(body, {"etag", "messages", "max_tokens", "temperature", "top_p", "top_k", "seed"}, "");
+    v.reject_unknown(body, {"etag", "messages", "max_tokens", "temperature", "top_p", "top_k", "min_p", "seed", "frequency_penalty",
+                            "presence_penalty", "stop", "stream", "tools", "tool_choice", "parallel_tool_calls"}, "");
 
     if (const Json * e = field(body, "etag")) {
         std::string s;
@@ -241,6 +250,14 @@ ContinuationRequest validate_continuation(const Json & body, const Limits & limi
             if (auto msg = validate_message((*m)[i], "messages[" + std::to_string(i) + "]", v)) {
                 r.messages.push_back(std::move(*msg));
             }
+        }
+    }
+
+    if (const Json * f = field(body, "stream")) {
+        if (f->is_boolean()) {
+            r.stream = f->get<bool>();
+        } else {
+            v.fail("stream", "type", "must be a boolean");
         }
     }
 
@@ -274,7 +291,102 @@ ContinuationRequest validate_continuation(const Json & body, const Limits & limi
             g.seed = uint32_t(i);
         }
     }
+    if (const Json * f = field(body, "min_p")) {
+        double d = 0.0;
+        if (v.get_double(*f, "min_p", 0.0, 1.0, d)) {
+            g.min_p = d;
+        }
+    }
+    if (const Json * f = field(body, "frequency_penalty")) {
+        v.get_double(*f, "frequency_penalty", -2.0, 2.0, g.frequency_penalty);
+    }
+    if (const Json * f = field(body, "presence_penalty")) {
+        v.get_double(*f, "presence_penalty", -2.0, 2.0, g.presence_penalty);
+    }
+    if (const Json * f = field(body, "stop")) {
+        if (v.is_array(*f, "stop")) {
+            if (f->size() > kMaxStops) {
+                v.fail("stop", "range", "must contain at most " + std::to_string(kMaxStops) + " strings");
+            }
+            for (size_t k = 0; k < f->size() && k < kMaxStops; k++) {
+                std::string one;
+                const std::string path = "stop[" + std::to_string(k) + "]";
+                if (v.get_string((*f)[k], path, one)) {
+                    if (one.empty()) {
+                        v.fail(path, "empty", "must not be empty");
+                    } else {
+                        g.stop.push_back(std::move(one));
+                    }
+                }
+            }
+        }
+    }
+
+    // tools: [{"name": string, "description": string (optional), "parameters": JSON schema object (optional)}]
+    if (const Json * f = field(body, "tools")) {
+        if (v.is_array(*f, "tools")) {
+            if (f->size() > kMaxTools) {
+                v.fail("tools", "range", "must contain at most " + std::to_string(kMaxTools) + " tools");
+            }
+            std::vector<std::string> names;
+            for (size_t k = 0; k < f->size() && k < kMaxTools; k++) {
+                const std::string path = "tools[" + std::to_string(k) + "]";
+                const Json & tool = (*f)[k];
+                if (!v.is_object(tool, path)) {
+                    continue;
+                }
+                v.reject_unknown(tool, {"name", "description", "parameters"}, path);
+                std::string text;
+                if (const Json * n = field(tool, "name")) {
+                    if (v.get_string(*n, path + ".name", text)) {
+                        if (text.empty()) {
+                            v.fail(path + ".name", "empty", "must not be empty");
+                        } else if (std::find(names.begin(), names.end(), text) != names.end()) {
+                            v.fail(path + ".name", "duplicate", "two tools have this name");
+                        }
+                        names.push_back(text);
+                    }
+                } else {
+                    v.fail(path + ".name", "required", "is required");
+                }
+                if (const Json * d = field(tool, "description")) {
+                    v.get_string(*d, path + ".description", text);
+                }
+                if (const Json * p = field(tool, "parameters")) {
+                    v.is_object(*p, path + ".parameters");
+                }
+            }
+            r.options.tools = *f;
+        }
+    }
+    if (const Json * f = field(body, "tool_choice")) {
+        if (v.get_string(*f, "tool_choice", r.options.tool_choice) && r.options.tool_choice != "auto" && r.options.tool_choice != "none" &&
+            r.options.tool_choice != "required") {
+            v.fail("tool_choice", "enum", "must be one of: auto, none, required");
+        }
+    }
+    if (const Json * f = field(body, "parallel_tool_calls")) {
+        if (f->is_boolean()) {
+            r.options.parallel_tool_calls = f->get<bool>();
+        } else {
+            v.fail("parallel_tool_calls", "type", "must be a boolean");
+        }
+    }
+    if (r.options.tools.empty() && (r.options.tool_choice == "required")) {
+        v.fail("tool_choice", "no_tools", "\"required\" needs at least one tool");
+    }
     return r;
+}
+
+bool is_session_id(const std::string & id) {
+    return id.size() == 32 && std::all_of(id.begin(), id.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+bool priority_from(const std::string & text, Priority & priority) {
+    if (text == "low") { priority = Priority::low; return true; }
+    if (text == "normal") { priority = Priority::normal; return true; }
+    if (text == "high") { priority = Priority::high; return true; }
+    return false;
 }
 
 Message message_view(const Json & message) {

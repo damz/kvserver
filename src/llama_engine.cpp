@@ -1,6 +1,9 @@
-// llama_engine.cpp - the real engine on libllama. The model is loaded once and shared; every session
-// gets its own context with a single sequence (id 0, n_seq_max = 1): two sequences in one context are
-// not bit-identical for this model (results/agent-store-test.md, section 4).
+// llama_engine.cpp - the real engine on libllama. The model is loaded once and shared. By default every
+// session gets its own context with a single sequence (id 0, n_seq_max = 1), and the contexts are
+// evaluated one after the other: a sequence decoded that way is bit-identical to one decoded alone
+// (results/agent-store-test.md, section 4). With `batching`, one context holds one sequence per live
+// session and one evaluation serves all of them: more tokens per second in total, and logits that
+// depend on what shares the batch.
 //
 // Settings that matter for this model (the library defaults are wrong, see the same report):
 //   swa_full = false    a full-size sliding-window cache costs four times the VRAM
@@ -21,10 +24,14 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <vector>
 
 #include "common/chat.h"
+#include "common/sampling.h"
 #include "ggml-cuda.h"
 #include "llama.h"
 #include "reply_split.h"
@@ -109,40 +116,58 @@ std::string basename_of(const std::string & path) {
 
 }   // namespace
 
+// What a prompt leaves for the sampler: the grammar of its tools or of its response format.
+struct LlamaConstraint {
+    std::shared_ptr<const common_chat_session> session;
+};
+
 class LlamaEngine final : public Engine {
 public:
     explicit LlamaEngine(const LlamaEngineConfig & config);
     ~LlamaEngine() override;
 
     std::string tag() const override { return tag_; }
-    uint32_t max_context_tokens() const override { return cfg_.max_context_tokens; }
+    uint32_t max_context_tokens() const override { return cfg_.batching ? cfg_.slot_context_tokens : cfg_.max_context_tokens; }
     uint32_t closing_headroom() const override { return 16; }
-    std::vector<Token> render_prompt(const std::vector<Message> & messages) override { return render(messages, true); }
-    std::optional<std::vector<Token>> continue_prompt(const std::vector<Message> & messages, size_t last_reply,
-                                                      const std::vector<Token> & prefix) override;
+    Prompt render_prompt(const std::vector<Message> & messages, const PromptOptions & options) override;
+    std::optional<Prompt> continue_prompt(const std::vector<Message> & messages, size_t last_reply, const std::vector<Token> & prefix,
+                                          const PromptOptions & options) override;
+    bool is_end(Token token) const override { return llama_vocab_is_eog(vocab_, token); }
+    uint32_t prefill_chunk() const override { return cfg_.n_ubatch; }
+    bool batches() const override { return cfg_.batching; }
 
     MemoryPicture memory_picture() override;
     size_t context_bytes(ContextId ctx) override { return at(ctx).bytes; }
     ContextId create_context(uint32_t n_ctx) override;
     void free_context(ContextId ctx) override;
     uint32_t context_capacity(ContextId ctx) override { return at(ctx).n_ctx; }
+    uint32_t capacity_for(uint32_t n_ctx) const override { return cfg_.batching ? cfg_.slot_context_tokens : n_ctx; }
 
+    void clear(ContextId ctx) override;
     void prefill(ContextId ctx, const std::vector<Token> & tokens) override;
     std::vector<uint8_t> save_state(ContextId ctx) override;
     bool state_matches(const std::vector<uint8_t> & state, size_t n_tokens, std::string & why) override;
     bool load_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) override;
-    bool context_holds(ContextId ctx, size_t n_tokens) override;
+    bool context_holds(ContextId ctx, size_t n_tokens) override { return held(ctx) == n_tokens; }
+    size_t held(ContextId ctx) override;
     bool reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) override;
-    Generation continue_generation(ContextId ctx, const std::vector<Token> & new_tokens, const GenParams & params) override;
-    // the parser of the model's output, from the prompt applied last
-    const ReplySplitter & splitter() const { return splitter_; }
+
+    void decode(std::span<const Feed> feeds) override;
+    SamplerId create_sampler(const Prompt & prompt, const GenParams & params) override;
+    void free_sampler(SamplerId sampler) override;
+    Token sample(ContextId ctx, SamplerId sampler) override;
 
 private:
+    // A session's place in the model: a context of its own, or one sequence of the shared context.
     struct Ctx {
-        ContextPtr ll;      // released after `batch`: members are destroyed in reverse order
-        BatchPtr batch;
+        ContextPtr own;                 // null with --batching on
+        BatchPtr batch;                 // of `own`
+        llama_context * ll = nullptr;   // `own`, or the shared context
+        llama_seq_id seq = 0;
         uint32_t n_ctx = 0;
-        size_t bytes = 0;   // VRAM the context took on the device where it cost the most
+        size_t bytes = 0;               // VRAM the context took on the device where it cost the most; 1 for a slot
+        int32_t logits = -1;            // batch index of the logits of the last evaluation that asked for them
+        bool has_logits = false;
     };
     // what a context costs on one device: a fixed part and a part per token of capacity, fitted
     // through two contexts of different sizes
@@ -152,27 +177,30 @@ private:
         size_t fixed = 0;
         size_t per_token = 0;
     };
+    struct Sampler {
+        common_sampler_ptr chain;
+        bool first = true;   // the next sample() is the first of its generation
+    };
 
     Ctx & at(ContextId ctx);
-    void feed(llama_context * ll, llama_batch_ext * batch, const Token * tokens, size_t n, llama_pos pos0);
-    // The model's template, applied to the conversation. The result carries the prompt in parts (template
-    // text and request text), the parser for the model's output and the delimiters between messages.
-    common_chat_params apply(const std::vector<Message> & messages, bool with_generation_prompt) const;
-    // Keeps what a generation call needs to split the model's output: the parser of the prompt applied last.
-    void keep_parser(common_chat_params & applied);
+    ContextPtr new_context(uint32_t n_ctx, uint32_t n_seq);
+    // The model's template, applied to the conversation and the options of the request: the prompt in
+    // parts (template text and request text), the parser of the reply and the grammar of the sampler.
+    std::shared_ptr<const common_chat_session> apply(const std::vector<Message> & messages, const PromptOptions & options,
+                                                     bool with_generation_prompt) const;
+    Prompt prompt_of(std::vector<Token> tokens, std::shared_ptr<const common_chat_session> session) const;
     // Tokenizes the parts from `first` on: template text may contain special tokens, request text may not.
     std::vector<Token> tokenize_parts(const std::vector<common_chat_prompt_part> & rendered, size_t first) const;
-    std::vector<Token> render(const std::vector<Message> & messages, bool with_generation_prompt);
     std::vector<Token> tokenize(std::string_view text, bool add_special, bool parse_special) const;
     std::vector<size_t> free_per_device() const;
     void learn(const std::vector<size_t> & cost, uint32_t n_ctx);
     void check_state_layout();
+    void process(llama_context * ll, llama_batch_ext * batch);
 
     LlamaEngineConfig cfg_;
     std::vector<float> tensor_split_;
     ModelPtr model_;
     common_chat_templates_ptr templates_;
-    ReplySplitter splitter_;                  // splits what the model writes; from the prompt applied last
     const llama_vocab * vocab_ = nullptr;
     std::string tag_;
     int32_t n_vocab_ = 0;
@@ -180,9 +208,14 @@ private:
     int device_ = -1;            // the device on which a context costs the most: it limits the sessions
     Cost cost_;
     bool moves_supported_ = true;   // false when the state layout is not the one state_layout.h reads
+    ContextPtr shared_;             // --batching on: the one context of every session
+    BatchPtr shared_batch_;
+    std::vector<llama_seq_id> free_slots_;
     std::map<ContextId, Ctx> contexts_;
+    std::map<SamplerId, Sampler> samplers_;
     ContextId next_id_ = 1;
-    uint64_t calls_ = 1;   // generation calls, for the debug logits files
+    SamplerId next_sampler_ = 1;
+    uint64_t calls_ = 1;   // generations, for the debug logits files
 };
 
 LlamaEngine::LlamaEngine(const LlamaEngineConfig & config) : cfg_(config) {
@@ -223,33 +256,57 @@ LlamaEngine::LlamaEngine(const LlamaEngineConfig & config) : cfg_(config) {
         log_line("vocabulary only: no context is created, no state is moved (offline tests of rendering and parsing)");
         return;
     }
+    if (cfg_.batching) {
+        const std::vector<size_t> before = free_per_device();
+        shared_ = new_context(cfg_.slots * cfg_.slot_context_tokens, cfg_.slots);
+        if (!shared_) {
+            throw std::runtime_error("the shared context of " + std::to_string(cfg_.slots) + " x " + std::to_string(cfg_.slot_context_tokens) +
+                                     " tokens could not be created (see the log): fewer --slots or a smaller --slot-context-tokens");
+        }
+        shared_batch_.reset(llama_batch_ext_init(shared_.get()));
+        for (uint32_t i = cfg_.slots; i > 0; i--) {
+            free_slots_.push_back(llama_seq_id(i - 1));
+        }
+        const std::vector<size_t> after = free_per_device();
+        std::string per_device;
+        for (size_t d = 0; d < after.size(); d++) {
+            per_device += (per_device.empty() ? "" : " + ") + std::to_string((before[d] > after[d] ? before[d] - after[d] : 0) >> 20) + " MiB";
+        }
+        log_line("batching: one context of " + std::to_string(cfg_.slots) + " sequences x " + std::to_string(llama_n_ctx_seq(shared_.get())) +
+                 " tokens takes " + per_device + " of VRAM above the model");
+    }
     check_state_layout();
 }
 
 LlamaEngine::~LlamaEngine() {
+    samplers_.clear();
     contexts_.clear();
+    shared_batch_.reset();
+    shared_.reset();
     templates_.reset();
     model_.reset();
     llama_backend_free();
 }
 
 // Proves what every promotion relies on: a state that this build writes for one token parses, is
-// accepted by state_holds_tokens() and loads into a fresh context. The two contexts also calibrate the
-// VRAM estimate. When the proof fails, no state is ever trusted again (every promotion then
-// re-prefills, which is always correct).
+// accepted by state_holds_tokens() and loads into another context (or sequence). The two contexts also
+// calibrate the VRAM estimate. When the proof fails, no state is ever trusted again (every promotion
+// then re-prefills, which is always correct).
 void LlamaEngine::check_state_layout() {
     ContextId a = 0;
     ContextId b = 0;
     try {
         a = create_context(1024);
-        b = create_context(4096);
+        if (!cfg_.batching || cfg_.slots > 1) {
+            b = create_context(cfg_.batching ? 1024 : 4096);
+        }
         prefill(a, {std::max(0, llama_vocab_bos(vocab_))});
         const std::vector<uint8_t> state = save_state(a);
         std::string why;
         if (!state_matches(state, 1, why)) {
             throw std::runtime_error(why);
         }
-        if (!load_state(b, state, why) || !context_holds(b, 1)) {
+        if (b && (!load_state(b, state, why) || !context_holds(b, 1))) {
             throw std::runtime_error("the state does not load into a fresh context: " + why);
         }
         const StateLayout layout = parse_state_layout(state);
@@ -329,11 +386,29 @@ void LlamaEngine::learn(const std::vector<size_t> & cost, uint32_t n_ctx) {
 
 MemoryPicture LlamaEngine::memory_picture() {
     MemoryPicture p;
+    if (cfg_.batching) {
+        // the budget is the slots: a context costs one of them, whatever its size
+        p.known = true;
+        p.available = free_slots_.size();
+        p.fixed = 1;
+        p.per_token = 0;
+        p.total = cfg_.slots;
+        return p;
+    }
     if (n_devices_ <= 0) {
         return p;
     }
-    const std::vector<size_t> free = free_per_device();
-    p.available = *std::min_element(free.begin(), free.end());   // the device with the least room
+    size_t least = SIZE_MAX;
+    for (int d = 0; d < n_devices_; d++) {
+        size_t free = 0;
+        size_t total = 0;
+        ggml_backend_cuda_get_device_memory(d, &free, &total);
+        if (free < least) {   // the device with the least room
+            least = free;
+            p.total = total;
+        }
+    }
+    p.available = least;
     if (cost_.low) {
         p.known = true;
         p.fixed = cost_.fixed;
@@ -342,17 +417,12 @@ MemoryPicture LlamaEngine::memory_picture() {
     return p;
 }
 
-ContextId LlamaEngine::create_context(uint32_t n_ctx) {
-    if (n_ctx > cfg_.max_context_tokens) {
-        throw EngineException(EngineError::engine, "llama: the context is larger than the engine allows");
-    }
-    const std::vector<size_t> before = free_per_device();
-
+ContextPtr LlamaEngine::new_context(uint32_t n_ctx, uint32_t n_seq) {
     llama_context_params p = llama_context_default_params();
     p.n_ctx = n_ctx;
     p.n_batch = std::max(cfg_.n_batch, cfg_.n_ubatch);
     p.n_ubatch = cfg_.n_ubatch;
-    p.n_seq_max = 1;
+    p.n_seq_max = n_seq;
     p.n_threads = cfg_.threads;
     p.n_threads_batch = cfg_.threads;
     p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;   // on with this build
@@ -362,14 +432,41 @@ ContextId LlamaEngine::create_context(uint32_t n_ctx) {
     p.swa_full = false;
     p.kv_unified = false;
     p.no_perf = true;
+    return ContextPtr(llama_init_from_model(model_.get(), p));
+}
+
+ContextId LlamaEngine::create_context(uint32_t n_ctx) {
+    if (cfg_.batching) {
+        if (n_ctx > cfg_.slot_context_tokens) {
+            throw EngineException(EngineError::engine, "llama: the context is larger than a slot (--slot-context-tokens)");
+        }
+        if (free_slots_.empty()) {
+            throw EngineException(EngineError::no_memory, "llama: every slot of the shared context is taken");
+        }
+        Ctx ctx;
+        ctx.ll = shared_.get();
+        ctx.seq = free_slots_.back();
+        free_slots_.pop_back();
+        ctx.n_ctx = cfg_.slot_context_tokens;
+        ctx.bytes = 1;
+        llama_memory_seq_rm(llama_get_memory(ctx.ll), ctx.seq, -1, -1);
+        const ContextId id = next_id_++;
+        contexts_.emplace(id, std::move(ctx));
+        return id;
+    }
+    if (n_ctx > cfg_.max_context_tokens) {
+        throw EngineException(EngineError::engine, "llama: the context is larger than the engine allows");
+    }
+    const std::vector<size_t> before = free_per_device();
 
     Ctx ctx;
-    ctx.ll.reset(llama_init_from_model(model_.get(), p));
-    if (!ctx.ll) {
+    ctx.own = new_context(n_ctx, 1);
+    if (!ctx.own) {
         throw EngineException(LogCapture::mentions_memory() ? EngineError::no_memory : EngineError::engine,
                               "llama_init_from_model failed (see the log)");
     }
-    ctx.batch.reset(llama_batch_ext_init(ctx.ll.get()));
+    ctx.ll = ctx.own.get();
+    ctx.batch.reset(llama_batch_ext_init(ctx.ll));
     if (!ctx.batch) {
         throw EngineException(EngineError::engine, "llama_batch_ext_init failed");
     }
@@ -396,32 +493,35 @@ ContextId LlamaEngine::create_context(uint32_t n_ctx) {
 }
 
 void LlamaEngine::free_context(ContextId ctx) {
-    if (contexts_.erase(ctx) != 1) {
+    const auto it = contexts_.find(ctx);
+    if (it == contexts_.end()) {
         throw EngineException(EngineError::engine, "llama: free of an unknown context");
     }
+    if (cfg_.batching) {
+        llama_memory_seq_rm(llama_get_memory(it->second.ll), it->second.seq, -1, -1);
+        free_slots_.push_back(it->second.seq);
+    }
+    contexts_.erase(it);
 }
 
 // ---- feeding tokens -----------------------------------------------------------------------------------------------
 
-// n tokens of sequence 0 at positions pos0..pos0+n-1, in chunks of one batch; logits for the last one
-void LlamaEngine::feed(llama_context * ll, llama_batch_ext * batch, const Token * tokens, size_t n, llama_pos pos0) {
-    const size_t nb = size_t(std::max(cfg_.n_batch, cfg_.n_ubatch));
-    for (size_t i = 0; i < n;) {
-        const size_t k = std::min(n - i, nb);
-        llama_batch_ext_clear(batch);
-        for (size_t j = 0; j < k; j++) {
-            const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[i + j]);
-            llama_pos pos = llama_pos(pos0 + llama_pos(i + j));
-            if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos) ||
-                !llama_batch_ext_set_output_logits(batch, idx, i + k == n && j + 1 == k)) {
-                throw EngineException(EngineError::engine, "llama: cannot build the batch");
-            }
-        }
-        if (llama_process(ll, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
-            throw EngineException(EngineError::engine, "llama_process failed (see the log)");
-        }
-        i += k;
+void LlamaEngine::process(llama_context * ll, llama_batch_ext * batch) {
+    if (llama_process(ll, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+        throw EngineException(EngineError::engine, "llama_process failed (see the log)");
     }
+}
+
+void LlamaEngine::clear(ContextId ctx) {
+    Ctx & c = at(ctx);
+    if (cfg_.batching) {
+        llama_memory_seq_rm(llama_get_memory(c.ll), c.seq, -1, -1);
+    } else {
+        // resets every cell and the head of every stream: what is loaded or fed next starts at cell 0,
+        // exactly as in a context that was just created
+        llama_memory_clear(llama_get_memory(c.ll), true);
+    }
+    c.has_logits = false;
 }
 
 void LlamaEngine::prefill(ContextId ctx, const std::vector<Token> & tokens) {
@@ -429,27 +529,94 @@ void LlamaEngine::prefill(ContextId ctx, const std::vector<Token> & tokens) {
     if (tokens.size() + closing_headroom() > c.n_ctx) {
         throw EngineException(EngineError::engine, "llama: the prompt does not fit into the context");
     }
-    llama_memory_clear(llama_get_memory(c.ll.get()), true);
+    clear(ctx);
     if (cfg_.debug_feed) {
         log_line("eval prefill ctx=" + std::to_string(ctx) + " n_ctx=" + std::to_string(c.n_ctx) + " tokens=" + std::to_string(tokens.size()) +
                  " from position 0: " + feed_list(tokens.data(), tokens.size(), 0));
     }
-    if (!tokens.empty()) {
-        feed(c.ll.get(), c.batch.get(), tokens.data(), tokens.size(), 0);
+    const size_t nb = size_t(std::max(cfg_.n_batch, cfg_.n_ubatch));
+    for (size_t i = 0; i < tokens.size(); i += nb) {
+        const Feed feed{ctx, tokens.data() + i, std::min(nb, tokens.size() - i), i + nb >= tokens.size()};
+        decode(std::span<const Feed>(&feed, 1));
     }
-    llama_synchronize(c.ll.get());   // llama_process() returns before the GPU is done: the caller times this
+}
+
+// One evaluation per context of its own; one evaluation for all the sequences of the shared context.
+void LlamaEngine::decode(std::span<const Feed> feeds) {
+    const size_t nb = size_t(std::max(cfg_.n_batch, cfg_.n_ubatch));
+    llama_batch_ext * batch = nullptr;
+    llama_context * ll = nullptr;
+    size_t in_batch = 0;
+    const auto flush = [&] {
+        if (in_batch > 0) {
+            process(ll, batch);
+            in_batch = 0;
+        }
+    };
+    for (const Feed & feed : feeds) {
+        Ctx & c = at(feed.ctx);
+        llama_memory_t mem = llama_get_memory(c.ll);
+        llama_pos pos = std::max<llama_pos>(0, llama_memory_seq_pos_max(mem, c.seq) + 1);
+        if (size_t(pos) + feed.n > c.n_ctx) {
+            throw EngineException(EngineError::engine, "llama: the tokens do not fit into the context");
+        }
+        if (cfg_.debug_feed && feed.n > 1) {
+            log_line("eval ctx=" + std::to_string(feed.ctx) + " n_ctx=" + std::to_string(c.n_ctx) + " pos_max_before=" + std::to_string(pos - 1) +
+                     " state_bytes=" + std::to_string(llama_state_seq_get_size(c.ll, c.seq)) + " new_tokens=" + std::to_string(feed.n) + ": " +
+                     feed_list(feed.tokens, feed.n, pos));
+        }
+        llama_batch_ext * target = cfg_.batching ? shared_batch_.get() : c.batch.get();
+        if (target != batch) {
+            flush();
+            batch = target;
+            ll = c.ll;
+            llama_batch_ext_clear(batch);
+        }
+        c.has_logits = false;
+        for (size_t i = 0; i < feed.n; i++) {
+            if (in_batch == nb) {
+                flush();
+                llama_batch_ext_clear(batch);
+            }
+            const bool last = i + 1 == feed.n;
+            const int32_t idx = llama_batch_ext_add_token(batch, c.seq, feed.tokens[i]);
+            if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos) || !llama_batch_ext_set_output_logits(batch, idx, last && feed.logits)) {
+                throw EngineException(EngineError::engine, "llama: cannot build the batch");
+            }
+            if (last && feed.logits) {
+                c.logits = idx;
+                c.has_logits = true;
+            }
+            pos += 1;
+            in_batch += 1;
+        }
+        if (!cfg_.batching) {
+            flush();
+            batch = nullptr;
+            llama_synchronize(c.ll);   // llama_process() returns before the GPU is done: the caller times this
+        }
+    }
+    flush();
+    if (cfg_.batching && ll) {
+        llama_synchronize(ll);
+    }
 }
 
 // ---- state --------------------------------------------------------------------------------------------------------
 
+size_t LlamaEngine::held(ContextId ctx) {
+    const Ctx & c = at(ctx);
+    return size_t(std::max<llama_pos>(0, llama_memory_seq_pos_max(llama_get_memory(c.ll), c.seq) + 1));
+}
+
 std::vector<uint8_t> LlamaEngine::save_state(ContextId ctx) {
-    llama_context * ll = at(ctx).ll.get();
-    const size_t size = llama_state_seq_get_size(ll, 0);
+    const Ctx & c = at(ctx);
+    const size_t size = llama_state_seq_get_size(c.ll, c.seq);
     if (size == 0) {
         throw EngineException(EngineError::engine, "llama: the state of the sequence is empty");
     }
     std::vector<uint8_t> state(size);
-    const size_t written = llama_state_seq_get_data(ll, state.data(), size, 0);
+    const size_t written = llama_state_seq_get_data(c.ll, state.data(), size, c.seq);
     if (written != size) {
         throw EngineException(EngineError::engine, "llama: " + std::to_string(written) + " of " + std::to_string(size) + " state bytes were written");
     }
@@ -465,8 +632,9 @@ bool LlamaEngine::state_matches(const std::vector<uint8_t> & state, size_t n_tok
 }
 
 bool LlamaEngine::load_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) {
-    llama_context * ll = at(ctx).ll.get();
-    const size_t read = llama_state_seq_set_data(ll, state.data(), state.size(), 0);
+    Ctx & c = at(ctx);
+    c.has_logits = false;
+    const size_t read = llama_state_seq_set_data(c.ll, state.data(), state.size(), c.seq);
     if (read != state.size()) {
         why = "llama.cpp read " + std::to_string(read) + " of " + std::to_string(state.size()) + " bytes";
         return false;
@@ -496,29 +664,20 @@ bool LlamaEngine::load_state(ContextId ctx, const std::vector<uint8_t> & state, 
             verdict = std::string("the read-back failed: ") + e.what();
         }
         log_line("restore ctx=" + std::to_string(ctx) + ": set " + std::to_string(state.size()) + " bytes, read back: " + verdict +
-                 "; the sequence now holds " + std::to_string(llama_memory_seq_pos_max(llama_get_memory(ll), 0) + 1) + " tokens");
+                 "; the sequence now holds " + std::to_string(held(ctx)) + " tokens");
     }
     return true;
 }
 
 bool LlamaEngine::reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) {
-    llama_context * ll = at(ctx).ll.get();
-    // llama_memory_clear() resets every cell and the head of every stream: what is loaded next starts at
-    // cell 0 in the order it was saved, exactly as in a context that was just created.
-    llama_memory_clear(llama_get_memory(ll), true);
+    clear(ctx);
     return load_state(ctx, state, why);
-}
-
-bool LlamaEngine::context_holds(ContextId ctx, size_t n_tokens) {
-    llama_context * ll = at(ctx).ll.get();
-    return size_t(llama_memory_seq_pos_max(llama_get_memory(ll), 0) + 1) == n_tokens;
 }
 
 // ---- rendering ----------------------------------------------------------------------------------------------------
 
-// The model's template, applied to the conversation. The result carries the prompt in parts (template
-// text and request text), the parser for the model's output and the delimiters between messages.
-common_chat_params LlamaEngine::apply(const std::vector<Message> & messages, bool with_generation_prompt) const {
+std::shared_ptr<const common_chat_session> LlamaEngine::apply(const std::vector<Message> & messages, const PromptOptions & options,
+                                                              bool with_generation_prompt) const {
     common_chat_templates_inputs inputs;
     for (const Message & m : messages) {
         common_chat_msg msg;
@@ -538,19 +697,32 @@ common_chat_params LlamaEngine::apply(const std::vector<Message> & messages, boo
         }
         inputs.messages.push_back(std::move(msg));
     }
+    for (const Json & fn : options.tools) {
+        common_chat_tool t;
+        t.name = fn.at("name").get<std::string>();
+        t.description = fn.contains("description") && fn.at("description").is_string() ? fn.at("description").get<std::string>() : std::string();
+        t.parameters = fn.contains("parameters") && fn.at("parameters").is_object() ? fn.at("parameters").dump() : std::string("{}");
+        inputs.tools.push_back(std::move(t));
+    }
+    inputs.tool_choice = options.tool_choice == "none" ? COMMON_CHAT_TOOL_CHOICE_NONE
+                         : options.tool_choice == "required" ? COMMON_CHAT_TOOL_CHOICE_REQUIRED : COMMON_CHAT_TOOL_CHOICE_AUTO;
+    inputs.parallel_tool_calls = options.parallel_tool_calls;
     inputs.add_generation_prompt = with_generation_prompt;
     inputs.use_jinja = true;
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;   // the parser extracts the thinking blocks of the output
     try {
-        return common_chat_templates_apply(templates_.get(), inputs);
+        return std::make_shared<const common_chat_session>(templates_.get(), vocab_, inputs);
     } catch (const std::exception & e) {
         throw EngineException(EngineError::engine, "the chat template could not be applied: " + std::string(e.what()));
     }
 }
 
-// What a generation call needs to split the output: the parser of the prompt that was applied last.
-void LlamaEngine::keep_parser(common_chat_params & applied) {
-    splitter_ = ReplySplitter(applied);
+Prompt LlamaEngine::prompt_of(std::vector<Token> tokens, std::shared_ptr<const common_chat_session> session) const {
+    Prompt prompt;
+    prompt.tokens = std::move(tokens);
+    prompt.parser = std::make_shared<LlamaReplyParser>(session, vocab_);
+    prompt.constraint = std::make_shared<LlamaConstraint>(LlamaConstraint{std::move(session)});
+    return prompt;
 }
 
 // The template engine returns the prompt in parts: text that came from the template may contain the
@@ -571,27 +743,13 @@ std::vector<Token> LlamaEngine::tokenize_parts(const std::vector<common_chat_pro
     return out;
 }
 
-std::vector<Token> LlamaEngine::render(const std::vector<Message> & messages, bool with_generation_prompt) {
-    common_chat_params applied = apply(messages, with_generation_prompt);
-    keep_parser(applied);
-    return tokenize_parts(applied.prompt.parts, 0);
+Prompt LlamaEngine::render_prompt(const std::vector<Message> & messages, const PromptOptions & options) {
+    std::shared_ptr<const common_chat_session> session = apply(messages, options, true);
+    std::vector<Token> tokens = tokenize_parts(session->prompt().parts, 0);
+    return prompt_of(std::move(tokens), std::move(session));
 }
 
 namespace {
-
-bool has_text(const std::optional<std::string> & text) { return text.has_value() && !text->empty(); }
-
-// where the next message begins in template text that follows a message: the first of the delimiters
-size_t next_message(const std::string & text, const common_chat_msg_delimiters & delimiters) {
-    size_t cut = text.size();
-    for (const common_chat_msg_delimiter & d : delimiters.delimiters) {
-        if (!d.delimiter.empty()) {
-            const size_t at = text.find(d.delimiter);
-            cut = std::min(cut, at);
-        }
-    }
-    return cut;
-}
 
 // The longest prefix of `closing` that `stream` ends with.
 size_t closing_already_emitted(const std::vector<Token> & stream, const std::vector<Token> & closing) {
@@ -603,54 +761,66 @@ size_t closing_already_emitted(const std::vector<Token> & stream, const std::vec
     return 0;
 }
 
+size_t count_request_parts(const std::vector<common_chat_prompt_part> & parts) {
+    return size_t(std::count_if(parts.begin(), parts.end(), [](const common_chat_prompt_part & part) { return part.is_input; }));
+}
+
 }   // namespace
 
-std::optional<std::vector<Token>> LlamaEngine::continue_prompt(const std::vector<Message> & messages, size_t last_reply,
-                                                               const std::vector<Token> & prefix) {
+// What the template renders after the reply at `last_reply`, appended to the stored stream.
+//
+// The reply ends in the rendering of the whole conversation where it ends in the rendering of the
+// conversation up to it: after the same number of request parts, and after the template text that
+// closes its turn there (`<|end_message|><|content_model_end_sampling|>` for this model). The model may
+// have emitted the beginning of that closing text itself; only the rest is added.
+std::optional<Prompt> LlamaEngine::continue_prompt(const std::vector<Message> & messages, size_t last_reply, const std::vector<Token> & prefix,
+                                                   const PromptOptions & options) {
     if (last_reply >= messages.size()) {
         return std::nullopt;
     }
-    const Message & reply = messages[last_reply];
-    if (reply.text.empty() && !has_text(reply.reasoning)) {
+    std::shared_ptr<const common_chat_session> session = apply(messages, options, true);
+    const std::vector<common_chat_prompt_part> & parts = session->prompt().parts;
+    const std::vector<Message> through(messages.begin(), messages.begin() + std::ptrdiff_t(last_reply) + 1);
+    const std::vector<common_chat_prompt_part> head = apply(through, options, false)->prompt().parts;
+
+    // the reply's last request part, in both renderings
+    const size_t in_head = count_request_parts(head);
+    if (in_head == 0) {
         return std::nullopt;
     }
-    common_chat_params applied = apply(messages, true);
-    keep_parser(applied);
-    const std::vector<common_chat_prompt_part> & parts = applied.prompt.parts;
-
-    // The reply's blocks come after everything the conversation before it renders. A block of the
-    // reply is a request part equal to its thinking or to its text.
-    const std::vector<Message> before(messages.begin(), messages.begin() + std::ptrdiff_t(last_reply));
-    const common_chat_params applied_before = apply(before, false);
-    const auto is_request_text = [](const common_chat_prompt_part & part) { return part.is_input; };
-    const size_t parts_before = std::count_if(applied_before.prompt.parts.begin(), applied_before.prompt.parts.end(), is_request_text);
-    size_t request_parts_seen = 0;
-    size_t after = std::numeric_limits<size_t>::max();   // the part after the reply's last block
-    bool thinking_found = false;
-    bool text_found = false;
+    size_t after = parts.size();   // the part after the reply's last request part
+    size_t seen = 0;
     for (size_t i = 0; i < parts.size(); i++) {
-        if (!parts[i].is_input) {
-            continue;
-        }
-        if (request_parts_seen < parts_before) {
-            request_parts_seen++;
-        } else if (!thinking_found && has_text(reply.reasoning) && parts[i].text == *reply.reasoning) {
-            thinking_found = true;
+        if (parts[i].is_input && ++seen == in_head) {
             after = i + 1;
-        } else if (!text_found && !reply.text.empty() && parts[i].text == reply.text) {
-            text_found = true;
-            after = i + 1;
-        } else {
             break;
         }
     }
-    if (after == std::numeric_limits<size_t>::max()) {
-        return std::nullopt;   // the template does not render the reply's text as it is stored
+    size_t head_after = head.size();
+    seen = 0;
+    for (size_t i = 0; i < head.size(); i++) {
+        if (head[i].is_input && ++seen == in_head) {
+            head_after = i + 1;
+            break;
+        }
     }
-
-    // The template text right after the reply's last block, up to the next message, closes the turn:
-    // its end-of-turn markers and, for the last message, the generation prompt.
-    std::string template_text;
+    if (after == parts.size() && seen != in_head) {
+        return std::nullopt;
+    }
+    // both renderings agree up to there, or the template does not render a prefix as a prefix
+    if (after != head_after) {
+        return std::nullopt;
+    }
+    for (size_t i = 0; i < after; i++) {
+        if (parts[i].is_input != head[i].is_input || parts[i].text != head[i].text) {
+            return std::nullopt;
+        }
+    }
+    std::string closing;   // what closes the reply's turn
+    for (size_t i = head_after; i < head.size(); i++) {
+        closing += head[i].text;
+    }
+    std::string template_text;   // the same, and what the template writes before the next request part
     size_t resume = parts.size();
     for (size_t i = after; i < parts.size(); i++) {
         if (parts[i].is_input) {
@@ -659,13 +829,12 @@ std::optional<std::vector<Token>> LlamaEngine::continue_prompt(const std::vector
         }
         template_text += parts[i].text;
     }
-    const size_t cut = next_message(template_text, applied.message_delimiters);
-    const std::string closing = template_text.substr(0, cut);
-    const std::string rest = template_text.substr(cut);
+    if (template_text.compare(0, closing.size(), closing) != 0) {
+        return std::nullopt;
+    }
+    const std::string rest = template_text.substr(closing.size());
 
     std::vector<Token> out = prefix;
-    // The model may have emitted the beginning of that itself before it was cut off at max_tokens:
-    // only what it did not emit is added.
     const std::vector<Token> closing_tokens = tokenize(closing, false, true);
     const size_t emitted = closing_already_emitted(out, closing_tokens);
     out.insert(out.end(), closing_tokens.begin() + std::ptrdiff_t(emitted), closing_tokens.end());
@@ -675,7 +844,7 @@ std::optional<std::vector<Token>> LlamaEngine::continue_prompt(const std::vector
     }
     const std::vector<Token> later = tokenize_parts(parts, resume);
     out.insert(out.end(), later.begin(), later.end());
-    return out;
+    return prompt_of(std::move(out), std::move(session));
 }
 
 std::vector<Token> LlamaEngine::tokenize(std::string_view text, bool add_special, bool parse_special) const {
@@ -692,90 +861,71 @@ std::vector<Token> LlamaEngine::tokenize(std::string_view text, bool add_special
     return out;
 }
 
-// ---- generation ---------------------------------------------------------------------------------------------------
+// ---- sampling -----------------------------------------------------------------------------------------------------
 
-Generation LlamaEngine::continue_generation(ContextId ctx, const std::vector<Token> & new_tokens, const GenParams & params) {
+SamplerId LlamaEngine::create_sampler(const Prompt & prompt, const GenParams & params) {
+    common_params_sampling sp;
+    sp.seed = params.seed.value_or(0);
+    sp.temp = float(params.temperature);       // 0: greedy
+    sp.top_k = params.top_k.value_or(0);       // 0: the whole vocabulary
+    sp.top_p = float(params.top_p.value_or(1.0));
+    sp.min_p = float(params.min_p.value_or(0.0));
+    sp.penalty_freq = float(params.frequency_penalty);
+    sp.penalty_present = float(params.presence_penalty);
+    sp.no_perf = true;
+    if (prompt.constraint) {
+        const auto constraint = std::static_pointer_cast<const LlamaConstraint>(prompt.constraint);
+        if (constraint->session) {
+            constraint->session->apply_sampling(sp);
+        }
+    }
+    Sampler s;
+    try {
+        s.chain.reset(common_sampler_init(model_.get(), sp));
+    } catch (const std::exception & e) {
+        throw ApiError(400, "invalid_grammar", std::string("the sampler could not be built for this request: ") + e.what());
+    }
+    if (!s.chain) {
+        throw ApiError(400, "invalid_grammar", "the sampler could not be built for this request (the grammar or the schema does not compile)");
+    }
+    const SamplerId id = next_sampler_++;
+    samplers_.emplace(id, std::move(s));
+    return id;
+}
+
+void LlamaEngine::free_sampler(SamplerId sampler) {
+    if (samplers_.erase(sampler) != 1) {
+        throw EngineException(EngineError::engine, "llama: free of an unknown sampler");
+    }
+}
+
+Token LlamaEngine::sample(ContextId ctx, SamplerId sampler) {
     Ctx & c = at(ctx);
-    llama_context * ll = c.ll.get();
-    llama_memory_t mem = llama_get_memory(ll);
-    llama_pos next = std::max<llama_pos>(0, llama_memory_seq_pos_max(mem, 0) + 1);
-    if (size_t(next) + new_tokens.size() + size_t(params.max_tokens) + closing_headroom() > c.n_ctx) {
-        throw EngineException(EngineError::engine, "llama: the request does not fit into the context");
+    const auto it = samplers_.find(sampler);
+    if (it == samplers_.end()) {
+        throw EngineException(EngineError::engine, "llama: unknown sampler");
     }
-    if (cfg_.debug_feed) {
-        log_line("eval ctx=" + std::to_string(ctx) + " n_ctx=" + std::to_string(c.n_ctx) + " pos_max_before=" + std::to_string(next - 1) +
-                 " state_bytes=" + std::to_string(llama_state_seq_get_size(ll, 0)) + " new_tokens=" + std::to_string(new_tokens.size()) +
-                 ": " + feed_list(new_tokens.data(), new_tokens.size(), next));
+    if (!c.has_logits) {
+        throw EngineException(EngineError::engine, "llama: the context has no logits to sample from");
     }
-    const double t_feed = seconds();
-    if (!new_tokens.empty()) {
-        feed(ll, c.batch.get(), new_tokens.data(), new_tokens.size(), next);
-        next += llama_pos(new_tokens.size());
-        llama_synchronize(ll);   // so that the prefill of these tokens is not counted as generation
+    c.has_logits = false;
+    Sampler & s = it->second;
+    if (s.first) {
+        s.first = false;
+        if (!cfg_.debug_logits_dir.empty()) {
+            // test hook: the logits that select the first token of the reply, one file per generation
+            const float * logits = llama_get_logits_ith(c.ll, c.logits);
+            if (logits) {
+                const fs::path file = fs::path(cfg_.debug_logits_dir) / ("call-" + std::to_string(calls_++) + ".bin");
+                write_file_atomic(file, std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(logits), size_t(n_vocab_) * sizeof(float)));
+            }
+        }
     }
-    const double t_generate = seconds();
-    // with no new tokens the logits of the last token of prefill() are used: that is only valid right
-    // after a prefill of this context (the service guarantees it), never after a restore
-
-    SamplerPtr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
-    if (params.temperature > 0.0) {
-        if (params.top_k.has_value() && *params.top_k > 0) {
-            llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(*params.top_k));
-        }
-        if (params.top_p.has_value() && *params.top_p < 1.0) {
-            llama_sampler_chain_add(chain.get(), llama_sampler_init_top_p(*params.top_p, 1));
-        }
-        llama_sampler_chain_add(chain.get(), llama_sampler_init_temp(params.temperature));
-        llama_sampler_chain_add(chain.get(), llama_sampler_init_dist(params.seed.value_or(0)));
-    } else {
-        llama_sampler_chain_add(chain.get(), llama_sampler_init_greedy());
-    }
-    std::vector<llama_token_data> candidates;
-    candidates.resize(size_t(n_vocab_));
-    bool first_row_kept = false;
-
-    Generation g;
-    for (int32_t i = 0; i < params.max_tokens; i++) {
-        const float * logits = llama_get_logits_ith(ll, -1);
-        if (!logits) {
-            throw EngineException(EngineError::engine, "llama: no logits for the last token");
-        }
-        for (int32_t t = 0; t < n_vocab_; t++) {
-            candidates[size_t(t)] = llama_token_data{t, logits[t], 0.0f};
-        }
-        if (!first_row_kept && !cfg_.debug_logits_dir.empty()) {
-            // test hook: the logits that select the first token of the reply, one file per call
-            first_row_kept = true;
-            const fs::path file = fs::path(cfg_.debug_logits_dir) / ("call-" + std::to_string(calls_++) + ".bin");
-            write_file_atomic(file, std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(logits), size_t(n_vocab_) * sizeof(float)));
-        }
-        llama_token_data_array cur_p{candidates.data(), candidates.size(), -1, false};
-        llama_sampler_apply(chain.get(), &cur_p);
-        const llama_token token = cur_p.selected >= 0 && size_t(cur_p.selected) < cur_p.size ? cur_p.data[size_t(cur_p.selected)].id
-                                                                                               : llama_token(0);
-        if (llama_vocab_is_eog(vocab_, token)) {
-            break;   // the end of the turn: it is the pending token of the next call
-        }
-        g.tokens.push_back(token);
-        if (g.tokens.size() >= size_t(params.max_tokens)) {
-            break;   // the last sampled token stays pending too
-        }
-        feed(ll, c.batch.get(), &token, 1, next);
-        next += 1;
-    }
-    g.held = size_t(std::max<llama_pos>(0, llama_memory_seq_pos_max(mem, 0) + 1));
-    g.stopped_at_limit = g.tokens.size() >= size_t(params.max_tokens);
-    // the model's own parser splits what it wrote into the answer and its thinking
-    const std::pair<std::string, std::string> split = splitter_.split(*vocab_, g.tokens, &g.text);
-    g.content = split.first;
-    g.reasoning = split.second;
-    g.feed_ms = (t_generate - t_feed) * 1000.0;
-    g.generate_ms = (seconds() - t_generate) * 1000.0;
-    return g;
+    const llama_token token = common_sampler_sample(s.chain.get(), c.ll, c.logits);
+    common_sampler_accept(s.chain.get(), token, true);
+    return token;
 }
 
 std::unique_ptr<Engine> make_llama_engine(const LlamaEngineConfig & config) { return std::make_unique<LlamaEngine>(config); }
-
-const ReplySplitter & llama_reply_splitter(const Engine & engine) { return static_cast<const LlamaEngine &>(engine).splitter(); }
 
 }   // namespace kv

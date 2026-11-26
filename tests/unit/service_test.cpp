@@ -1,6 +1,6 @@
-// service_test.cpp - the service against the fake engine: tiers, preconditions, growth, eviction,
-// restarts, lost or invalid states, and the etag chain, which is always compared with etag_of() over
-// the stored messages.
+// service_test.cpp - the service against the fake engine: the manual KV lifecycle (tiers, capacity,
+// refusals that change nothing, the history of transitions), preconditions, restarts, lost or invalid
+// states, and the etag chain, which is always compared with etag_of() over the stored messages.
 #include "test_framework.h"
 #include "fake_engine.h"
 #include "service.h"
@@ -37,18 +37,18 @@ struct Fixture {
     ServiceConfig config;
     std::unique_ptr<Service> service;
 
-    explicit Fixture(size_t vram_mib = 4096, bool state_moves = true, EvictPolicy evict = EvictPolicy::lru,
-                     uint32_t max_context = 65536, bool corrupt_states = false, bool channels = false, bool canonical = false)
-        : store(dir / "sessions") {
-        engine_config.vram_bytes = vram_mib << 20;
-        engine_config.corrupt_states = corrupt_states;
-        engine_config.channels = channels;
-        config.canonical_state = canonical;
-        engine_config.max_context_tokens = max_context;
-        config.state_moves = state_moves;
-        config.evict = evict;
-        config.limits.max_context_tokens = max_context;
+    // `setup` changes engine_config and config before the service starts
+    explicit Fixture(const std::function<void(Fixture &)> & setup = nullptr) : store(dir / "sessions") {
+        config.canonical_state = false;   // the plain behaviour; the tests of the round trip turn it on
+        if (setup) {
+            setup(*this);
+        }
         start();
+    }
+    ~Fixture() {
+        if (service) {
+            service->shutdown();
+        }
     }
     void start() {
         make_directories(dir / "sessions");
@@ -74,8 +74,28 @@ struct Fixture {
     }
     Json get(const std::string & id) { return service->get_session(id); }
     Json list() { return service->list_sessions(); }
-    Json patch(const std::string & id, Tier tier) { return service->patch_session(id, tier); }
+    Json patch(const std::string & id, Tier tier) {
+        PatchSessionRequest r;
+        r.tier = tier;
+        return service->patch_session(id, r);
+    }
+    Json resize(const std::string & id, uint32_t context_tokens) {
+        PatchSessionRequest r;
+        r.context_tokens = context_tokens;
+        return service->patch_session(id, r);
+    }
     void del(const std::string & id) { service->delete_session(id); }
+    std::string tier(const std::string & id) { return text_of(get(id).at("tier")); }
+    std::string etag(const std::string & id) { return text_of(get(id).at("etag")); }
+    // the events of the session's history, oldest first
+    std::vector<std::string> events(const std::string & id) {
+        std::vector<std::string> out;
+        const Json session = get(id);
+        for (const Json & entry : session.at("history")) {
+            out.push_back(text_of(entry.at("event")) + ":" + text_of(entry.at("from")) + ">" + text_of(entry.at("to")));
+        }
+        return out;
+    }
 
     static ContinuationRequest request(std::vector<Json> messages, const std::string & etag, int max_tokens = 8) {
         ContinuationRequest r;
@@ -97,7 +117,29 @@ struct Fixture {
         return service->continuation(id, r, tags);
     }
     Json turn(const std::string & id, const std::string & text, int max_tokens = 8) {
-        return cont(id, {user(text)}, text_of(get(id).at("etag")), max_tokens);
+        return cont(id, {user(text)}, etag(id), max_tokens);
+    }
+    // a turn as a Turn object: for the tests that watch or cancel it
+    TurnPtr submit(const std::string & id, std::vector<Json> messages, int max_tokens,
+                   const std::function<void(TurnRequest &)> & change = nullptr) {
+        TurnRequest r;
+        r.request_id = "test";
+        r.session = id;
+        r.etag = etag(id);
+        for (const Json & m : messages) {
+            r.messages.push_back(message_view(m));
+        }
+        r.gen.max_tokens = max_tokens;
+        if (change) {
+            change(r);
+        }
+        return service->submit(std::move(r));
+    }
+    static Json wait(const TurnPtr & turn) {
+        std::vector<Token> ignored;
+        while (!turn->wait_tokens(SIZE_MAX, std::chrono::milliseconds(1000), ignored)) {
+        }
+        return turn->result();
     }
 };
 
@@ -121,6 +163,17 @@ Json array_of(const std::vector<Json> & items) {
     return out;
 }
 
+std::vector<std::string> keys_of(const Json & object) {
+    std::vector<std::string> keys;
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        keys.push_back(it.key());
+    }
+    return keys;
+}
+
+const Json kTools = Json::parse(R"([{"name":"lookup","description":"looks a thing up","parameters":{"type":"object","properties":{"q":{"type":"string"}}}},
+                                    {"name":"add","parameters":{"type":"object"}}])");
+
 }   // namespace
 
 KV_TEST(service_create_read_delete) {
@@ -131,12 +184,16 @@ KV_TEST(service_create_read_delete) {
     KV_CHECK_EQ(created.at("tier"), Json("vram"));
     KV_CHECK_EQ(created.at("n_messages"), Json(0));
     KV_CHECK_EQ(created.at("n_tokens"), Json(0));
+    KV_CHECK_EQ(created.at("kv_tokens"), Json(0));
     KV_CHECK_EQ(created.at("context_tokens"), Json(8192));
     KV_CHECK_EQ(created.at("messages"), Json::array());
     KV_CHECK_EQ(created.at("state"), Json(nullptr));
+    KV_CHECK_EQ(created.at("busy"), Json(false));
     KV_CHECK_EQ(created.at("usage"),
                 parse(R"({"prompt_tokens":0,"generation_tokens":0,"total_tokens":0,"cached_tokens":0,"requests":0})"));
     KV_CHECK_EQ(created.at("created_at"), created.at("updated_at"));
+    KV_CHECK_EQ(created.at("history").size(), size_t(1));
+    KV_CHECK_EQ(created.at("history").at(0).at("event"), Json("created"));
     const std::string id = text_of(created.at("id"));
     KV_CHECK_EQ(id.size(), size_t(32));
     for (const char c : id) {
@@ -153,8 +210,9 @@ KV_TEST(service_create_read_delete) {
 
     const Json list = f.list();
     KV_CHECK_EQ(list.at("sessions").size(), size_t(2));
-    const Json expected_summary = Json{{"id", id}, {"etag", empty_etag()}, {"tier", "vram"}, {"n_messages", 0}, {"n_tokens", 0},
-                                        {"context_tokens", 8192}, {"updated_at", created.at("updated_at")}};
+    // every listing shows where each state is and how large its context is
+    const Json expected_summary = Json{{"id", id}, {"etag", empty_etag()}, {"tier", "vram"}, {"n_messages", 0}, {"n_tokens", 0}, {"kv_tokens", 0},
+                                        {"context_tokens", 8192}, {"updated_at", created.at("updated_at")}, {"busy", false}};
     KV_CHECK_EQ(by_id(list, id), expected_summary);
     KV_CHECK(!by_id(list, small).contains("messages"));   // the list holds summaries only
 
@@ -163,7 +221,7 @@ KV_TEST(service_create_read_delete) {
     expect_error(404, "session_not_found", [&] { f.get(id); });
     expect_error(404, "session_not_found", [&] { f.del(id); });
     expect_error(404, "session_not_found", [&] { f.patch(id, Tier::disk); });
-    expect_error(404, "session_not_found", [&] { f.turn(id, "x"); });
+    expect_error(404, "session_not_found", [&] { f.cont(id, {user("x")}, empty_etag()); });
     KV_CHECK(!file_exists(f.dir / "sessions" / id));   // everything on disk is gone
     KV_CHECK_EQ(f.list().at("sessions").size(), size_t(1));
 }
@@ -187,13 +245,15 @@ KV_TEST(service_continuation_chain) {
         KV_CHECK(generated >= 1 && generated <= 12);
         KV_CHECK_EQ(r.at("message").at("content").get<std::string>().empty(), false);
         KV_CHECK_EQ(r.at("usage").at("prompt_tokens").get<int>() + generated, r.at("usage").at("total_tokens").get<int>());
+        // every response says where the state is, how much it covers and how large its context is
+        KV_CHECK_EQ(r.at("tier"), Json("vram"));
         KV_CHECK_EQ(r.at("context_tokens"), Json(8192));
         const Json d = r.at("diagnostics");
         KV_CHECK_EQ(d.at("state_source"), Json("reused"));
         KV_CHECK_EQ(d.at("cached_tokens"), Json(previous_tokens));   // everything before this turn was cached
-        KV_CHECK_EQ(d.at("grown"), Json(false));
+        KV_CHECK_EQ(r.at("usage").at("cached_tokens"), Json(previous_tokens));
         KV_CHECK_EQ(d.at("prefix_mismatch"), Json(false));
-        KV_CHECK_EQ(d.at("evicted"), Json::array());
+        KV_CHECK_EQ(d.at("stop_reason").get<std::string>() == "stop" || d.at("stop_reason").get<std::string>() == "length", true);
 
         const Json s = f.get(id);
         KV_CHECK_EQ(s.at("tier"), Json("vram"));
@@ -201,12 +261,14 @@ KV_TEST(service_continuation_chain) {
         KV_CHECK_EQ(s.at("messages"), array_of(history));
         KV_CHECK_EQ(s.at("etag"), Json(etag));
         KV_CHECK_EQ(s.at("usage").at("requests"), Json(turn + 1));
+        KV_CHECK_EQ(r.at("kv_tokens"), s.at("kv_tokens"));
         previous_tokens = s.at("kv_tokens");   // what the context held when the turn started
         cached_total += d.at("cached_tokens").get<int>();
     }
     KV_CHECK(previous_tokens > 0);
     KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
     KV_CHECK_EQ(f.get(id).at("usage").at("cached_tokens"), Json(cached_total));
+    KV_CHECK_EQ(f.events(id), std::vector<std::string>({"created:none>vram"}));   // turns are not transitions
 }
 
 KV_TEST(service_preconditions) {
@@ -228,6 +290,7 @@ KV_TEST(service_preconditions) {
     // a weak tag is never a strong match
     expect_error(412, "precondition_failed", [&] { f.cont_header(id, {user("x")}, "W/\"" + empty_etag() + "\""); });
     KV_CHECK_EQ(f.get(id), before);
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(0));   // a refused request allocates nothing
 
     // the header alone: a strong tag, then a star
     const Json via_header = f.cont_header(id, {user("x")}, "\"" + empty_etag() + "\"");
@@ -249,7 +312,7 @@ KV_TEST(service_preconditions) {
     const std::string etag3 = text_of(both.at("etag"));
     KV_CHECK_EQ(f.get(id).at("n_messages"), Json(6));
 
-    // an older etag of the same session is refused as well: there is no repair path
+    // an older etag of the same session is refused as well
     ContinuationRequest stale = Fixture::request({user("stale")}, etag2, 4);
     expect_error(412, "precondition_failed", [&] { f.service->continuation(id, stale, std::nullopt); });
     KV_CHECK_EQ(f.get(id).at("etag"), Json(etag3));
@@ -261,7 +324,7 @@ KV_TEST(service_tiers_round_trip) {
     const std::string id = f.put();
     f.turn(id, "one");
     f.turn(id, "two");
-    const std::string etag = text_of(f.get(id).at("etag"));
+    const std::string etag = f.etag(id);
     const Json record = f.get(id);
     KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
 
@@ -272,7 +335,7 @@ KV_TEST(service_tiers_round_trip) {
     KV_CHECK(s.at("state").at("bytes").get<uint64_t>() > 0);
     KV_CHECK_EQ(s.at("state").at("sha256").get<std::string>().size(), size_t(64));
     KV_CHECK(!file_exists(f.session_file(id, "state.bin")));
-    // PATCH to the current tier is a no-op
+    // PATCH to the current tier is a no-op: no transition is recorded
     KV_CHECK_EQ(f.patch(id, Tier::memory), s);
 
     // memory -> disk
@@ -293,9 +356,17 @@ KV_TEST(service_tiers_round_trip) {
     KV_CHECK_EQ(s.at("tier"), Json("vram"));
     KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
 
+    // every transition is in the history, with the tier before and after
+    KV_CHECK_EQ(f.events(id), std::vector<std::string>({"created:none>vram", "moved:vram>memory", "moved:memory>disk", "moved:disk>memory",
+                                                        "moved:memory>vram"}));
+    const Json last = f.get(id).at("history").back();
+    KV_CHECK_EQ(last.at("detail"), Json("state loaded"));
+    KV_CHECK_EQ(last.at("kv_tokens"), record.at("kv_tokens"));
+    KV_CHECK_EQ(last.at("context_tokens"), Json(8192));
+
     // tiers never touch the record
     const Json after = f.get(id);
-    for (const char * key : {"etag", "messages", "n_messages", "n_tokens", "context_tokens", "usage", "created_at"}) {
+    for (const char * key : {"etag", "messages", "n_messages", "n_tokens", "kv_tokens", "context_tokens", "usage", "created_at"}) {
         KV_CHECK_EQ(after.at(key), record.at(key));
     }
     // the context covers exactly what the record says: the token stream minus the last sampled token
@@ -304,273 +375,29 @@ KV_TEST(service_tiers_round_trip) {
     const int covered = after.at("kv_tokens").get<int>();
     KV_CHECK(covered > 0 && covered <= after.at("n_tokens").get<int>());
 
-    // the disk copy outlives the promotion until the tokens change
+    // the disk copy outlives the move to vram until the tokens change
     KV_CHECK(file_exists(f.session_file(id, "state.bin")));
     const Json r = f.turn(id, "three");
     KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reused"));
+    KV_CHECK_EQ(r.at("diagnostics").at("cached_tokens"), Json(covered));
     KV_CHECK(!file_exists(f.session_file(id, "state.bin")));
     KV_CHECK_EQ(f.get(id).at("state"), Json(nullptr));
 
-    // A session without tokens has no state: every PATCH is a no-op and the tier stays vram.
+    // A session without tokens has no state: every PATCH of its tier is a no-op and the tier stays vram.
     const std::string fresh = f.put();
     KV_CHECK_EQ(f.patch(fresh, Tier::disk).at("tier"), Json("vram"));
     KV_CHECK_EQ(f.patch(fresh, Tier::memory).at("tier"), Json("vram"));
     KV_CHECK_EQ(f.patch(fresh, Tier::vram).at("tier"), Json("vram"));
     KV_CHECK(!file_exists(f.session_file(fresh, "state.bin")));
     KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
-    // ... and its first turn builds the context
+    // ... and its first turn creates the context
     const Json first = f.turn(fresh, "hello");
     KV_CHECK_EQ(first.at("diagnostics").at("state_source"), Json("reused"));
     KV_CHECK_EQ(first.at("diagnostics").at("cached_tokens"), Json(0));
     KV_CHECK_EQ(f.engine->live_contexts(), size_t(2));
 }
 
-KV_TEST(service_restart_keeps_sessions_and_etags) {
-    Fixture f;
-    const std::string a = f.put();
-    f.turn(a, "a1");
-    f.turn(a, "a2");
-    const std::string b = f.put();
-    f.turn(b, "b1");
-    f.patch(b, Tier::disk);
-    const std::vector<Json> sa = f.get(a).at("messages").get<std::vector<Json>>();
-    const std::vector<Json> sb = f.get(b).at("messages").get<std::vector<Json>>();
-    const std::string etag_a = text_of(f.get(a).at("etag"));
-    const int a_tokens = f.get(a).at("kv_tokens");   // what the parked state covers: the cached tokens of the next turn
-
-    f.restart();
-
-    KV_CHECK_EQ(f.list().at("sessions").size(), size_t(2));
-    KV_CHECK_EQ(f.get(a).at("tier"), Json("disk"));   // parked by the shutdown
-    KV_CHECK_EQ(f.get(b).at("tier"), Json("disk"));
-    KV_CHECK_EQ(f.get(a).at("messages"), array_of(sa));
-    KV_CHECK_EQ(f.get(b).at("messages"), array_of(sb));
-    KV_CHECK_EQ(f.get(a).at("etag"), Json(etag_a));
-    KV_CHECK(file_exists(f.session_file(a, "state.bin")));
-
-    // the chain continues from the parked state...
-    const Json r = f.turn(a, "a3");
-    KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("moved"));
-    KV_CHECK_EQ(r.at("diagnostics").at("cached_tokens"), Json(a_tokens));
-    // ... and is the chain of a session that never restarted
-    const std::string c = f.put();
-    f.turn(c, "a1");
-    f.turn(c, "a2");
-    f.turn(c, "a3");
-    KV_CHECK_EQ(f.get(a).at("etag"), f.get(c).at("etag"));
-    KV_CHECK_EQ(f.get(a).at("messages"), f.get(c).at("messages"));
-    KV_CHECK_EQ(f.get(a).at("n_tokens"), f.get(c).at("n_tokens"));
-}
-
-KV_TEST(service_lost_state_is_rebuilt) {
-    Fixture f;
-    const std::string id = f.put();
-    f.turn(id, "one");
-    f.patch(id, Tier::disk);
-    f.stop();
-    const fs::path bin = f.session_file(id, "state.bin");
-    std::vector<uint8_t> damaged = read_file(bin);
-    damaged[damaged.size() / 2] ^= 0xFF;   // damaged while the server was down
-    write_file_atomic(bin, damaged);
-    f.start();
-
-    const Json s = f.get(id);
-    KV_CHECK_EQ(s.at("tier"), Json("none"));   // noticed at startup
-    KV_CHECK_EQ(s.at("state"), Json(nullptr));
-    KV_CHECK(s.at("n_tokens").get<int>() > 0);   // the record is intact
-    KV_CHECK(!file_exists(bin));
-
-    // the next turn rebuilds the state from the stored tokens
-    const Json r = f.turn(id, "two");
-    KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reprefilled"));
-    KV_CHECK_EQ(r.at("diagnostics").at("cached_tokens"), Json(0));
-    KV_CHECK_EQ(f.get(id).at("tier"), Json("vram"));
-
-    // A state.bin that no record describes (a turn was interrupted before it could be removed) is an orphan.
-    const std::string other = f.put();
-    f.turn(other, "x");
-    f.patch(other, Tier::disk);
-    f.stop();
-    const fs::path meta_path = f.session_file(other, "meta.json");
-    Json meta = Json::parse(read_file(meta_path));
-    meta["state"] = nullptr;
-    write_file_atomic(meta_path, bytes_of(meta.dump()));
-    f.start();
-    KV_CHECK(!file_exists(f.session_file(other, "state.bin")));
-    KV_CHECK_EQ(f.get(other).at("tier"), Json("none"));
-    KV_CHECK_EQ(f.get(other).at("messages").size(), size_t(2));
-}
-
-KV_TEST(service_state_moves_off) {
-    Fixture f(4096, false);   // the conservative mode
-    Fixture reference;        // the same turns with moves allowed
-    const std::string id = f.put();
-    const std::string ref = reference.put();
-
-    f.turn(id, "one");
-    f.patch(id, Tier::memory);
-    Json r = f.turn(id, "two");   // promoted from memory
-    KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reprefilled"));
-    KV_CHECK_EQ(r.at("diagnostics").at("cached_tokens"), Json(0));
-
-    f.turn(id, "three");
-    f.patch(id, Tier::disk);
-    r = f.turn(id, "four");   // promoted from disk
-    KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reprefilled"));
-    KV_CHECK(!file_exists(f.session_file(id, "state.bin")));
-    // ... while the session is in vram nothing is moved and the state is reused
-    r = f.turn(id, "five");
-    KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reused"));
-
-    for (const char * text : {"one", "two", "three", "four", "five"}) {
-        reference.turn(ref, text);
-    }
-    KV_CHECK_EQ(f.get(id).at("etag"), reference.get(ref).at("etag"));
-    KV_CHECK_EQ(f.get(id).at("messages"), reference.get(ref).at("messages"));
-}
-
-KV_TEST(service_invalid_parked_state_is_discarded) {
-    Fixture f(4096, true, EvictPolicy::lru, 65536, true);   // every saved state fails validation
-    const std::string id = f.put();
-    f.turn(id, "one");
-
-    // an explicit promotion
-    Json s = f.patch(id, Tier::memory);
-    KV_CHECK_EQ(s.at("state").is_object(), true);
-    s = f.patch(id, Tier::vram);
-    KV_CHECK_EQ(s.at("tier"), Json("vram"));
-    KV_CHECK_EQ(s.at("state"), Json(nullptr));   // the useless copy is gone
-    KV_CHECK_EQ(f.engine->live_ids().size(), size_t(1));
-    KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), size_t(f.get(id).at("kv_tokens").get<int>())));
-
-    // a continuation from memory
-    f.turn(id, "two");
-    f.patch(id, Tier::memory);
-    Json r = f.turn(id, "three");
-    KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reprefilled"));
-    KV_CHECK_EQ(f.get(id).at("state"), Json(nullptr));
-
-    // a continuation from disk
-    f.patch(id, Tier::disk);
-    r = f.turn(id, "four");
-    KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reprefilled"));
-    KV_CHECK(!file_exists(f.session_file(id, "state.bin")));
-
-    Fixture reference;
-    const std::string ref = reference.put();
-    for (const char * text : {"one", "two", "three", "four"}) {
-        reference.turn(ref, text);
-    }
-    KV_CHECK_EQ(f.get(id).at("etag"), reference.get(ref).at("etag"));
-}
-
-KV_TEST(service_growth) {
-    // 1024 tokens do not hold a 900-byte message and 512 generated tokens
-    Fixture f;
-    const std::string id = f.put(1024);
-    Json r = f.turn(id, "short", 16);
-    KV_CHECK_EQ(r.at("context_tokens"), Json(1024));
-    KV_CHECK_EQ(r.at("diagnostics").at("grown"), Json(false));
-
-    r = f.cont(id, {user(std::string(900, 'x'))}, text_of(f.get(id).at("etag")), 512);
-    KV_CHECK_EQ(r.at("context_tokens"), Json(2048));
-    KV_CHECK_EQ(r.at("diagnostics").at("grown"), Json(true));
-    KV_CHECK_EQ(r.at("diagnostics").at("grow_by_copy"), Json(true));
-    KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("moved"));
-    KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));   // the small context is gone
-    KV_CHECK_EQ(f.engine->context_capacity(f.engine->live_ids().at(0)), 2048u);
-    KV_CHECK_EQ(f.get(id).at("context_tokens"), Json(2048));
-    const Json r2 = f.turn(id, "after growth");
-    KV_CHECK_EQ(r2.at("diagnostics").at("state_source"), Json("reused"));   // the copied state is used
-
-    // growth rebuilds instead of copying when moves are off
-    Fixture g(4096, false);
-    const std::string gid = g.put(1024);
-    g.turn(gid, "short", 16);
-    const Json r3 = g.cont(gid, {user(std::string(900, 'x'))}, text_of(g.get(gid).at("etag")), 512);
-    KV_CHECK_EQ(r3.at("diagnostics").at("grown"), Json(true));
-    KV_CHECK_EQ(r3.at("diagnostics").at("grow_by_copy"), Json(false));
-    KV_CHECK_EQ(r3.at("diagnostics").at("state_source"), Json("reprefilled"));
-    g.turn(gid, "after growth");
-    KV_CHECK_EQ(g.get(gid).at("etag"), f.get(id).at("etag"));   // the path does not matter for the record
-    KV_CHECK_EQ(g.get(gid).at("n_tokens"), f.get(id).at("n_tokens"));
-
-    // more than the maximum allows: refused, nothing changed
-    Fixture h(4096, true, EvictPolicy::lru, 2048);
-    const std::string hid = h.put(1024);
-    h.turn(hid, "short", 16);
-    const Json before = h.get(hid);
-    expect_error(409, "context_overflow", [&] { h.cont(hid, {user(std::string(5000, 'x'))}, text_of(before.at("etag")), 512); });
-    KV_CHECK_EQ(h.get(hid), before);
-    KV_CHECK_EQ(h.engine->live_contexts(), size_t(1));
-    KV_CHECK_EQ(h.engine->context_capacity(h.engine->live_ids().at(0)), 1024u);
-}
-
-KV_TEST(service_eviction) {
-    // 4096 MiB hold three contexts of 8192 tokens (256 MiB + 128 KiB per token = 1.25 GiB), not four
-    Fixture f;
-    const std::string a = f.put();
-    const std::string b = f.put();
-    const std::string c = f.put();
-    f.turn(a, "a");
-    f.turn(b, "b");
-    f.turn(c, "c");
-    KV_CHECK_EQ(f.engine->live_contexts(), size_t(3));
-
-    const std::string d = f.put();
-    const Json r = f.turn(d, "d");
-    KV_CHECK_EQ(r.at("diagnostics").at("evicted"), Json::array({a}));   // the least recently used
-    KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reused"));
-    KV_CHECK_EQ(f.get(a).at("tier"), Json("memory"));
-    KV_CHECK_EQ(f.get(b).at("tier"), Json("vram"));
-    KV_CHECK_EQ(f.get(c).at("tier"), Json("vram"));
-    KV_CHECK_EQ(f.get(d).at("tier"), Json("vram"));
-    KV_CHECK_EQ(f.engine->live_contexts(), size_t(3));
-    const Json evicted = f.get(a);
-    KV_CHECK(evicted.at("state").is_object());
-
-    // a comes back from memory: the next least recently used session makes room
-    const Json r2 = f.turn(a, "a2");
-    KV_CHECK_EQ(r2.at("diagnostics").at("evicted"), Json::array({b}));
-    KV_CHECK_EQ(r2.at("diagnostics").at("state_source"), Json("moved"));
-    KV_CHECK_EQ(r2.at("diagnostics").at("cached_tokens"), evicted.at("kv_tokens"));   // what the parked state covers
-    KV_CHECK_EQ(f.get(a).at("tier"), Json("vram"));
-    KV_CHECK_EQ(f.get(b).at("tier"), Json("memory"));
-    // the history of a is exactly what it would be without evictions
-    Fixture reference;
-    const std::string ref = reference.put();
-    reference.turn(ref, "a");
-    reference.turn(ref, "a2");
-    KV_CHECK_EQ(f.get(a).at("etag"), reference.get(ref).at("etag"));
-    KV_CHECK_EQ(f.get(a).at("messages"), reference.get(ref).at("messages"));
-
-    // with eviction disabled nothing is demoted and the request fails
-    Fixture g(4096, true, EvictPolicy::never);
-    const std::string ga = g.put();
-    const std::string gb = g.put();
-    const std::string gc = g.put();
-    const std::string gd = g.put();
-    g.turn(ga, "a");
-    g.turn(gb, "b");
-    g.turn(gc, "c");
-    const Json before_a = g.get(ga);
-    const Json before_b = g.get(gb);
-    const Json before_d = g.get(gd);
-    expect_error(409, "vram_full", [&] { g.turn(gd, "d"); });
-    KV_CHECK_EQ(g.get(ga), before_a);
-    KV_CHECK_EQ(g.get(gb), before_b);
-    KV_CHECK_EQ(g.get(gd), before_d);
-    KV_CHECK_EQ(g.get(ga).at("tier"), Json("vram"));
-    KV_CHECK_EQ(g.get(gc).at("tier"), Json("vram"));
-    KV_CHECK_EQ(g.engine->live_contexts(), size_t(3));
-    // parking a session by hand makes room
-    g.patch(ga, Tier::memory);
-    const Json ok = g.turn(gd, "d");
-    KV_CHECK_EQ(ok.at("diagnostics").at("evicted"), Json::array());
-    KV_CHECK_EQ(g.get(gd).at("tier"), Json("vram"));
-}
-
-KV_TEST(service_continuation_from_every_tier) {
+KV_TEST(service_a_continuation_never_moves_a_state) {
     for (const Tier tier : {Tier::memory, Tier::disk, Tier::none}) {
         Fixture f;
         const std::string id = f.put();
@@ -585,31 +412,300 @@ KV_TEST(service_continuation_from_every_tier) {
             write_file_atomic(bin, damaged);
             expect_error(409, "state_lost", [&] { f.patch(id, Tier::memory); });
             KV_CHECK(!file_exists(bin));
+            KV_CHECK_EQ(f.events(id).back(), std::string("state_lost:disk>none"));
         }
-        KV_CHECK_EQ(f.get(id).at("tier"), Json(name(tier)));
-        KV_CHECK_EQ(f.get(id).at("etag"), Json(etag_of({user("one"), parked.at("messages").at(1)})));
+        KV_CHECK_EQ(f.tier(id), std::string(name(tier)));
         KV_CHECK_EQ(f.engine->live_contexts(), size_t(0));
 
-        // one call per turn: the continuation promotes the session itself
+        // the continuation is refused, names the tier, and changes nothing
+        const Json before = f.get(id);
+        const ApiError e = expect_error(409, "not_resident", [&] { f.turn(id, "two"); });
+        KV_CHECK_EQ(e.to_json().at("error").at("details").at(0).at("field"), Json("tier"));
+        KV_CHECK_EQ(e.to_json().at("error").at("details").at(0).at("code"), Json(name(tier)));
+        KV_CHECK_EQ(f.get(id), before);
+        KV_CHECK_EQ(f.engine->live_contexts(), size_t(0));
+
+        // the client moves the state, then continues
+        const Json moved = f.patch(id, Tier::vram);
+        KV_CHECK_EQ(moved.at("tier"), Json("vram"));
+        KV_CHECK_EQ(moved.at("history").back().at("detail"), Json(tier == Tier::none ? "rebuilt from the tokens" : "state loaded"));
         const Json r = f.turn(id, "two");
-        const Json d = r.at("diagnostics");
-        KV_CHECK_EQ(d.at("state_source"), Json(tier == Tier::none ? "reprefilled" : "moved"));
-        KV_CHECK_EQ(d.at("cached_tokens"), Json(tier == Tier::none ? 0 : parked.at("kv_tokens").get<int>()));
-        KV_CHECK_EQ(f.get(id).at("tier"), Json("vram"));
+        KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reused"));
+        KV_CHECK_EQ(r.at("diagnostics").at("cached_tokens"), parked.at("kv_tokens"));
         KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
         KV_CHECK(!file_exists(f.session_file(id, "state.bin")));   // no copy of the previous turn is left
         KV_CHECK_EQ(f.get(id).at("state"), Json(nullptr));
-        KV_CHECK_EQ(f.turn(id, "three").at("diagnostics").at("state_source"), Json("reused"));
 
         // the chain is the one of a session that was never parked
         Fixture reference;
         const std::string ref = reference.put();
         reference.turn(ref, "one");
         reference.turn(ref, "two");
-        reference.turn(ref, "three");
         KV_CHECK_EQ(f.get(id).at("etag"), reference.get(ref).at("etag"));
         KV_CHECK_EQ(f.get(id).at("n_tokens"), reference.get(ref).at("n_tokens"));
     }
+}
+
+KV_TEST(service_nothing_is_evicted) {
+    // 4096 MiB hold three contexts of 8192 tokens (256 MiB + 128 KiB per token = 1.25 GiB), not four
+    Fixture f;
+    const std::string a = f.put();
+    const std::string b = f.put();
+    const std::string c = f.put();
+    const std::string d = f.put();
+    f.turn(a, "a");
+    f.turn(b, "b");
+    f.turn(c, "c");
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(3));
+    const Json before_a = f.get(a);
+    const Json before_d = f.get(d);
+    // the first turn of d needs a context: refused, and no session is touched
+    expect_error(409, "vram_full", [&] { f.turn(d, "d"); });
+    KV_CHECK_EQ(f.get(a), before_a);
+    KV_CHECK_EQ(f.get(d), before_d);
+    for (const std::string & id : {a, b, c}) {
+        KV_CHECK_EQ(f.tier(id), std::string("vram"));
+    }
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(3));
+    // the client chooses what to park
+    f.patch(a, Tier::memory);
+    KV_CHECK_EQ(f.turn(d, "d").at("tier"), Json("vram"));
+    // ... and bringing a back needs room as well
+    const Json parked = f.get(a);
+    expect_error(409, "vram_full", [&] { f.patch(a, Tier::vram); });
+    KV_CHECK_EQ(f.get(a), parked);
+    f.patch(b, Tier::disk);
+    KV_CHECK_EQ(f.patch(a, Tier::vram).at("tier"), Json("vram"));
+    KV_CHECK_EQ(f.turn(a, "a2").at("diagnostics").at("cached_tokens"), parked.at("kv_tokens"));
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(3));
+}
+
+KV_TEST(service_capacity_is_explicit) {
+    // 1024 tokens do not hold a 900-byte message and 512 generated tokens
+    Fixture f;
+    const std::string id = f.put(1024);
+    f.turn(id, "short", 16);
+    const Json before = f.get(id);
+    const ApiError e = expect_error(409, "context_full", [&] { f.cont(id, {user(std::string(900, 'x'))}, f.etag(id), 512); });
+    const Json detail = e.to_json().at("error").at("details").at(0);
+    KV_CHECK_EQ(detail.at("field"), Json("context_tokens"));
+    KV_CHECK_EQ(detail.at("code"), Json("needed_tokens"));
+    const int needed = std::stoi(text_of(detail.at("message")));
+    KV_CHECK(needed > 1024 && needed < 2048);
+    KV_CHECK_EQ(f.get(id), before);
+    KV_CHECK_EQ(f.engine->context_capacity(f.engine->live_ids().at(0)), 1024u);
+
+    // one token less than needed is refused the same way; exactly the needed capacity is enough
+    f.resize(id, uint32_t(needed - 1));
+    expect_error(409, "context_full", [&] { f.cont(id, {user(std::string(900, 'x'))}, f.etag(id), 512); });
+    const Json grown = f.resize(id, uint32_t(needed));
+    KV_CHECK_EQ(grown.at("context_tokens"), Json(needed));
+    KV_CHECK_EQ(grown.at("tier"), Json("vram"));
+    KV_CHECK_EQ(grown.at("kv_tokens"), before.at("kv_tokens"));
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));   // the old context is gone
+    KV_CHECK_EQ(f.engine->context_capacity(f.engine->live_ids().at(0)), uint32_t(needed));
+    KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), size_t(before.at("kv_tokens").get<int>())));
+    KV_CHECK_EQ(text_of(grown.at("history").back().at("event")), std::string("resized"));
+    const Json r = f.cont(id, {user(std::string(900, 'x'))}, f.etag(id), 512);
+    KV_CHECK_EQ(r.at("context_tokens"), Json(needed));
+    KV_CHECK_EQ(r.at("diagnostics").at("cached_tokens"), before.at("kv_tokens"));   // the copied state is used
+
+    // a context cannot become smaller than what the session holds
+    expect_error(409, "context_too_small", [&] { f.resize(id, 1024); });
+    // a parked session only changes its record
+    f.patch(id, Tier::disk);
+    KV_CHECK_EQ(f.resize(id, 4096).at("tier"), Json("disk"));
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(0));
+    f.patch(id, Tier::vram);
+    KV_CHECK_EQ(f.engine->context_capacity(f.engine->live_ids().at(0)), 4096u);
+    // a tier and a capacity in one request: the capacity first
+    PatchSessionRequest both;
+    both.tier = Tier::memory;
+    both.context_tokens = 8192;
+    const Json s = f.service->patch_session(id, both);
+    KV_CHECK_EQ(s.at("tier"), Json("memory"));
+    KV_CHECK_EQ(s.at("context_tokens"), Json(8192));
+
+    // a live session needs room for both contexts: refused with nothing changed when there is none
+    Fixture g([](Fixture & x) { x.engine_config.vram_bytes = size_t(1400) << 20; });
+    const std::string gid = g.put(8192);
+    g.turn(gid, "one");
+    const Json g_before = g.get(gid);
+    expect_error(409, "vram_full", [&] { g.resize(gid, 8448); });
+    KV_CHECK_EQ(g.get(gid), g_before);
+    KV_CHECK_EQ(g.engine->context_capacity(g.engine->live_ids().at(0)), 8192u);
+
+    // with --state-moves off the new context is rebuilt from the tokens: the same record
+    Fixture h([](Fixture & x) { x.config.state_moves = false; });
+    const std::string hid = h.put(1024);
+    h.turn(hid, "short", 16);
+    h.resize(hid, uint32_t(needed));
+    KV_CHECK(h.engine->context_holds(h.engine->live_ids().at(0), size_t(before.at("kv_tokens").get<int>())));
+    h.cont(hid, {user(std::string(900, 'x'))}, h.etag(hid), 512);
+    KV_CHECK_EQ(h.get(hid).at("etag"), r.at("etag"));
+}
+
+KV_TEST(service_restart_keeps_sessions_and_etags) {
+    Fixture f;
+    const std::string a = f.put();
+    f.turn(a, "a1");
+    f.turn(a, "a2");
+    const std::string b = f.put();
+    f.turn(b, "b1");
+    f.patch(b, Tier::disk);
+    const std::vector<Json> sa = f.get(a).at("messages").get<std::vector<Json>>();
+    const std::vector<Json> sb = f.get(b).at("messages").get<std::vector<Json>>();
+    const std::string etag_a = f.etag(a);
+    const int a_tokens = f.get(a).at("kv_tokens");
+
+    f.restart();
+
+    KV_CHECK_EQ(f.list().at("sessions").size(), size_t(2));
+    KV_CHECK_EQ(f.tier(a), std::string("disk"));   // written by the shutdown: the one move the server makes on its own
+    KV_CHECK_EQ(f.tier(b), std::string("disk"));
+    KV_CHECK_EQ(f.events(a).back(), std::string("shutdown:vram>disk"));
+    KV_CHECK_EQ(f.events(b).back(), std::string("moved:vram>disk"));
+    KV_CHECK_EQ(f.get(a).at("messages"), array_of(sa));
+    KV_CHECK_EQ(f.get(b).at("messages"), array_of(sb));
+    KV_CHECK_EQ(f.get(a).at("etag"), Json(etag_a));
+    KV_CHECK(file_exists(f.session_file(a, "state.bin")));
+
+    // nothing comes back to vram by itself
+    expect_error(409, "not_resident", [&] { f.turn(a, "a3"); });
+    f.patch(a, Tier::vram);
+    const Json r = f.turn(a, "a3");
+    KV_CHECK_EQ(r.at("diagnostics").at("cached_tokens"), Json(a_tokens));
+    // ... and the chain is the chain of a session that never restarted
+    const std::string c = f.put();
+    f.patch(b, Tier::memory);
+    f.turn(c, "a1");
+    f.turn(c, "a2");
+    f.turn(c, "a3");
+    KV_CHECK_EQ(f.get(a).at("etag"), f.get(c).at("etag"));
+    KV_CHECK_EQ(f.get(a).at("messages"), f.get(c).at("messages"));
+    KV_CHECK_EQ(f.get(a).at("n_tokens"), f.get(c).at("n_tokens"));
+}
+
+KV_TEST(service_lost_state_is_rebuilt_on_request) {
+    Fixture f;
+    const std::string id = f.put();
+    f.turn(id, "one");
+    f.patch(id, Tier::disk);
+    f.stop();
+    const fs::path bin = f.session_file(id, "state.bin");
+    std::vector<uint8_t> damaged = read_file(bin);
+    damaged[damaged.size() / 2] ^= 0xFF;   // damaged while the server was down
+    write_file_atomic(bin, damaged);
+    f.start();
+
+    const Json s = f.get(id);
+    KV_CHECK_EQ(s.at("tier"), Json("none"));   // noticed at startup, and written into the history
+    KV_CHECK_EQ(f.events(id).back(), std::string("startup:disk>none"));
+    KV_CHECK_EQ(s.at("state"), Json(nullptr));
+    KV_CHECK(s.at("n_tokens").get<int>() > 0);   // the record is intact
+    KV_CHECK(!file_exists(bin));
+
+    // the client asks for the state: it is rebuilt from the stored tokens
+    expect_error(409, "not_resident", [&] { f.turn(id, "two"); });
+    KV_CHECK_EQ(f.patch(id, Tier::vram).at("history").back().at("detail"), Json("rebuilt from the tokens"));
+    const Json r = f.turn(id, "two");
+    KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reused"));
+    KV_CHECK_EQ(r.at("diagnostics").at("cached_tokens"), s.at("kv_tokens"));
+
+    // A state.bin that no record describes (a turn was interrupted before it could be removed) is an orphan.
+    const std::string other = f.put();
+    f.turn(other, "x");
+    f.patch(other, Tier::disk);
+    f.stop();
+    const fs::path meta_path = f.session_file(other, "meta.json");
+    Json meta = Json::parse(read_file(meta_path));
+    meta["state"] = nullptr;
+    write_file_atomic(meta_path, bytes_of(meta.dump()));
+    f.start();
+    KV_CHECK(!file_exists(f.session_file(other, "state.bin")));
+    KV_CHECK_EQ(f.tier(other), std::string("none"));
+    KV_CHECK_EQ(f.get(other).at("messages").size(), size_t(2));
+}
+
+KV_TEST(service_state_moves_off) {
+    Fixture f([](Fixture & x) { x.config.state_moves = false; });   // the conservative mode
+    Fixture reference;                                             // the same turns with moves allowed
+    const std::string id = f.put();
+    const std::string ref = reference.put();
+
+    f.turn(id, "one");
+    f.patch(id, Tier::memory);
+    KV_CHECK_EQ(f.patch(id, Tier::vram).at("history").back().at("detail"), Json("rebuilt from the tokens"));
+    Json r = f.turn(id, "two");
+    KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reused"));
+
+    f.turn(id, "three");
+    f.patch(id, Tier::disk);
+    f.patch(id, Tier::vram);
+    f.turn(id, "four");
+
+    for (const char * text : {"one", "two", "three", "four"}) {
+        reference.turn(ref, text);
+    }
+    KV_CHECK_EQ(f.get(id).at("etag"), reference.get(ref).at("etag"));
+    KV_CHECK_EQ(f.get(id).at("messages"), reference.get(ref).at("messages"));
+}
+
+KV_TEST(service_invalid_parked_state_is_discarded) {
+    Fixture f([](Fixture & x) { x.engine_config.corrupt_states = true; });   // every saved state fails validation
+    const std::string id = f.put();
+    f.turn(id, "one");
+
+    Json s = f.patch(id, Tier::memory);
+    KV_CHECK_EQ(s.at("state").is_object(), true);
+    s = f.patch(id, Tier::vram);
+    KV_CHECK_EQ(s.at("tier"), Json("vram"));
+    KV_CHECK_EQ(s.at("state"), Json(nullptr));   // the useless copy is gone
+    KV_CHECK_EQ(s.at("history").back().at("detail"), Json("rebuilt from the tokens"));
+    KV_CHECK_EQ(f.engine->live_ids().size(), size_t(1));
+    KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), size_t(f.get(id).at("kv_tokens").get<int>())));
+
+    f.turn(id, "two");
+    f.patch(id, Tier::disk);
+    f.patch(id, Tier::vram);
+    KV_CHECK(!file_exists(f.session_file(id, "state.bin")));
+    f.turn(id, "three");
+
+    Fixture reference;
+    const std::string ref = reference.put();
+    for (const char * text : {"one", "two", "three"}) {
+        reference.turn(ref, text);
+    }
+    KV_CHECK_EQ(f.get(id).at("etag"), reference.get(ref).at("etag"));
+}
+
+KV_TEST(service_budgets_refuse) {
+    Fixture f([](Fixture & x) {
+        x.config.memory_budget = 1500;   // bytes: one state of these conversations, not two
+        x.config.disk_budget = 1500;
+    });
+    const std::string a = f.put();
+    const std::string b = f.put();
+    f.turn(a, std::string(200, 'a'));
+    f.turn(b, std::string(200, 'b'));
+    KV_CHECK_EQ(f.patch(a, Tier::memory).at("tier"), Json("memory"));
+    const Json before = f.get(b);
+    expect_error(409, "memory_full", [&] { f.patch(b, Tier::memory); });
+    KV_CHECK_EQ(f.get(b), before);
+    KV_CHECK_EQ(f.tier(a), std::string("memory"));   // nothing was demoted to make room
+    KV_CHECK_EQ(f.patch(a, Tier::disk).at("tier"), Json("disk"));
+    expect_error(409, "disk_full", [&] { f.patch(b, Tier::disk); });
+    KV_CHECK_EQ(f.get(b), before);
+    KV_CHECK_EQ(f.patch(b, Tier::memory).at("tier"), Json("memory"));
+    const Json in_memory = f.get(b);
+    expect_error(409, "disk_full", [&] { f.patch(b, Tier::disk); });
+    KV_CHECK_EQ(f.get(b), in_memory);
+    f.del(a);
+    KV_CHECK_EQ(f.patch(b, Tier::disk).at("tier"), Json("disk"));
+    const Json stats = f.service->stats();
+    KV_CHECK_EQ(stats.at("sessions").at("by_tier").at("disk"), Json(1));
+    KV_CHECK(stats.at("memory").at("disk_states_bytes").get<uint64_t>() > 0);
+    KV_CHECK_EQ(stats.at("memory").at("ram_states_bytes"), Json(0));
 }
 
 KV_TEST(service_etag_is_a_function_of_the_history) {
@@ -617,7 +713,7 @@ KV_TEST(service_etag_is_a_function_of_the_history) {
     const std::string a = f.put();
     f.turn(a, "one");
     f.turn(a, "two");
-    const std::string chain_a = text_of(f.get(a).at("etag"));
+    const std::string chain_a = f.etag(a);
     const Json messages_a = f.get(a).at("messages");
     KV_CHECK_EQ(Json(chain_a), Json(etag_of(messages_a.get<std::vector<Json>>())));
 
@@ -646,18 +742,10 @@ KV_TEST(service_etag_is_a_function_of_the_history) {
     KV_CHECK_EQ(f.get(c).at("messages"), messages_a);
 }
 
-std::vector<std::string> keys_of(const Json & object) {
-    std::vector<std::string> keys;
-    for (auto it = object.begin(); it != object.end(); ++it) {
-        keys.push_back(it.key());
-    }
-    return keys;
-}
-
 KV_TEST(service_reply_and_its_thinking) {
-    // The fake engine in channels mode reports the first half of every reply as thinking; the service
+    // The fake model in channels mode writes the first half of every reply as thinking; the service
     // stores and returns the reply as {"role", "content", "reasoning_content"} and hashes exactly that.
-    Fixture f(4096, true, EvictPolicy::lru, 65536, false, true);
+    Fixture f([](Fixture & x) { x.engine_config.channels = true; });
     const std::string id = f.put();
     const Json r = f.turn(id, "What is two plus two?", 40);
     const Json message = r.at("message");
@@ -684,19 +772,18 @@ KV_TEST(service_reply_and_its_thinking) {
     KV_CHECK_EQ(keys_of(p.at("message")), std::vector<std::string>({"content", "role"}));
 
     // A client may send an assistant message with its reasoning: stored and hashed like any other member.
-    Fixture g(4096, true, EvictPolicy::lru, 65536, false, true);
-    const std::string gid = g.put();
+    const std::string gid = f.put();
     const Json thought = Json::parse(R"({"role":"assistant","content":"Four.","reasoning_content":"Two and two make four."})");
     const Json asked = user("Times ten?");
-    const Json r4 = g.cont(gid, {thought, asked}, empty_etag(), 40);
+    const Json r4 = f.cont(gid, {thought, asked}, empty_etag(), 40);
     KV_CHECK_EQ(r4.at("etag"), Json(etag_of({thought, asked, r4.at("message")})));
-    KV_CHECK_EQ(g.get(gid).at("messages").at(0), thought);
+    KV_CHECK_EQ(f.get(gid).at("messages").at(0), thought);
 }
 
 KV_TEST(service_canonical_state) {
     // --canonical-state on: every turn continues from a restored state, so a turn does not depend on
-    // where the state was before it. The record is the same as without the option.
-    Fixture f(4096, true, EvictPolicy::lru, 65536, false, false, true);
+    // where the state was before it. The record is the same as without the option, and the tier never changes.
+    Fixture f([](Fixture & x) { x.config.canonical_state = true; });
     Fixture reference;
     const std::string id = f.put();
     const std::string ref = reference.put();
@@ -707,7 +794,7 @@ KV_TEST(service_canonical_state) {
         const std::vector<ContextId> before = f.engine->live_ids();
         const Json r = f.turn(id, texts[i]);
         KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json(expected[i]));
-        KV_CHECK_EQ(std::make_pair(r.at("diagnostics").at("grown"), r.at("diagnostics").at("grow_by_copy")), std::make_pair(Json(false), Json(false)));
+        KV_CHECK_EQ(r.at("tier"), Json("vram"));
         reference.turn(ref, texts[i]);
         if (i > 0) {
             // the round trip happens in the session's own context: the reply is the one of the reference
@@ -718,39 +805,28 @@ KV_TEST(service_canonical_state) {
     KV_CHECK_EQ(f.get(id).at("etag"), reference.get(ref).at("etag"));
     KV_CHECK_EQ(f.get(id).at("n_tokens"), reference.get(ref).at("n_tokens"));
     KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
-    // parked sessions are restored as everywhere else
-    f.patch(id, Tier::memory);
-    KV_CHECK_EQ(f.turn(id, "four").at("diagnostics").at("state_source"), Json("moved"));
-    KV_CHECK_EQ(f.get(id).at("tier"), Json("vram"));
-    reference.turn(ref, "four");
-    // When the round trip fails in the session's own context, the state goes through memory: the session
-    // is promoted again into a new context, with the same reply and record as when nothing failed.
+    KV_CHECK_EQ(f.events(id), std::vector<std::string>({"created:none>vram"}));   // the round trip is not a transition
+
+    // When the state does not survive the round trip, the turn fails. The session is unchanged and still
+    // in vram: its context was rebuilt from the tokens. Nothing was promoted from anywhere.
     {
-        const std::vector<ContextId> before = f.engine->live_ids();
+        const Json before = f.get(id);
+        const std::vector<ContextId> contexts = f.engine->live_ids();
         f.engine->break_reload();
-        const Json r = f.turn(id, "five");
+        expect_error(500, "canonical_state_failed", [&] { f.turn(id, "four"); });
+        KV_CHECK_EQ(f.get(id), before);
+        KV_CHECK_EQ(f.engine->live_ids(), contexts);
+        KV_CHECK(f.engine->context_holds(contexts.at(0), size_t(before.at("kv_tokens").get<int>())));
+        // the retry works, with the reply of the reference
+        const Json r = f.turn(id, "four");
         KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("moved"));
-        KV_CHECK_EQ(r.at("message"), reference.turn(ref, "five").at("message"));
-        KV_CHECK_EQ(f.get(id).at("etag"), reference.get(ref).at("etag"));
-        KV_CHECK_EQ(f.get(id).at("tier"), Json("vram"));
-        KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
-        KV_CHECK(f.engine->live_ids() != before);
-        KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), size_t(f.get(id).at("kv_tokens").get<int>())));
-        // the next turn makes its round trip in that context
-        KV_CHECK_EQ(f.turn(id, "six").at("diagnostics").at("state_source"), Json("moved"));
-        KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
-        KV_CHECK_EQ(f.get(id).at("etag"), reference.turn(ref, "six").at("etag"));
+        KV_CHECK_EQ(r.at("message"), reference.turn(ref, "four").at("message"));
     }
-    // growth still works: by copy from the old context into the larger one
-    Fixture g(4096, true, EvictPolicy::lru, 65536, false, false, true);
-    const std::string gid = g.put(1024);
-    g.turn(gid, "short", 16);
-    const Json big = g.cont(gid, {user(std::string(900, 'x'))}, text_of(g.get(gid).at("etag")), 256);
-    KV_CHECK_EQ(big.at("context_tokens"), Json(2048));
-    KV_CHECK_EQ(std::make_pair(big.at("diagnostics").at("grown"), big.at("diagnostics").at("grow_by_copy")), std::make_pair(Json(true), Json(true)));
-    KV_CHECK_EQ(big.at("diagnostics").at("state_source"), Json("moved"));
     // with moves off there is nothing to restore: the option has no effect
-    Fixture h(4096, false, EvictPolicy::lru, 65536, false, false, true);
+    Fixture h([](Fixture & x) {
+        x.config.canonical_state = true;
+        x.config.state_moves = false;
+    });
     const std::string hid = h.put();
     h.turn(hid, "one");
     KV_CHECK_EQ(h.turn(hid, "two").at("diagnostics").at("state_source"), Json("reused"));
@@ -760,7 +836,7 @@ KV_TEST(service_fallback_when_the_reply_is_not_found) {
     // The stored token stream is used as it is. When the engine cannot find the last reply in the rendering
     // (a template that changed or split the text), the whole conversation is rendered again: that stream
     // does not extend the stored one (it lacks the model's sampled ids), so everything is fed again and
-    // the response says so.
+    // the response says so. The session stays in vram.
     Fixture f;
     const std::string id = f.put();
     f.turn(id, "one");
@@ -771,7 +847,7 @@ KV_TEST(service_fallback_when_the_reply_is_not_found) {
     KV_CHECK_EQ(r.at("diagnostics").at("prefix_mismatch"), Json(true));
     KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reprefilled"));
     KV_CHECK_EQ(r.at("diagnostics").at("cached_tokens"), Json(0));
-    KV_CHECK_EQ(f.get(id).at("tier"), Json("vram"));
+    KV_CHECK_EQ(f.tier(id), std::string("vram"));
     // afterwards the session is consistent again: the next turn is cached
     const int held_before = f.get(id).at("kv_tokens");
     const Json r2 = f.turn(id, "four");
@@ -792,12 +868,6 @@ KV_TEST(service_fallback_when_the_reply_is_not_found) {
     g.turn(gid, "two");
     const std::vector<Token> longer = g.service->session_tokens(gid);
     KV_CHECK_EQ(std::vector<Token>(longer.begin(), longer.begin() + std::ptrdiff_t(stream.size())), stream);
-    Fixture reference;
-    const std::string ref = reference.put();
-    reference.turn(ref, "one");
-    reference.turn(ref, "two");
-    KV_CHECK_EQ(g.get(gid).at("etag"), reference.get(ref).at("etag"));
-    KV_CHECK_EQ(g.get(gid).at("n_tokens"), reference.get(ref).at("n_tokens"));
 }
 
 KV_TEST(service_tokens_of_another_engine_are_dropped) {
@@ -815,14 +885,324 @@ KV_TEST(service_tokens_of_another_engine_are_dropped) {
     // behaves like a new session: tier vram (nothing to restore), and the first turn feeds everything.
     const Json s = f.get(id);
     KV_CHECK_EQ(s.at("tier"), Json("vram"));
+    KV_CHECK_EQ(f.events(id).back(), std::string("engine_changed:disk>vram"));
     KV_CHECK_EQ(s.at("n_tokens"), Json(0));
     KV_CHECK_EQ(s.at("kv_tokens"), Json(0));
     KV_CHECK_EQ(s.at("n_messages"), Json(2));
     KV_CHECK(!file_exists(f.session_file(id, "state.bin")));
-    ContinuationRequest r = Fixture::request({user("two")}, text_of(s.at("etag")));
-    const Json res = f.service->continuation(id, r, std::nullopt);
+    const Json res = f.cont(id, {user("two")}, text_of(s.at("etag")));
     KV_CHECK_EQ(res.at("diagnostics").at("state_source"), Json("reused"));
     KV_CHECK_EQ(res.at("diagnostics").at("cached_tokens"), Json(0));
     KV_CHECK_EQ(f.get(id).at("n_messages"), Json(4));
     KV_CHECK_EQ(f.get(id).at("kv_tokens").get<int>() > 0, true);
+}
+
+// ---- the scheduler -------------------------------------------------------------------------------------
+
+KV_TEST(stop_strings_cut_and_hold) {
+    std::string text = "one two three";
+    KV_CHECK(cut_at_stop(text, {"zzz", "two"}));
+    KV_CHECK_EQ(text, std::string("one "));
+    KV_CHECK(!cut_at_stop(text, {"two", ""}));
+    KV_CHECK_EQ(safe_length("one tw", {"two"}), size_t(4));   // "tw" may be the beginning of the stop string
+    KV_CHECK_EQ(safe_length("one t", {"two", "three"}), size_t(4));
+    KV_CHECK_EQ(safe_length("one", {"two"}), size_t(3));
+    KV_CHECK_EQ(safe_length("", {"two"}), size_t(0));
+    KV_CHECK_EQ(safe_length("abc", {}), size_t(3));
+}
+
+KV_TEST(turns_a_long_prompt_does_not_hold_up_a_generation) {
+    Fixture f([](Fixture & x) {
+        x.engine_config.step_us = 200;
+        x.engine_config.prefill_chunk = 64;
+    });
+    const std::string a = f.put();
+    const std::string b = f.put();
+    // a: a prompt of about 6,000 tokens (some hundred evaluations). b: a short prompt, 12 tokens to generate.
+    const TurnPtr ta = f.submit(a, {user(std::string(6000, 'p'))}, 12);
+    const TurnPtr tb = f.submit(b, {user("short")}, 12);
+    const Json rb = Fixture::wait(tb);
+    const Json ra = Fixture::wait(ta);
+    const double a_prompt_done = ra.at("diagnostics").at("timings_ms").at("prefill").get<double>();
+    const double b_done = rb.at("diagnostics").at("timings_ms").at("total").get<double>();
+    KV_CHECK(b_done < a_prompt_done);   // the short turn ended while the long prompt was still being processed
+    KV_CHECK(f.engine->evaluations() >= 90);
+    // each reply is what the same conversation gives alone
+    Fixture alone;
+    const std::string c = alone.put();
+    KV_CHECK_EQ(alone.cont(c, {user("short")}, empty_etag(), 12).at("message"), rb.at("message"));
+    const std::string d = alone.put();
+    KV_CHECK_EQ(alone.cont(d, {user(std::string(6000, 'p'))}, empty_etag(), 12).at("message"), ra.at("message"));
+}
+
+KV_TEST(turns_queue_limits_priorities_and_busy_sessions) {
+    Fixture f([](Fixture & x) {
+        x.engine_config.step_us = 500;
+        x.engine_config.vram_bytes = size_t(64) << 30;
+        x.config.max_active = 1;
+        x.config.max_queue = 2;
+    });
+    const std::string a = f.put();
+    const std::string b = f.put();
+    const std::string c = f.put();
+    const TurnPtr first = f.submit(a, {user("one")}, 200);
+    first->wait_started();
+    const TurnPtr low = f.submit(b, {user("low")}, 4, [](TurnRequest & r) { r.priority = Priority::low; });
+    const TurnPtr high = f.submit(c, {user("high")}, 4, [](TurnRequest & r) { r.priority = Priority::high; });
+    const std::string d = f.put();
+    expect_error(429, "queue_full", [&] { f.submit(d, {user("too many")}, 4); });
+    // the session of the running turn is busy for everything that would move, resize or continue it elsewhere
+    expect_error(409, "session_busy", [&] { f.patch(a, Tier::disk); });
+    expect_error(409, "session_busy", [&] { f.resize(a, 16384); });
+    KV_CHECK_EQ(f.get(a).at("busy"), Json(true));
+    KV_CHECK_EQ(by_id(f.list(), a).at("busy"), Json(true));
+    Fixture::wait(high);
+    Fixture::wait(low);
+    Fixture::wait(first);
+    // the turn of higher priority was started first although it came later
+    KV_CHECK(text_of(f.get(c).at("updated_at")) <= text_of(f.get(b).at("updated_at")));
+    KV_CHECK_EQ(f.service->stats().at("turns").at("queue_rejections"), Json(1));
+    // a second turn for a session that is generating waits for the first; its etag is stale by then
+    const TurnPtr t1 = f.submit(d, {user("one")}, 30);
+    t1->wait_started();
+    const TurnPtr t2 = f.submit(d, {user("two")}, 4);
+    Fixture::wait(t1);
+    expect_error(412, "precondition_failed", [&] { Fixture::wait(t2); });
+    KV_CHECK_EQ(f.get(d).at("n_messages"), Json(2));
+    KV_CHECK_EQ(f.service->turns_in_flight(), size_t(0));
+    // after the stop signal new turns are refused
+    f.service->begin_shutdown();
+    expect_error(503, "shutting_down", [&] { f.submit(d, {user("late")}, 4); });
+}
+
+KV_TEST(turns_cancellation_leaves_the_session_consistent) {
+    Fixture f([](Fixture & x) {
+        x.engine_config.step_us = 300;
+        x.config.canonical_state = true;
+    });
+    const std::string id = f.put(16384);
+    f.turn(id, "first");
+    // cancelled while it generates: what was generated is committed, the etag moves on
+    const std::string etag_before = f.etag(id);
+    const TurnPtr gen = f.submit(id, {user("long")}, 2000);
+    std::vector<Token> seen;
+    while (seen.size() < 5) {
+        gen->wait_tokens(0, std::chrono::milliseconds(100), seen);
+    }
+    gen->cancel();
+    const Json r = Fixture::wait(gen);
+    KV_CHECK_EQ(r.at("diagnostics").at("stop_reason"), Json("cancelled"));
+    const int generated = r.at("usage").at("generation_tokens");
+    KV_CHECK(generated >= 5 && generated < 2000);
+    Json s = f.get(id);
+    KV_CHECK_EQ(s.at("n_messages"), Json(4));
+    KV_CHECK_EQ(s.at("busy"), Json(false));
+    KV_CHECK_EQ(s.at("tier"), Json("vram"));
+    KV_CHECK(text_of(s.at("etag")) != etag_before);
+    KV_CHECK_EQ(s.at("etag"), r.at("etag"));
+    KV_CHECK_EQ(s.at("messages").back(), r.at("message"));   // the stored reply is exactly the tokens that were generated
+    KV_CHECK_EQ(s.at("kv_tokens").get<int>() + 1, s.at("n_tokens").get<int>());   // the last sampled token is pending
+    KV_CHECK_EQ(f.engine->live_samplers(), size_t(0));
+
+    // cancelled while its prompt is processed: no reply, the record is untouched, and the context holds
+    // the state from before the turn again (the round trip of the turn left a copy to load back)
+    const TurnPtr pre = f.submit(id, {user(std::string(12000, 'q'))}, 8);
+    pre->wait_started();
+    pre->cancel();
+    expect_error(499, "cancelled", [&] { Fixture::wait(pre); });
+    const Json after = f.get(id);
+    KV_CHECK_EQ(after, s);
+    KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), size_t(s.at("kv_tokens").get<int>())));
+    // and the conversation goes on from it, cached
+    const Json next = f.turn(id, "short");
+    KV_CHECK_EQ(next.at("diagnostics").at("cached_tokens"), s.at("kv_tokens"));
+
+    // deleting a session with a turn in progress cancels the turn first
+    const std::string doomed = f.put();
+    const TurnPtr running = f.submit(doomed, {user("x")}, 2000);
+    running->wait_started();
+    f.del(doomed);
+    expect_error(404, "session_not_found", [&] { f.get(doomed); });
+    KV_CHECK_EQ(f.engine->live_samplers(), size_t(0));
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
+
+    // Without --canonical-state a context that was fed part of a prompt cannot be taken back: the state
+    // is lost, the session says so, and the client rebuilds it.
+    Fixture g([](Fixture & x) { x.engine_config.step_us = 300; });
+    const std::string gid = g.put(16384);
+    g.turn(gid, "first");
+    const Json g_before = g.get(gid);
+    const TurnPtr g_pre = g.submit(gid, {user(std::string(12000, 'q'))}, 8);
+    g_pre->wait_started();
+    g_pre->cancel();
+    expect_error(499, "cancelled", [&] { Fixture::wait(g_pre); });
+    KV_CHECK_EQ(g.tier(gid), std::string("none"));
+    KV_CHECK_EQ(g.events(gid).back(), std::string("state_lost:vram>none"));
+    KV_CHECK_EQ(g.get(gid).at("etag"), g_before.at("etag"));
+    KV_CHECK_EQ(g.service->stats().at("states_lost"), Json(1));
+    expect_error(409, "not_resident", [&] { g.turn(gid, "short"); });
+    g.patch(gid, Tier::vram);
+    KV_CHECK_EQ(g.turn(gid, "short").at("diagnostics").at("cached_tokens"), g_before.at("kv_tokens"));
+}
+
+KV_TEST(turns_stop_strings_and_sampling) {
+    Fixture f;
+    const std::string a = f.put();
+    const Json full = f.cont(a, {user("words")}, empty_etag(), 64);
+    const std::string text = text_of(full.at("message").at("content"));
+    const size_t second_space = text.find(' ', text.find(' ') + 1);
+    KV_CHECK(second_space != std::string::npos);
+    const std::string stop = text.substr(second_space + 1, 3);
+    const std::string b = f.put();
+    const Json cut = Fixture::wait(f.submit(b, {user("words")}, 64, [&](TurnRequest & r) { r.gen.stop = {"zzzz", stop}; }));
+    KV_CHECK_EQ(text_of(cut.at("message").at("content")), text.substr(0, text.find(stop)));
+    KV_CHECK_EQ(cut.at("diagnostics").at("stop_reason"), Json("stop"));
+    // the token that completed the stop string is pending, like the last token of a reply cut at its length
+    const Json s = f.get(b);
+    KV_CHECK_EQ(s.at("kv_tokens").get<int>() + 1, s.at("n_tokens").get<int>());
+    // the next turn continues from that state
+    KV_CHECK_EQ(f.turn(b, "more").at("diagnostics").at("cached_tokens"), s.at("kv_tokens"));
+    // the sampling parameters reach the engine: another seed is another reply of the fake model
+    const std::string c = f.put();
+    const Json seeded = Fixture::wait(f.submit(c, {user("words")}, 64, [](TurnRequest & r) {
+        r.gen.temperature = 0.7;
+        r.gen.seed = 7;
+    }));
+    KV_CHECK(seeded.at("message") != full.at("message"));
+
+    // a stop string in the thinking does not end the turn
+    Fixture g([](Fixture & x) { x.engine_config.channels = true; });
+    bool tested = false;
+    for (int i = 0; i < 10 && !tested; i++) {
+        const std::string one = g.put();
+        const Json whole = g.cont(one, {user("words " + std::to_string(i))}, empty_etag(), 64);
+        const std::string thinking = whole.at("message").value("reasoning_content", std::string());
+        const std::string answer = text_of(whole.at("message").at("content"));
+        const std::string word = thinking.substr(0, thinking.find(' '));
+        if (word.empty() || answer.find(word) != std::string::npos) {
+            continue;   // a word of the thinking that the answer does not have is needed
+        }
+        const std::string two = g.put();
+        const Json out = Fixture::wait(g.submit(two, {user("words " + std::to_string(i))}, 64, [&](TurnRequest & r) { r.gen.stop = {word}; }));
+        KV_CHECK_EQ(out.at("message"), whole.at("message"));
+        tested = true;
+    }
+    KV_CHECK(tested);
+}
+
+KV_TEST(turns_tool_calls) {
+    Fixture f([](Fixture & x) { x.engine_config.vram_bytes = size_t(64) << 30; });
+    const auto with_tools = [](TurnRequest & r) { r.options.tools = kTools; };
+    // one call: the reply is the call, with an id; the etag covers it
+    const std::string id = f.put();
+    const Json ask = user("CALL lookup {\"q\": \"x\", \"deep\": {\"a\": [1, 2, {\"b\": null}]}}");
+    const TurnPtr turn = f.submit(id, {ask}, 200, with_tools);
+    const Json called = Fixture::wait(turn);
+    KV_CHECK_EQ(called.at("diagnostics").at("stop_reason"), Json("tool_calls"));
+    KV_CHECK_EQ(called.at("diagnostics").at("malformed_tool_calls"), Json::array());
+    const Json message = called.at("message");
+    KV_CHECK_EQ(keys_of(message), std::vector<std::string>({"content", "role", "tool_calls"}));
+    const Json call = message.at("tool_calls").at(0);
+    KV_CHECK_EQ(keys_of(call), std::vector<std::string>({"function", "id", "type"}));
+    KV_CHECK_EQ(call.at("function").at("name"), Json("lookup"));
+    KV_CHECK_EQ(Json::parse(text_of(call.at("function").at("arguments"))), Json::parse(R"({"q":"x","deep":{"a":[1,2,{"b":null}]}})"));
+    KV_CHECK_EQ(text_of(call.at("id")), turn->tool_call_id(0));
+    KV_CHECK(text_of(call.at("id")).starts_with("call_"));
+    KV_CHECK_EQ(called.at("etag"), Json(etag_of({ask, message})));
+    KV_CHECK_EQ(f.get(id).at("messages").back(), message);   // the history holds the call exactly as it was returned
+
+    // the result of the tool, and the final answer: only the result is processed
+    const Json result = Json{{"role", "tool"}, {"tool_call_id", call.at("id")}, {"content", "the thing is here"}};
+    const Json before = f.get(id);
+    const Json answered = Fixture::wait(f.submit(id, {result}, 40, with_tools));
+    KV_CHECK_EQ(answered.at("diagnostics").at("stop_reason").get<std::string>() != "tool_calls", true);
+    KV_CHECK_EQ(answered.at("diagnostics").at("cached_tokens"), before.at("kv_tokens"));
+    KV_CHECK_EQ(answered.at("diagnostics").at("prefix_mismatch"), Json(false));
+    KV_CHECK(answered.at("usage").at("prompt_tokens").get<int>() - before.at("kv_tokens").get<int>() < 60);
+    KV_CHECK_EQ(answered.at("etag"), Json(etag_of({ask, message, result, answered.at("message")})));
+    // the history round-trips: the same messages in a new session give the same etag
+    const std::string replay = f.put();
+    const Json replayed = Fixture::wait(f.submit(replay, {ask, message, result}, 40, with_tools));
+    KV_CHECK_EQ(replayed.at("etag"), answered.at("etag"));
+
+    // several calls in one reply, after some text
+    const std::string many = f.put();
+    const Json two = Fixture::wait(f.submit(many, {user("SAY let me check CALL lookup {\"q\":\"a\"} ; CALL add {\"x\":1,\"y\":2}")}, 300, with_tools));
+    KV_CHECK_EQ(two.at("message").at("content"), Json("let me check"));
+    KV_CHECK_EQ(two.at("message").at("tool_calls").size(), size_t(2));
+    KV_CHECK_EQ(two.at("message").at("tool_calls").at(1).at("function").at("name"), Json("add"));
+    KV_CHECK(two.at("message").at("tool_calls").at(0).at("id") != two.at("message").at("tool_calls").at(1).at("id"));
+    // ... or one at most, when the request says so
+    const std::string single = f.put();
+    const Json one = Fixture::wait(f.submit(single, {user("CALL lookup {\"q\":\"a\"} ; CALL add {\"x\":1}")}, 300, [](TurnRequest & r) {
+        r.options.tools = kTools;
+        r.options.parallel_tool_calls = false;
+    }));
+    KV_CHECK_EQ(one.at("message").at("tool_calls").size(), size_t(1));
+    // tool_choice none: no call
+    const std::string none = f.put();
+    const Json no_call = Fixture::wait(f.submit(none, {user("CALL lookup {\"q\":\"a\"}")}, 40, [](TurnRequest & r) {
+        r.options.tools = kTools;
+        r.options.tool_choice = "none";
+    }));
+    KV_CHECK(!no_call.at("message").contains("tool_calls"));
+
+    // a call whose arguments are not JSON is returned as the model wrote it, and reported
+    const std::string bad = f.put();
+    const Json broken = Fixture::wait(f.submit(bad, {user("BADCALL lookup")}, 200, with_tools));
+    KV_CHECK_EQ(broken.at("diagnostics").at("malformed_tool_calls"), Json::array({0}));
+    KV_CHECK_EQ(broken.at("message").at("tool_calls").at(0).at("function").at("name"), Json("lookup"));
+    KV_CHECK(Json::parse(text_of(broken.at("message").at("tool_calls").at(0).at("function").at("arguments")), nullptr, false).is_discarded());
+
+    // the tools are part of the prompt: other tools on a later turn mean that everything is processed again
+    const Json changed = Fixture::wait(f.submit(id, {user("and now")}, 20, [](TurnRequest & r) {
+        r.options.tools = Json::parse(R"([{"name":"other"}])");
+    }));
+    KV_CHECK_EQ(changed.at("diagnostics").at("prefix_mismatch"), Json(true));
+    KV_CHECK_EQ(changed.at("diagnostics").at("state_source"), Json("reprefilled"));
+    KV_CHECK_EQ(changed.at("diagnostics").at("cached_tokens"), Json(0));
+    KV_CHECK_EQ(changed.at("tier"), Json("vram"));
+    // the same tools again on the next turn: cached
+    const Json same = Fixture::wait(f.submit(id, {user("again")}, 20, [](TurnRequest & r) {
+        r.options.tools = Json::parse(R"([{"name":"other"}])");
+    }));
+    KV_CHECK_EQ(same.at("diagnostics").at("prefix_mismatch"), Json(false));
+    KV_CHECK(same.at("diagnostics").at("cached_tokens").get<int>() > 0);
+}
+
+KV_TEST(turns_request_validation) {
+    const Limits limits;
+    const auto issues = [&](const char * body) {
+        Validator v;
+        validate_continuation(Json::parse(body), limits, v);
+        std::vector<std::string> fields;
+        for (const Issue & issue : v.take_issues()) {
+            fields.push_back(issue.field + ":" + issue.code);
+        }
+        return fields;
+    };
+    KV_CHECK_EQ(issues(R"({"messages":[{"role":"user","content":"x"}]})"), std::vector<std::string>());
+    KV_CHECK_EQ(issues(R"({"messages":[{"role":"user","content":"x"}],"stream":"yes","stop":["a",""],"min_p":2,"frequency_penalty":3})"),
+                std::vector<std::string>({"stream:type", "min_p:range", "frequency_penalty:range", "stop[1]:empty"}));
+    KV_CHECK_EQ(issues(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"description":"d"},{"name":""},{"name":"a","function":{}},{"name":"a"}]})"),
+                std::vector<std::string>({"tools[0].name:required", "tools[1].name:empty", "tools[2].function:unknown_field", "tools[3].name:duplicate"}));
+    KV_CHECK_EQ(issues(R"({"messages":[{"role":"user","content":"x"}],"tool_choice":"required"})"), std::vector<std::string>({"tool_choice:no_tools"}));
+    KV_CHECK_EQ(issues(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"name":"a"}],"tool_choice":"always","parallel_tool_calls":1})"),
+                std::vector<std::string>({"tool_choice:enum", "parallel_tool_calls:type"}));
+    Validator v;
+    const ContinuationRequest r = validate_continuation(Json::parse(R"({"messages":[{"role":"user","content":"x"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"c","content":"ok"}],
+        "max_tokens":77,"temperature":0.5,"top_p":0.9,"top_k":20,"min_p":0.1,"seed":3,"stop":["END"],"frequency_penalty":0.5,"presence_penalty":-0.5,
+        "stream":true,"tools":[{"name":"f","description":"d","parameters":{"type":"object"}}],"tool_choice":"required","parallel_tool_calls":false})"),
+                                                         limits, v);
+    KV_CHECK(!v.failed());
+    KV_CHECK_EQ(r.messages.size(), size_t(3));
+    KV_CHECK_EQ(r.gen.max_tokens, 77);
+    KV_CHECK_EQ(r.gen.stop, std::vector<std::string>({"END"}));
+    KV_CHECK(r.gen.top_k == 20 && r.gen.seed == 3u && r.gen.min_p == 0.1 && r.stream);
+    KV_CHECK_EQ(r.options.tool_choice, std::string("required"));
+    KV_CHECK(!r.options.parallel_tool_calls);
+    KV_CHECK_EQ(r.options.tools.size(), size_t(1));
+    KV_CHECK(r.options.key() != PromptOptions().key());
 }

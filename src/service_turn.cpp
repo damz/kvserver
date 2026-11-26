@@ -1,0 +1,679 @@
+// service_turn.cpp - a turn from the request to the committed reply, and the scheduler that advances
+// the turns in rounds on the engine thread.
+#include "service.h"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace kv {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double ms_between(const Clock::time_point & a, const Clock::time_point & b) {
+    const double ms = std::chrono::duration<double, std::milli>(b - a).count();
+    return std::round(ms * 10.0) / 10.0;
+}
+
+double seconds_between(const Clock::time_point & a, const Clock::time_point & b) { return std::chrono::duration<double>(b - a).count(); }
+
+// true when `longer` begins with exactly `prefix`
+bool starts_with(const std::vector<Token> & longer, const std::vector<Token> & prefix) {
+    return longer.size() >= prefix.size() && std::equal(prefix.begin(), prefix.end(), longer.begin());
+}
+
+ApiError cancelled_error() { return ApiError(499, "cancelled", "the request was cancelled before it produced a reply; the session is unchanged"); }
+
+// The key of the tools a session's tokens were rendered with. Tools are rendered into the prompt, so a
+// turn with other tools cannot continue from the session's state. No tools is the empty key.
+std::string tools_key(const PromptOptions & options) { return options.tools.empty() ? std::string() : options.key(); }
+
+}   // namespace
+
+bool cut_at_stop(std::string & text, const std::vector<std::string> & stop) {
+    size_t cut = std::string::npos;
+    for (const std::string & s : stop) {
+        if (!s.empty()) {
+            cut = std::min(cut, text.find(s));
+        }
+    }
+    if (cut == std::string::npos) {
+        return false;
+    }
+    text.resize(cut);
+    return true;
+}
+
+size_t safe_length(const std::string & text, const std::vector<std::string> & stop) {
+    size_t hold = 0;
+    for (const std::string & s : stop) {
+        for (size_t len = std::min(s.size() - (s.empty() ? 0 : 1), text.size()); len > hold; len--) {
+            if (text.compare(text.size() - len, len, s, 0, len) == 0) {
+                hold = len;
+                break;
+            }
+        }
+    }
+    return text.size() - hold;
+}
+
+// ---- Turn: the side of the thread that waits ----------------------------------------------------------
+
+void Turn::wait_started() {
+    std::unique_lock lk(mutex_);
+    cv_.wait(lk, [this] { return started_ || done_; });
+    if (!started_ && error_) {
+        std::rethrow_exception(error_);
+    }
+}
+
+bool Turn::wait_tokens(size_t have, std::chrono::milliseconds timeout, std::vector<Token> & out) {
+    std::unique_lock lk(mutex_);
+    cv_.wait_for(lk, timeout, [&] { return done_ || sampled_.size() > have; });
+    out.clear();
+    if (sampled_.size() > have) {
+        out.assign(sampled_.begin() + std::ptrdiff_t(have), sampled_.end());
+    }
+    return done_;
+}
+
+Json Turn::result() {
+    const std::scoped_lock lk(mutex_);
+    if (error_) {
+        std::rethrow_exception(error_);
+    }
+    return result_;
+}
+
+std::string Turn::tool_call_id(size_t index) {
+    const std::scoped_lock lk(mutex_);
+    while (call_ids_.size() <= index) {
+        call_ids_.push_back("call_" + random_id().substr(0, 24));
+    }
+    return call_ids_[index];
+}
+
+// ---- submission ------------------------------------------------------------------------------------
+
+TurnPtr Service::submit(TurnRequest request) {
+    if (stopping_.load()) {
+        throw ApiError(503, "shutting_down", "the server is stopping; retry later").retry_after(5);
+    }
+    if (queued_.load() >= cfg_.max_queue) {
+        thread_.run([this] { counters_.queue_rejections++; });
+        throw ApiError(429, "queue_full",
+                       "the server already has " + std::to_string(cfg_.max_queue) + " requests waiting; retry after the delay in Retry-After")
+            .retry_after(2);
+    }
+    auto w = std::make_shared<Work>();
+    w->turn = TurnPtr(new Turn(std::move(request)));
+    w->queued_at = Clock::now();
+    queued_++;
+    in_flight_++;
+    thread_.run([&] {
+        // by priority, then by arrival
+        auto at = waiting_.end();
+        for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
+            if ((*it)->turn->request().priority < w->turn->request().priority) {
+                at = it;
+                break;
+            }
+        }
+        waiting_.insert(at, w);
+    });
+    return w->turn;
+}
+
+Json Service::continuation(const std::string & id, const ContinuationRequest & request, const std::optional<std::vector<ETag>> & if_match) {
+    TurnRequest r;
+    r.session = id;
+    r.etag = request.etag;
+    r.if_match = if_match;
+    r.messages = request.messages;
+    r.gen = request.gen;
+    r.options = request.options;
+    const TurnPtr turn = submit(std::move(r));
+    std::vector<Token> ignored;
+    while (!turn->wait_tokens(SIZE_MAX, std::chrono::milliseconds(1000), ignored)) {
+    }
+    return turn->result();
+}
+
+// ---- starting a turn -------------------------------------------------------------------------------
+
+// Checks everything a turn needs and gives it its context. A turn changes neither the tier of its
+// session nor the capacity of its context: a session that is not in vram, or whose context is too
+// small, is refused, and the answer says which explicit call makes the turn possible.
+Service::StartOutcome Service::start(Work & w) {
+    const TurnRequest & r = w.turn->request();
+    const SessionPtr found = find(r.session);
+    if (!found) {
+        not_found(r.session);
+    }
+    if (found->busy) {
+        return StartOutcome::blocked;   // one turn at a time per session: it waits, and its precondition is checked then
+    }
+    Session & s = *found;
+    // Preconditions. Nothing has been changed before this point.
+    const bool in_body = r.etag.has_value();
+    const bool in_header = r.if_match.has_value();
+    if (!in_body && !in_header) {
+        precondition_required();
+    }
+    const bool body_ok = !in_body || *r.etag == s.data.etag;
+    const bool header_ok = !in_header || if_match_satisfied(*r.if_match, s.data.etag);
+    if (!body_ok || !header_ok) {
+        precondition_failed(in_body && in_header && !if_match_satisfied(*r.if_match, *r.etag));
+    }
+    const Tier tier = s.tier();
+    if (tier != Tier::vram) {
+        throw ApiError(409, "not_resident",
+                       std::string("the session's state is in tier \"") + name(tier) + "\", not in vram. A continuation never moves a state: " +
+                           "send PATCH {\"tier\": \"vram\"} first. Nothing was changed.",
+                       {Issue{"tier", name(tier), "the tier of the session"}});
+    }
+
+    std::vector<Message> all;
+    for (const Json & m : s.data.messages) {
+        all.push_back(message_view(m));
+    }
+    const size_t stored_count = all.size();
+    all.insert(all.end(), r.messages.begin(), r.messages.end());
+
+    // Rendering and capacity: pure functions of the engine and of the record.
+    // The stored token stream is the authority for everything up to the last reply: it is what the context
+    // holds (the model's sampled ids, which tokenizing the reply text again would not give). The template
+    // only supplies what comes after. Without stored tokens, when the reply is not found in the rendering,
+    // or when the tools of the request are not the ones the tokens were rendered with, the whole
+    // conversation is rendered and tokenized.
+    const std::vector<Token> & stored_tokens = s.data.tokens;
+    const bool same_tools = tools_key(r.options) == s.data.prompt_key;
+    if (!stored_tokens.empty() && same_tools && stored_count > 0 && all[stored_count - 1].role == Role::assistant) {
+        std::optional<Prompt> spliced = engine_.continue_prompt(all, stored_count - 1, stored_tokens, r.options);
+        w.prompt = spliced ? std::move(*spliced) : engine_.render_prompt(all, r.options);
+    } else {
+        w.prompt = engine_.render_prompt(all, r.options);
+    }
+    const size_t need = w.prompt.tokens.size() + size_t(r.gen.max_tokens) + engine_.closing_headroom();
+    if (need > s.data.context_tokens) {
+        throw ApiError(409, "context_full",
+                       "the request needs " + std::to_string(need) + " tokens of context (" + std::to_string(w.prompt.tokens.size()) +
+                           " of prompt, " + std::to_string(r.gen.max_tokens) + " of max_tokens, " + std::to_string(engine_.closing_headroom()) +
+                           " for the end-of-turn marker); the session's context has " + std::to_string(s.data.context_tokens) +
+                           ". A continuation never grows a context: send PATCH {\"context_tokens\": N} with N of at least " +
+                           std::to_string(need) + " (the maximum is " + std::to_string(cfg_.limits.max_context_tokens) +
+                           "), or lower max_tokens. Nothing was changed.",
+                       {Issue{"context_tokens", "needed_tokens", std::to_string(need)}});
+    }
+
+    // The context of a session that never held anything is created by its first turn.
+    const bool had_context = s.ctx != 0;
+    if (!had_context) {
+        const std::unique_lock lk(s.mutex);
+        s.ctx = create_context(s.data.context_tokens);   // 409 vram_full, nothing changed
+    }
+
+    // From here on the turn owns the session.
+    w.s = found;
+    w.started_at = Clock::now();
+    s.busy = true;
+    w.held_before = s.data.held;
+    try {
+        // A live context and a restored one do not compute exactly the same above the sliding window:
+        // the live one keeps masked cells of the window that a saved state does not contain, and the
+        // attention kernel sums a different number of rows. With --canonical-state on (the default) the
+        // state makes a round trip at the start of every turn, in its own context: every turn then
+        // continues from a restored state, so no reply depends on where its state was before. The tier
+        // does not change. When the state does not survive the round trip the context is rebuilt from
+        // the tokens and the turn fails.
+        w.source = StateSource::reused;
+        if (had_context && cfg_.canonical_state && cfg_.state_moves && w.held_before > 0) {
+            std::vector<uint8_t> state = engine_.save_state(s.ctx);
+            std::string why;
+            if (engine_.state_matches(state, w.held_before, why) && engine_.reload_state(s.ctx, state, why) &&
+                engine_.context_holds(s.ctx, w.held_before)) {
+                w.pre_state = std::move(state);
+                w.source = StateSource::moved;
+            } else {
+                log_line("session " + s.data.id + ": its state did not survive the round trip in its own context (" + why +
+                         "); the context is rebuilt from the tokens");
+                w.fed = true;
+                const std::vector<Token> covered(stored_tokens.begin(), stored_tokens.begin() + std::ptrdiff_t(w.held_before));
+                engine_.prefill(s.ctx, covered);
+                w.fed = false;
+                throw ApiError(500, "canonical_state_failed",
+                               "the state of the session did not survive its round trip (" + why +
+                                   "). The context was rebuilt from the tokens; the session is unchanged and still in vram. Retry.");
+            }
+        }
+        w.t_seat = ms_between(w.queued_at, Clock::now());
+        // What the cache does not cover yet: the pending token, the end-of-turn marker, the new messages.
+        // The rendered conversation must extend the stored tokens; otherwise everything is fed again.
+        w.cached = !stored_tokens.empty();
+        if (stored_tokens.empty()) {
+            w.next = 0;
+        } else if (same_tools && starts_with(w.prompt.tokens, stored_tokens) && w.held_before < w.prompt.tokens.size()) {
+            w.next = w.held_before;
+        } else {
+            w.prefix_mismatch = true;
+            log_line("session " + s.data.id + ": the rendered conversation does not extend the stored tokens" +
+                     (same_tools ? "" : " (the tools changed)") + "; everything is processed again");
+            w.cached = false;
+            w.source = StateSource::reprefilled;
+            w.fed = true;
+            engine_.clear(s.ctx);
+            w.next = 0;
+        }
+    } catch (...) {
+        abandon(w);
+        w.s = nullptr;
+        throw;
+    }
+
+    w.phase = Work::Phase::prefill;
+    {
+        const std::scoped_lock lk(w.turn->mutex_);
+        w.turn->start_.session = s.data.id;
+        w.turn->start_.state_source = name(w.source);
+        w.turn->start_.prompt_tokens = w.prompt.tokens.size();
+        w.turn->start_.cached_tokens = w.cached ? w.held_before : 0;
+        w.turn->start_.context_tokens = s.data.context_tokens;
+        w.turn->parser_ = w.prompt.parser;
+        w.turn->started_ = true;
+    }
+    w.turn->cv_.notify_all();
+    return StartOutcome::started;
+}
+
+// ---- the end of a turn -----------------------------------------------------------------------------
+
+// The turn ends without a reply. The record is untouched, and the context goes back to what the record
+// says: the state the turn serialized at its start is loaded again (--canonical-state on). Without
+// such a state a context that was fed cannot be taken back (a recurrent state has no rollback): it is
+// released, and the session falls to the tier of the copy it still has, or to none. That transition is
+// in the session's history.
+void Service::abandon(Work & w) {
+    if (!w.s) {
+        return;
+    }
+    Session & s = *w.s;
+    try {
+        if (w.sampler) {
+            engine_.free_sampler(w.sampler);
+            w.sampler = 0;
+        }
+        const std::unique_lock lk(s.mutex);
+        if (w.fed && s.ctx) {
+            bool restored = false;
+            if (s.data.held == 0) {
+                engine_.clear(s.ctx);
+                restored = true;
+            } else if (!w.pre_state.empty()) {
+                std::string why;
+                restored = engine_.reload_state(s.ctx, w.pre_state, why) && engine_.context_holds(s.ctx, s.data.held);
+            }
+            if (!restored) {
+                discard_context(s);
+                counters_.states_lost++;
+                record(s, "state_lost", Tier::vram,
+                       "a turn ended while its prompt was being processed and the context could not be taken back");
+                persist(s);
+            }
+        }
+    } catch (const std::exception & e) {
+        log_line("session " + s.data.id + ": could not restore its context after a failed turn: " + e.what());
+        try {
+            discard_context(s);
+            record(s, "state_lost", Tier::vram, e.what());
+            persist(s);
+        } catch (const std::exception &) {
+        }
+    }
+    s.busy = false;
+}
+
+void Service::fail(const WorkPtr & w, std::exception_ptr error) {
+    if (w->phase != Work::Phase::waiting) {
+        abandon(*w);
+    }
+    counters_.failed++;
+    {
+        const std::scoped_lock lk(w->turn->mutex_);
+        w->turn->error_ = std::move(error);
+        w->turn->done_ = true;
+        in_flight_--;
+    }
+    w->turn->cv_.notify_all();
+}
+
+// Commits the reply: the record first, then the session.
+void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
+    Work & w = *wp;
+    Session & s = *w.s;
+    const TurnRequest & r = w.turn->request();
+    const auto now = Clock::now();
+    std::string reason = reason_in;
+    try {
+        // The token stream of the session is the stream of its context plus the pending token: the
+        // prompt and everything the model sampled, up to the last one, which is not fed yet.
+        std::vector<Token> stream = w.prompt.tokens;
+        stream.insert(stream.end(), w.sampled.begin(), w.sampled.end());
+        const size_t held = engine_.held(s.ctx);
+        if (held > stream.size() || held + 1 < stream.size()) {
+            throw std::runtime_error("the engine holds " + std::to_string(held) + " tokens for a stream of " + std::to_string(stream.size()));
+        }
+
+        // The reply as it is stored and returned: the model's thinking and its tool calls are kept apart
+        // from the answer. The etag covers this message.
+        ParsedReply reply = w.prompt.parser ? w.prompt.parser->parse(w.sampled, reason != "stop" || w.stop_hit) : ParsedReply{};
+        if (w.stop_hit) {
+            cut_at_stop(reply.content, r.gen.stop);
+        }
+        // A call whose arguments are not a JSON object is kept as the model wrote it and reported: a
+        // client must never mistake it for a call it can execute.
+        Json malformed = Json::array();
+        for (size_t i = 0; i < reply.tool_calls.size(); i++) {
+            reply.tool_calls[i].id = w.turn->tool_call_id(i);
+            reply.tool_calls[i].type = "function";
+            if (!Json::parse(reply.tool_calls[i].function.arguments, nullptr, false).is_object()) {
+                malformed.push_back(i);
+            }
+        }
+        if (reason == "stop" && !reply.tool_calls.empty()) {
+            reason = "tool_calls";
+        }
+        Json reply_json{{"role", "assistant"}, {"content", reply.content}};
+        if (!reply.reasoning.empty()) {
+            reply_json["reasoning_content"] = reply.reasoning;
+        }
+        if (!reply.tool_calls.empty()) {
+            Json calls = Json::array();
+            for (const ToolCall & call : reply.tool_calls) {
+                calls.push_back(Json{{"id", call.id}, {"type", "function"},
+                                      {"function", Json{{"name", call.function.name}, {"arguments", call.function.arguments}}}});
+            }
+            reply_json["tool_calls"] = calls;
+        }
+
+        if (w.sampler) {
+            engine_.free_sampler(w.sampler);
+            w.sampler = 0;
+        }
+        const size_t prompt_tokens = w.prompt.tokens.size();
+        const size_t cached_tokens = w.cached ? w.held_before : 0;
+        std::string etag;
+        {
+            const std::unique_lock lk(s.mutex);
+            SessionData next_data = s.data;
+            EtagStream hash(next_data.hash_state);
+            for (const Message & m : r.messages) {
+                hash.append(m.raw);
+                next_data.messages.push_back(m.raw);
+            }
+            hash.append(reply_json);
+            next_data.messages.push_back(reply_json);
+            next_data.hash_state = hash.state();
+            next_data.etag = hash.etag();
+            next_data.tokens = std::move(stream);
+            next_data.held = held;
+            next_data.prompt_key = tools_key(r.options);
+            next_data.usage.prompt_tokens += int64_t(prompt_tokens);
+            next_data.usage.generation_tokens += int64_t(w.sampled.size());
+            next_data.usage.cached_tokens += int64_t(cached_tokens);
+            next_data.usage.requests += 1;
+            next_data.updated_at = now_rfc3339();
+            next_data.tier = Tier::vram;
+            next_data.state.reset();   // a copy on disk is from before this turn
+            store_.write_meta(next_data);
+            if (s.on_disk) {
+                store_.remove_state(s.data.id);
+                s.on_disk = false;
+            }
+            etag = next_data.etag;
+            s.data = std::move(next_data);
+            s.busy = false;
+        }
+
+        const double total_ms = ms_between(w.queued_at, now);
+        counters_.turns++;
+        counters_.cancelled += reason == "cancelled";
+        counters_.prompt_tokens += prompt_tokens;
+        counters_.cached_tokens += cached_tokens;
+        counters_.completion_tokens += w.sampled.size();
+        counters_.decode_s += seconds_between(w.decode_started, now);
+        if (w.source == StateSource::reused) counters_.reused++;
+        else if (w.source == StateSource::moved) counters_.moved++;
+        else counters_.reprefilled++;
+
+        const Json usage{{"prompt_tokens", prompt_tokens},
+                          {"generation_tokens", w.sampled.size()},
+                          {"total_tokens", prompt_tokens + w.sampled.size()},
+                          {"cached_tokens", cached_tokens}};
+        const Json diagnostics{{"state_source", name(w.source)},
+                               {"cached_tokens", cached_tokens},
+                               {"prefix_mismatch", w.prefix_mismatch},
+                               {"stop_reason", reason},
+                               {"malformed_tool_calls", malformed},
+                               {"unparsed", reply.unparsed},
+                               {"timings_ms", Json{{"queue", ms_between(w.queued_at, w.started_at)},
+                                                    {"seat", w.t_seat},
+                                                    {"prefill", w.t_prefill},
+                                                    {"generate", total_ms},
+                                                    {"total", total_ms}}}};
+        Json result{{"etag", etag},
+                     {"message", reply_json},
+                     {"usage", usage},
+                     {"tier", name(Tier::vram)},
+                     {"kv_tokens", held},
+                     {"context_tokens", s.data.context_tokens},
+                     {"diagnostics", diagnostics}};
+        log_line("turn id=" + r.request_id + " session=" + s.data.id + " state=" + name(w.source) + " prompt_tokens=" +
+                 std::to_string(prompt_tokens) + " cached_tokens=" + std::to_string(cached_tokens) + " completion_tokens=" +
+                 std::to_string(w.sampled.size()) + " finish=" + reason + " queue_ms=" + std::to_string(int64_t(ms_between(w.queued_at, w.started_at))) +
+                 " seat_ms=" + std::to_string(int64_t(w.t_seat)) + " prefill_ms=" + std::to_string(int64_t(w.t_prefill - w.t_seat)) +
+                 " decode_ms=" + std::to_string(int64_t(ms_between(w.decode_started, now))) + " active=" + std::to_string(active_.size()));
+        {
+            const std::scoped_lock lk(w.turn->mutex_);
+            w.turn->result_ = std::move(result);
+            w.turn->done_ = true;
+            in_flight_--;
+        }
+        w.turn->cv_.notify_all();
+    } catch (...) {
+        w.fed = true;
+        fail(wp, std::current_exception());
+    }
+}
+
+// ---- the scheduler ---------------------------------------------------------------------------------
+
+uint32_t Service::chunk() const { return cfg_.prefill_chunk > 0 ? cfg_.prefill_chunk : engine_.prefill_chunk(); }
+
+// The logits of the turn's context are fresh: take the next token.
+void Service::after_feed(Work & w, bool logits) {
+    Session & s = *w.s;
+    if (w.phase == Work::Phase::prefill) {
+        if (!logits) {
+            return;
+        }
+        w.phase = Work::Phase::decode;
+        w.decode_started = Clock::now();
+        w.t_prefill = ms_between(w.queued_at, w.decode_started);
+        w.sampler = engine_.create_sampler(w.prompt, w.turn->request().gen);
+    }
+    const GenParams & gen = w.turn->request().gen;
+    const Token token = engine_.sample(s.ctx, w.sampler);
+    w.has_pending = false;
+    if (engine_.is_end(token)) {
+        w.end = "stop";
+        return;
+    }
+    w.sampled.push_back(token);
+    {
+        const std::scoped_lock lk(w.turn->mutex_);
+        w.turn->sampled_.push_back(token);
+    }
+    w.turn->cv_.notify_all();
+    // A stop string ends the turn when it appears in the answer: not in the thinking, not in a tool call.
+    if (!gen.stop.empty() && w.prompt.parser) {
+        const ParsedReply so_far = w.prompt.parser->parse(w.sampled, true);
+        for (const std::string & stop : gen.stop) {
+            if (!stop.empty() && so_far.content.find(stop) != std::string::npos) {
+                w.stop_hit = true;
+            }
+        }
+    }
+    if (w.stop_hit || w.sampled.size() >= size_t(gen.max_tokens)) {
+        w.end = w.stop_hit ? "stop" : "length";   // the last sampled token is not fed: it stays pending
+        return;
+    }
+    w.pending = token;
+    w.has_pending = true;
+}
+
+bool Service::round() {
+    rounds_++;
+    const auto now = Clock::now();
+    const bool grace_over = stopping_.load() && now >= stop_at_;
+
+    // 1. Waiting turns, in order: each one starts when its session is free and a place is.
+    for (auto it = waiting_.begin(); it != waiting_.end();) {
+        const WorkPtr w = *it;
+        bool leaves = true;
+        try {
+            if (w->turn->cancelled() || grace_over) {
+                counters_.cancelled++;
+                throw cancelled_error();
+            }
+            if (seconds_between(w->queued_at, now) > cfg_.queue_timeout_s) {
+                counters_.queue_timeouts++;
+                throw ApiError(503, "overloaded", "the request waited " + std::to_string(int(cfg_.queue_timeout_s)) + " s for a place; retry later")
+                    .retry_after(5);
+            }
+            if (active_.size() >= cfg_.max_active || start(*w) == StartOutcome::blocked) {
+                leaves = false;
+            } else {
+                active_.push_back(w);
+            }
+        } catch (...) {
+            fail(w, std::current_exception());
+        }
+        if (leaves) {
+            it = waiting_.erase(it);
+            queued_--;
+        } else {
+            ++it;
+        }
+    }
+
+    // 2. Cancelled turns end: with what they have when they have sampled something, else without a reply.
+    for (const WorkPtr & w : std::vector<WorkPtr>(active_)) {
+        if (!w->turn->cancelled() && !grace_over) {
+            continue;
+        }
+        std::erase(active_, w);
+        if (w->phase == Work::Phase::decode && !w->sampled.empty()) {
+            finish(w, "cancelled");
+        } else {
+            counters_.cancelled++;
+            fail(w, std::make_exception_ptr(cancelled_error()));
+        }
+    }
+
+    // 3. One evaluation: a token of every turn that is generating, and a chunk of a prompt. With an
+    //    engine that evaluates one context at a time, one prompt per round takes its chunk, in rotation,
+    //    so a long prompt delays the others by one chunk per token and not by its whole length.
+    struct Item {
+        WorkPtr w;
+        Feed feed;
+    };
+    std::vector<Item> items;
+    std::vector<WorkPtr> prompts;
+    Priority top = Priority::low;
+    for (const WorkPtr & w : active_) {
+        top = std::max(top, w->turn->request().priority);
+    }
+    for (const WorkPtr & w : active_) {
+        // a turn of low priority takes every other round while a turn of higher priority is active
+        if (w->turn->request().priority == Priority::low && top > Priority::low && rounds_ % 2 == 0) {
+            continue;
+        }
+        if (w->phase == Work::Phase::prefill) {
+            prompts.push_back(w);
+        } else if (w->phase == Work::Phase::decode && w->has_pending) {
+            items.push_back(Item{w, Feed{w->s->ctx, &w->pending, 1, true}});
+        }
+    }
+    if (!prompts.empty()) {
+        const size_t first = engine_.batches() ? 0 : prefill_turn_++ % prompts.size();
+        const size_t count = engine_.batches() ? prompts.size() : 1;
+        for (size_t i = 0; i < count; i++) {
+            const WorkPtr & w = prompts[first + i];
+            const size_t n = std::min<size_t>(chunk(), w->prompt.tokens.size() - w->next);
+            items.push_back(Item{w, Feed{w->s->ctx, w->prompt.tokens.data() + w->next, n, w->next + n == w->prompt.tokens.size()}});
+        }
+    }
+
+    const auto evaluate = [&](std::span<const Item> group) {
+        std::vector<Feed> feeds;
+        size_t prompt_tokens = 0;
+        bool decoding = false;
+        for (const Item & item : group) {
+            feeds.push_back(item.feed);
+            item.w->fed = true;
+            if (item.w->phase == Work::Phase::prefill) {
+                prompt_tokens += item.feed.n;
+            } else {
+                decoding = true;
+            }
+        }
+        const auto t0 = Clock::now();
+        try {
+            engine_.decode(feeds);
+        } catch (...) {
+            for (const Item & item : group) {
+                std::erase(active_, item.w);
+                fail(item.w, std::current_exception());
+            }
+            return;
+        }
+        const double dt = seconds_between(t0, Clock::now());
+        counters_.evaluations++;
+        counters_.prefill_tokens += prompt_tokens;
+        if (decoding) {
+            counters_.decode_wall_s += dt;
+        } else {
+            counters_.prefill_s += dt;
+        }
+        for (const Item & item : group) {
+            Work & w = *item.w;
+            try {
+                if (w.phase == Work::Phase::prefill) {
+                    w.next += item.feed.n;
+                }
+                after_feed(w, item.feed.logits);
+                if (!w.end.empty()) {
+                    std::erase(active_, item.w);
+                    finish(item.w, w.end);
+                }
+            } catch (...) {
+                std::erase(active_, item.w);
+                fail(item.w, std::current_exception());
+            }
+        }
+    };
+    if (engine_.batches()) {
+        if (!items.empty()) {
+            evaluate(items);
+        }
+    } else {
+        for (const Item & item : items) {
+            evaluate(std::span<const Item>(&item, 1));
+        }
+    }
+    return !waiting_.empty() || !active_.empty();
+}
+
+}   // namespace kv

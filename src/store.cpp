@@ -55,7 +55,9 @@ Json SessionData::to_json() const {
                  {"usage", usage.to_json()},
                  {"tier", name(tier)},
                  {"state", state ? state->to_json() : Json(nullptr)},
-                 {"engine", engine}};
+                 {"engine", engine},
+                 {"prompt_key", prompt_key},
+                 {"history", history}};
 }
 
 Store::Store(fs::path root) : root_(std::move(root)) {}
@@ -203,6 +205,17 @@ std::optional<SessionData> Store::read_meta(const std::string & id, std::string 
             } else {
                 v.fail("hash_state", "format", "is not a serialized SHA-256 state");
                 ok = false;
+            }
+        }
+        // a record written before tools existed does not have it
+        if (const Json * f = field(j, "prompt_key"); ok && f) {
+            ok = v.get_string(*f, "prompt_key", d.prompt_key);
+        }
+        if (const Json * f = field(j, "history"); ok && f) {
+            ok = v.is_array(*f, "history");
+            for (size_t i = 0; ok && i < f->size(); i++) {
+                ok = v.is_object((*f)[i], "history[" + std::to_string(i) + "]");
+                d.history.push_back((*f)[i]);
             }
         }
     }

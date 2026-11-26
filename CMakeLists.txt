@@ -41,7 +41,7 @@ target_link_libraries(kvhttplib PUBLIC Threads::Threads)
 # Everything except the model backend.
 add_library(kvcore STATIC
   src/util.cpp src/etag.cpp src/types.cpp src/validate.cpp src/store.cpp src/headers.cpp
-  src/state_layout.cpp src/fake_engine.cpp src/service.cpp src/service_continuation.cpp src/http.cpp)
+  src/state_layout.cpp src/fake_engine.cpp src/service.cpp src/service_turn.cpp src/http.cpp)
 target_include_directories(kvcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(kvcore SYSTEM PUBLIC ${KV_LLAMA_TREE}/vendor)   # nlohmann/json
 target_include_directories(kvcore SYSTEM PRIVATE ${KV_LLAMA_TREE}/vendor/cpp-httplib)

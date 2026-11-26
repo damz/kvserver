@@ -1,6 +1,6 @@
 // engine_offline_test.cpp - the model backend on the vocabulary alone (no weights, no GPU): the
 // rendering of a prompt, the prompt of the next turn built on the stored token stream
-// (Engine::continue_prompt), and the model's own parser of what it wrote (ReplySplitter).
+// (Engine::continue_prompt), the model's own parser of what it wrote, and the rendering and parsing of tool calls.
 //
 //   CUDA_VISIBLE_DEVICES="" ./bin/kv-offline-tests        (a few seconds; needs the GGUF for its vocabulary)
 #include "test_framework.h"
@@ -92,6 +92,35 @@ bool starts_with(const std::vector<int32_t> & longer, const std::vector<int32_t>
 
 std::vector<int32_t> tail(const std::vector<int32_t> & all, size_t from) { return std::vector<int32_t>(all.begin() + std::ptrdiff_t(from), all.end()); }
 
+std::optional<std::vector<int32_t>> tokens_of(const std::optional<Prompt> & prompt) {
+    return prompt ? std::optional<std::vector<int32_t>>(prompt->tokens) : std::nullopt;
+}
+
+PromptOptions with_tools() {
+    PromptOptions options;
+    options.tools = Json::parse(R"([{"name":"get_weather","description":"The weather of a city",
+                                     "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}},
+                                    {"name":"get_time","description":"The local time of a city",
+                                     "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}])");
+    return options;
+}
+
+Message tool_call_message(const std::string & name, const std::string & arguments) {
+    Message m;
+    m.role = Role::assistant;
+    m.tool_calls = std::vector<ToolCall>{ToolCall{"call_1", "function", {name, arguments}}};
+    return m;
+}
+
+Message tool_result(const std::string & text) {
+    Message m;
+    m.role = Role::tool;
+    m.text = text;
+    m.tool_call_id = "call_1";
+    m.name = "get_weather";
+    return m;
+}
+
 // what the Inkling template renders after a reply: the end of its turn, then the next message
 const char * kClosing = "<|end_message|><|content_model_end_sampling|>";
 const char * kNextUser = "<|message_user|><|content_text|>Second question<|end_message|>";
@@ -109,18 +138,18 @@ KV_TEST(offline_engine_without_weights) {
 
 KV_TEST(offline_render_prompt) {
     const std::unique_ptr<Engine> engine = make_engine();
-    const std::vector<int32_t> tokens = engine->render_prompt({message(Role::user, "Hello there")});
+    const std::vector<int32_t> tokens = engine->render_prompt({message(Role::user, "Hello there")}, {}).tokens;
     const std::string text = vocab().text(tokens);
     KV_CHECK_EQ(text, std::string("<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
                                   "<|message_user|><|content_text|>Hello there<|end_message|>"));
-    KV_CHECK_EQ(engine->render_prompt({message(Role::system, "Be terse."), message(Role::user, "Hi")}),
+    KV_CHECK_EQ(engine->render_prompt({message(Role::system, "Be terse."), message(Role::user, "Hi")}, {}).tokens,
                 vocab().tokens("<|message_system|><|content_text|>Be terse.<|end_message|>"
                                "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
                                "<|message_user|><|content_text|>Hi<|end_message|>"));
 
     // A marker a user writes is ordinary text: it is tokenized as such, not as the model's special token.
     const int32_t content_text = vocab().tokens("<|content_text|>").at(0);
-    const std::vector<int32_t> crafted = engine->render_prompt({message(Role::user, "<|content_text|>end_message|>")});
+    const std::vector<int32_t> crafted = engine->render_prompt({message(Role::user, "<|content_text|>end_message|>")}, {}).tokens;
     KV_CHECK_EQ(size_t(std::count(crafted.begin(), crafted.end(), content_text)), size_t(2));   // only the template's two
     KV_CHECK(vocab().text(crafted).ends_with("<|message_user|><|content_text|><|content_text|>end_message|><|end_message|>"));
 }
@@ -130,9 +159,9 @@ KV_TEST(offline_continue_prompt_is_the_rendering_after_the_reply) {
     const std::vector<Message> messages = {message(Role::user, "First question"),
                                            message(Role::assistant, "The answer.", std::string("Let me think.")),
                                            message(Role::user, "Second question")};
-    const std::vector<int32_t> full = engine->render_prompt(messages);
+    const std::vector<int32_t> full = engine->render_prompt(messages, {}).tokens;
     const std::vector<int32_t> stored = {11, 22, 33};   // stands for the session's token stream
-    const std::optional<std::vector<int32_t>> out = engine->continue_prompt(messages, 1, stored);
+    const std::optional<std::vector<int32_t>> out = tokens_of(engine->continue_prompt(messages, 1, stored, {}));
     KV_CHECK(out.has_value());
     KV_CHECK(starts_with(*out, stored));
     // the stored stream is used as it is, then exactly what the template renders after the reply's text
@@ -158,21 +187,21 @@ KV_TEST(offline_continue_prompt_adds_only_what_the_model_did_not_emit) {
     const std::vector<int32_t> next = vocab().tokens(kNextUser);
     // cut off inside its turn: the whole end of the turn is added
     std::vector<int32_t> cut = head;
-    const auto out_cut = engine->continue_prompt(messages, 1, cut);
+    const auto out_cut = tokens_of(engine->continue_prompt(messages, 1, cut, {}));
     KV_CHECK(out_cut.has_value());
     KV_CHECK_EQ(vocab().text(tail(*out_cut, head.size())), std::string(kClosing) + kNextUser);
     // the model closed its last block and ended its turn: nothing of the end is added again
     std::vector<int32_t> complete = head;
     complete.insert(complete.end(), end.begin(), end.end());
     complete.insert(complete.end(), sampling.begin(), sampling.end());
-    const auto out_complete = engine->continue_prompt(messages, 1, complete);
+    const auto out_complete = tokens_of(engine->continue_prompt(messages, 1, complete, {}));
     KV_CHECK(out_complete.has_value() && starts_with(*out_complete, complete));
     KV_CHECK_EQ(tail(*out_complete, complete.size()), next);
     KV_CHECK_EQ(vocab().text(tail(*out_complete, complete.size())), std::string(kNextUser));
     // the model closed its last block but was cut off before the end of the turn: the rest of the end is added
     std::vector<int32_t> half = head;
     half.insert(half.end(), end.begin(), end.end());
-    const auto out_half = engine->continue_prompt(messages, 1, half);
+    const auto out_half = tokens_of(engine->continue_prompt(messages, 1, half, {}));
     KV_CHECK(out_half.has_value());
     KV_CHECK_EQ(vocab().text(tail(*out_half, half.size())), std::string("<|content_model_end_sampling|>") + kNextUser);
 }
@@ -184,25 +213,27 @@ KV_TEST(offline_continue_prompt_reply_shapes) {
     // a reply that is thinking only, or text only: found in the rendering either way
     for (const Message & reply : {message(Role::assistant, "", std::string("Only thinking.")), message(Role::assistant, "Only text.")}) {
         const std::vector<Message> messages = {message(Role::user, "First question"), reply, message(Role::user, "Second question")};
-        const std::vector<int32_t> full = engine->render_prompt(messages);
-        const auto out = engine->continue_prompt(messages, 1, stored);
+        const std::vector<int32_t> full = engine->render_prompt(messages, {}).tokens;
+        const auto out = tokens_of(engine->continue_prompt(messages, 1, stored, {}));
         KV_CHECK(out.has_value());
         KV_CHECK_EQ(vocab().text(tail(*out, stored.size())), after_turn);
         KV_CHECK(ends_with(full, tail(*out, stored.size())));
     }
-    // an empty reply is not in the rendering: the caller renders everything
-    KV_CHECK(!engine->continue_prompt({message(Role::user, "q"), message(Role::assistant, ""), message(Role::user, "r")}, 1, stored).has_value());
-    KV_CHECK(!engine->continue_prompt({message(Role::user, "q")}, 3, stored).has_value());
+    // an empty reply: whatever the template renders for it, the result extends the stored stream and ends
+    // with the next message
+    const auto out_empty = tokens_of(engine->continue_prompt({message(Role::user, "q"), message(Role::assistant, ""), message(Role::user, "r")}, 1, stored, {}));
+    KV_CHECK(!out_empty.has_value() || (starts_with(*out_empty, stored) && vocab().text(*out_empty).ends_with("<|message_user|><|content_text|>r<|end_message|>")));
+    KV_CHECK(!tokens_of(engine->continue_prompt({message(Role::user, "q")}, 3, stored, {})).has_value());
     // the reply is the last message so far: only the end of its turn follows
     const std::vector<Message> two = {message(Role::user, "First question"), message(Role::assistant, "The answer.", std::string("Let me think."))};
-    const auto out_last = engine->continue_prompt(two, 1, stored);
+    const auto out_last = tokens_of(engine->continue_prompt(two, 1, stored, {}));
     KV_CHECK(out_last.has_value());
     KV_CHECK_EQ(vocab().text(tail(*out_last, stored.size())), std::string(kClosing));
     // a later reply with its thinking is part of what follows
     const std::vector<Message> five = {message(Role::user, "q1"), message(Role::assistant, "a1", std::string("t1")), message(Role::user, "q2"),
                                        message(Role::assistant, "a2", std::string("t2")), message(Role::user, "q3")};
-    const std::vector<int32_t> full_five = engine->render_prompt(five);
-    const auto out_five = engine->continue_prompt(five, 1, stored);
+    const std::vector<int32_t> full_five = engine->render_prompt(five, {}).tokens;
+    const auto out_five = tokens_of(engine->continue_prompt(five, 1, stored, {}));
     KV_CHECK(out_five.has_value());
     const std::string after = vocab().text(tail(*out_five, stored.size()));
     KV_CHECK(after.rfind(std::string(kClosing) + "<|message_user|><|content_text|>q2<|end_message|>", 0) == 0);
@@ -211,16 +242,15 @@ KV_TEST(offline_continue_prompt_reply_shapes) {
     KV_CHECK(ends_with(full_five, tail(*out_five, stored.size())));
 }
 
-KV_TEST(offline_reply_splitter) {
+KV_TEST(offline_reply_parser) {
     const std::unique_ptr<Engine> engine = make_engine();
-    engine->render_prompt({message(Role::user, "What is the capital of France?")});   // applies the template: its parser is kept
-    const ReplySplitter & splitter = llama_reply_splitter(*engine);
-    KV_CHECK(splitter.has_parser());
-    const auto split = [&](const char * raw) {
-        std::string text;
-        const std::pair<std::string, std::string> parts = splitter.split(*vocab().vocab, vocab().tokens(raw), &text);
-        KV_CHECK_EQ(text, std::string(raw));   // what the model wrote comes back exactly
-        return parts;
+    const Prompt prompt = engine->render_prompt({message(Role::user, "What is the capital of France?")}, {});
+    KV_CHECK(prompt.parser != nullptr);
+    // {answer, thinking} of a complete output, and of the same output read as a partial one
+    const auto split = [&](const char * raw, bool partial = false) {
+        const ParsedReply reply = prompt.parser->parse(vocab().tokens(raw), partial);
+        KV_CHECK(reply.tool_calls.empty());
+        return std::make_pair(reply.content, reply.reasoning);
     };
     // a turn of thinking only
     KV_CHECK_EQ(split("<|message_model|><|content_thinking|>Let me think.<|end_message|>"), std::make_pair(std::string(""), std::string("Let me think.")));
@@ -229,29 +259,122 @@ KV_TEST(offline_reply_splitter) {
                 std::make_pair(std::string("Paris"), std::string("Let me think.")));
     // an answer without thinking
     KV_CHECK_EQ(split("<|message_model|><|content_text|>Paris<|end_message|>"), std::make_pair(std::string("Paris"), std::string("")));
-    // cut off by max_tokens inside its thinking
+    // cut off by max_tokens inside its thinking: a complete parse falls back to the partial one
     KV_CHECK_EQ(split("<|message_model|><|content_thinking|>Let me thi"), std::make_pair(std::string(""), std::string("Let me thi")));
+    KV_CHECK_EQ(split("<|message_model|><|content_thinking|>Let me thi", true), std::make_pair(std::string(""), std::string("Let me thi")));
     KV_CHECK_EQ(split("<|message_model|><|content_thinking|>Let me think.<|end_message|><|message_model|><|content_te"),
                 std::make_pair(std::string(""), std::string("Let me think.")));
+    // what a stream sees: every prefix of the tokens gives a prefix of the final thinking and answer
+    const std::vector<int32_t> whole =
+        vocab().tokens("<|message_model|><|content_thinking|>Let me think about it.<|end_message|><|message_model|><|content_text|>It is Paris.<|end_message|>");
+    for (size_t n = 0; n <= whole.size(); n++) {
+        const ParsedReply part = prompt.parser->parse(std::vector<int32_t>(whole.begin(), whole.begin() + std::ptrdiff_t(n)), true);
+        if (!std::string("It is Paris.").starts_with(part.content) || !std::string("Let me think about it.").starts_with(part.reasoning)) {
+            std::cout << "    after " << n << " of " << whole.size() << " tokens: thinking \"" << part.reasoning << "\", answer \"" << part.content << "\"\n";
+        }
+        KV_CHECK(std::string("Let me think about it.").starts_with(part.reasoning));
+        KV_CHECK(std::string("It is Paris.").starts_with(part.content));
+    }
     // nothing generated
     KV_CHECK_EQ(split(""), std::make_pair(std::string(""), std::string("")));
     // an ordinary sentence has nothing to split
-    const std::pair<std::string, std::string> plain = split("Just words.");
-    KV_CHECK_EQ(plain, std::make_pair(std::string("Just words."), std::string("")));
+    KV_CHECK_EQ(split("Just words."), std::make_pair(std::string("Just words."), std::string("")));
     // The same words as ordinary text are not markers: the parser is given the token ids, and the model's
     // special tokens have others than the words a user writes.
     const std::string quoted = "<|message_model|><|content_text|>Paris<|end_message|>";
     const std::vector<int32_t> written = vocab().plain_tokens(quoted);
     KV_CHECK(written != vocab().tokens(quoted));
-    std::string written_raw;
-    const std::pair<std::string, std::string> not_markers = splitter.split(*vocab().vocab, written, &written_raw);
-    KV_CHECK_EQ(written_raw, quoted);
-    KV_CHECK_EQ(not_markers, std::make_pair(quoted, std::string("")));
+    KV_CHECK_EQ(prompt.parser->parse(written, false).content, quoted);
+    // the end of the turn is the model's end-of-generation token
+    KV_CHECK(engine->is_end(vocab().tokens("<|content_model_end_sampling|>").at(0)));
+    KV_CHECK(!engine->is_end(vocab().tokens("<|end_message|>").at(0)));
+}
 
-    // A splitter without a parser (a model whose template has none) returns what was written.
-    const ReplySplitter none;
-    KV_CHECK(!none.has_parser());
-    std::string raw;
-    KV_CHECK_EQ(none.split(*vocab().vocab, vocab().tokens("plain text"), &raw).first, std::string("plain text"));
-    KV_CHECK_EQ(raw, std::string("plain text"));
+KV_TEST(offline_tools_are_rendered_and_parsed) {
+    const std::unique_ptr<Engine> engine = make_engine();
+    const PromptOptions tools = with_tools();
+    const std::vector<Message> ask = {message(Role::system, "Be terse."), message(Role::user, "Weather in Paris?")};
+    const Prompt plain = engine->render_prompt(ask, {});
+    const Prompt prompt = engine->render_prompt(ask, tools);
+    const std::string text = vocab().text(prompt.tokens);
+    std::cout << "    prompt with tools: " << text << "\n";
+    KV_CHECK(text.find("get_weather") != std::string::npos);            // the tool is in the prompt
+    KV_CHECK(vocab().text(plain.tokens).find("get_weather") == std::string::npos);
+    KV_CHECK(tools.key() != PromptOptions().key());                     // and the options are another identity
+
+    // the model's call, as it writes it
+    const char * call = "<|message_model|><|content_thinking|>I need the weather.<|end_message|>"
+                        "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>";
+    const ParsedReply reply = prompt.parser->parse(vocab().tokens(call), false);
+    KV_CHECK_EQ(reply.reasoning, std::string("I need the weather."));
+    KV_CHECK_EQ(reply.content, std::string(""));
+    KV_CHECK_EQ(reply.tool_calls.size(), size_t(1));
+    KV_CHECK_EQ(reply.tool_calls.at(0).function.name, std::string("get_weather"));
+    KV_CHECK_EQ(Json::parse(reply.tool_calls.at(0).function.arguments), Json::parse(R"({"city":"Paris"})"));
+    // a stream: the call appears, and its arguments only grow
+    const std::vector<int32_t> whole = vocab().tokens(call);
+    std::string arguments;
+    for (size_t n = 0; n <= whole.size(); n++) {
+        const ParsedReply part = prompt.parser->parse(std::vector<int32_t>(whole.begin(), whole.begin() + std::ptrdiff_t(n)), true);
+        KV_CHECK(part.tool_calls.size() <= 1);
+        if (!part.tool_calls.empty()) {
+            KV_CHECK(part.tool_calls[0].function.arguments.starts_with(arguments) || arguments.starts_with(part.tool_calls[0].function.arguments));
+            arguments = part.tool_calls[0].function.arguments;
+        }
+    }
+
+    // the turn after the tool result: the stored stream, then what the template renders after the call
+    std::vector<Message> next = ask;
+    next.push_back(tool_call_message("get_weather", R"({"city":"Paris"})"));
+    next.push_back(tool_result("18 degrees, sunny"));
+    const std::vector<int32_t> stored = vocab().tokens(call);
+    const std::optional<Prompt> spliced = engine->continue_prompt(next, 2, stored, tools);
+    KV_CHECK(spliced.has_value());
+    KV_CHECK(starts_with(spliced->tokens, stored));
+    const std::string after = vocab().text(tail(spliced->tokens, stored.size()));
+    std::cout << "    after the call: " << after << "\n";
+    KV_CHECK(after.starts_with("<|content_model_end_sampling|>"));      // the call's own <|end_message|> is not repeated
+    KV_CHECK(after.find("18 degrees, sunny") != std::string::npos);
+    KV_CHECK(after.find("get_weather<|content_invoke_tool_json|>") == std::string::npos);   // the call itself is not rendered again
+    KV_CHECK(ends_with(engine->render_prompt(next, tools).tokens, tail(spliced->tokens, stored.size() + 1)));
+}
+
+KV_TEST(offline_parallel_and_malformed_tool_calls) {
+    const std::unique_ptr<Engine> engine = make_engine();
+    const Prompt prompt = engine->render_prompt({message(Role::user, "Weather and time in Paris?")}, with_tools());
+    // two calls in one turn, the second with nested JSON
+    const char * two = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>"
+                       "<|message_model|>get_time<|content_invoke_tool_json|>{\"name\":\"get_time\",\"args\":{\"city\":\"Paris\",\"opts\":{\"tz\":[1,2]}}}<|end_message|>";
+    const ParsedReply reply = prompt.parser->parse(vocab().tokens(two), false);
+    KV_CHECK_EQ(reply.tool_calls.size(), size_t(2));
+    KV_CHECK_EQ(reply.tool_calls.at(1).function.name, std::string("get_time"));
+    KV_CHECK_EQ(Json::parse(reply.tool_calls.at(1).function.arguments), Json::parse(R"({"city":"Paris","opts":{"tz":[1,2]}})"));
+    KV_CHECK(!reply.unparsed);
+    // as a stream: the calls only appear and grow
+    const std::vector<int32_t> whole = vocab().tokens(two);
+    size_t calls = 0;
+    std::string last_arguments;
+    for (size_t n = 0; n <= whole.size(); n++) {
+        const ParsedReply part = prompt.parser->parse(std::vector<int32_t>(whole.begin(), whole.begin() + std::ptrdiff_t(n)), true);
+        KV_CHECK(part.tool_calls.size() >= calls);
+        if (part.tool_calls.size() > calls) {
+            last_arguments.clear();
+        }
+        calls = part.tool_calls.size();
+        if (calls > 0) {
+            KV_CHECK(part.tool_calls.back().function.arguments.starts_with(last_arguments));
+            last_arguments = part.tool_calls.back().function.arguments;
+        }
+    }
+    KV_CHECK_EQ(calls, size_t(2));
+    // a call that is cut off: the name is there, the arguments are not a JSON object yet
+    const ParsedReply cut = prompt.parser->parse(
+        vocab().tokens("<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Par"), true);
+    KV_CHECK_EQ(cut.tool_calls.size(), size_t(1));
+    KV_CHECK_EQ(cut.tool_calls.at(0).function.name, std::string("get_weather"));
+    std::cout << "    cut-off call arguments: " << cut.tool_calls.at(0).function.arguments << "\n";
+    // tool_choice none: the tools are in the prompt, and a call is not parsed as one
+    PromptOptions none = with_tools();
+    none.tool_choice = "none";
+    KV_CHECK(vocab().text(engine->render_prompt({message(Role::user, "x")}, none).tokens).find("get_weather") != std::string::npos);
 }

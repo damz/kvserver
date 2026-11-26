@@ -1,7 +1,7 @@
 // main.cpp - command line, wiring, signals.
 //
 //   kv-server [--engine fake|llama] [--model FILE] [--data DIR] [--host H] [--port N]
-//             [--state-moves on|off] [--evict lru|never] [--canonical-state on|off] [--max-context-tokens N] [--threads N]
+//             [--state-moves on|off] [--canonical-state on|off] [--max-context-tokens N] [--threads N]
 //             [--fake-vram-mb N] [--fake-corrupt-states on|off]
 //
 // Shutdown on SIGINT / SIGTERM: stop accepting requests, let the requests in flight finish, park
@@ -12,6 +12,7 @@
 #include <csignal>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <thread>
 
 #include "engine.h"
@@ -36,7 +37,6 @@ struct Options {
     std::string host = "127.0.0.1";
     int port = 8080;
     bool state_moves = true;
-    EvictPolicy evict = EvictPolicy::lru;
     bool canonical_state = true;
     uint32_t max_context_tokens = 65536;
     int threads = 16;
@@ -47,6 +47,18 @@ struct Options {
     int fake_vram_mib = 4096;
     bool fake_corrupt_states = false;
     bool fake_channels = false;
+    int fake_step_us = 0;
+    int max_active = 4;
+    int max_queue = 64;
+    int queue_timeout_s = 120;
+    int prefill_chunk = 0;
+    int64_t memory_budget_mib = 0;
+    int64_t disk_budget_mib = 0;
+    int shutdown_grace_s = 10;
+    bool batching = false;
+    int slots = 4;
+    uint32_t slot_context_tokens = 16384;
+    std::optional<bool> canonical_given;
 };
 
 void usage(std::ostream & out) {
@@ -57,7 +69,6 @@ void usage(std::ostream & out) {
            "  --data DIR                 sessions live in DIR/sessions/<id>/ (default /mnt/nvme/optimize/kv-server-data)\n"
            "  --host H  --port N         listen address (default 127.0.0.1:8080)\n"
            "  --state-moves on|off       off: never trust a moved state, always prefill again (default on)\n"
-           "  --evict lru|never          never: fail with 409 vram_full instead of demoting sessions (default lru)\n"
            "  --canonical-state on|off    on (default): every turn continues from a restored state, so the reply\n"
            "                             does not depend on where the state was parked; one state copy per turn.\n"
            "                             off: a live session keeps its context; above 1024 tokens a session that\n"
@@ -66,6 +77,19 @@ void usage(std::ostream & out) {
            "  --threads N                CPU threads of the model, 1..16 (default 16)\n"
            "  --ubatch N                 micro-batch of the model, 8..2048 (default 64): small = far less VRAM per\n"
            "                             context and more sessions, large = faster prompt processing\n"
+           "  --max-active N             turns that are evaluated at once, 1..64 (default 4); the others wait\n"
+           "  --max-queue N              turns that may wait (default 64); beyond: 429 queue_full\n"
+           "  --queue-timeout S          a turn that waited this long fails with 503 overloaded (default 120)\n"
+           "  --prefill-chunk N          prompt tokens per evaluation while other turns wait (default 0: the micro-batch)\n"
+           "  --memory-budget-mb N       serialized states in RAM (default 0: no limit); beyond: PATCH memory answers 409 memory_full\n"
+           "  --disk-budget-mb N         state files (default 0: no limit); beyond: PATCH disk answers 409 disk_full\n"
+           "  --shutdown-grace S         turns in flight get this long after SIGINT / SIGTERM (default 10)\n"
+           "  --batching on|off          on: one context with one sequence per live session, all active turns in one\n"
+           "                             evaluation (higher total throughput; a reply then depends on what shares the\n"
+           "                             batch). off (default): one context per session, evaluated in turn\n"
+           "  --slots N                  with --batching on: sessions that are live at once (default 4)\n"
+           "  --slot-context-tokens N    with --batching on: the largest context_tokens of a session (default 16384)\n"
+           "  --fake-step-us N           fake engine: every evaluation takes this long (test hook)\n"
            "  --debug-feed on|off        test hook: one log line per evaluation (tokens, positions, state size)\n"
            "  --debug-verify-state on|off test hook: every loaded state is read back and compared with what was set\n"
            "  --fake-vram-mb N           emulated VRAM of the fake engine (default 4096)\n"
@@ -126,13 +150,31 @@ Options parse_options(int argc, char ** argv) {
             o.port = int(parse_int(value(), arg, 1, 65535));
         } else if (arg == "--state-moves") {
             o.state_moves = parse_switch(value(), arg);
-        } else if (arg == "--evict") {
-            const std::string v = value();
-            if (v == "lru") o.evict = EvictPolicy::lru;
-            else if (v == "never") o.evict = EvictPolicy::never;
-            else throw std::runtime_error(arg + ": expected lru or never, got \"" + v + "\"");
         } else if (arg == "--canonical-state") {
             o.canonical_state = parse_switch(value(), arg);
+            o.canonical_given = o.canonical_state;
+        } else if (arg == "--max-active") {
+            o.max_active = int(parse_int(value(), arg, 1, 64));
+        } else if (arg == "--max-queue") {
+            o.max_queue = int(parse_int(value(), arg, 0, 100000));
+        } else if (arg == "--queue-timeout") {
+            o.queue_timeout_s = int(parse_int(value(), arg, 1, 86400));
+        } else if (arg == "--prefill-chunk") {
+            o.prefill_chunk = int(parse_int(value(), arg, 0, 8192));
+        } else if (arg == "--memory-budget-mb") {
+            o.memory_budget_mib = parse_int(value(), arg, 0, int64_t(1) << 30);
+        } else if (arg == "--disk-budget-mb") {
+            o.disk_budget_mib = parse_int(value(), arg, 0, int64_t(1) << 30);
+        } else if (arg == "--shutdown-grace") {
+            o.shutdown_grace_s = int(parse_int(value(), arg, 0, 3600));
+        } else if (arg == "--batching") {
+            o.batching = parse_switch(value(), arg);
+        } else if (arg == "--slots") {
+            o.slots = int(parse_int(value(), arg, 1, 64));
+        } else if (arg == "--slot-context-tokens") {
+            o.slot_context_tokens = uint32_t(parse_int(value(), arg, 1024, 1 << 24));
+        } else if (arg == "--fake-step-us") {
+            o.fake_step_us = int(parse_int(value(), arg, 0, 10000000));
         } else if (arg == "--max-context-tokens") {
             o.max_context_tokens = uint32_t(parse_int(value(), arg, 1024, 1 << 24));
         } else if (arg == "--threads") {
@@ -167,6 +209,7 @@ std::unique_ptr<Engine> make_engine(const Options & o) {
         cfg.debug_feed = o.debug_feed;
         cfg.verify_state = o.verify_state;
         cfg.channels = o.fake_channels;
+        cfg.step_us = uint32_t(o.fake_step_us);
         return std::make_unique<FakeEngine>(cfg);
     }
     if (o.engine != "llama") {
@@ -183,6 +226,9 @@ std::unique_ptr<Engine> make_engine(const Options & o) {
     cfg.debug_logits_dir = o.debug_logits;
     cfg.debug_feed = o.debug_feed;
     cfg.verify_state = o.verify_state;
+    cfg.batching = o.batching;
+    cfg.slots = uint32_t(o.slots);
+    cfg.slot_context_tokens = o.slot_context_tokens;
     return make_llama_engine(cfg);
 }
 
@@ -195,9 +241,17 @@ int run(const Options & o) {
     Store store(o.data / "sessions");
     ServiceConfig cfg;
     cfg.state_moves = o.state_moves;
-    cfg.evict = o.evict;
-    cfg.canonical_state = o.canonical_state;
+    // In one batch a reply depends on what shares the batch, whatever the state came from: the round
+    // trip of the state per turn buys nothing there, unless it is asked for.
+    cfg.canonical_state = o.batching ? o.canonical_given.value_or(false) : o.canonical_state;
     cfg.limits.max_context_tokens = std::min(o.max_context_tokens, engine->max_context_tokens());
+    cfg.max_active = size_t(o.max_active);
+    cfg.max_queue = size_t(o.max_queue);
+    cfg.queue_timeout_s = double(o.queue_timeout_s);
+    cfg.prefill_chunk = uint32_t(o.prefill_chunk);
+    cfg.memory_budget = uint64_t(o.memory_budget_mib) << 20;
+    cfg.disk_budget = uint64_t(o.disk_budget_mib) << 20;
+    cfg.shutdown_grace_s = double(o.shutdown_grace_s);
     Service service(*engine, store, cfg);
     service.open();
 
@@ -215,7 +269,16 @@ int run(const Options & o) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         if (g_signal != 0) {
-            log_line("received signal " + std::to_string(g_signal) + ": stopping (requests in flight finish first)");
+            log_line("received signal " + std::to_string(g_signal) + ": stopping (new turns are refused, turns in flight get " +
+                     std::to_string(o.shutdown_grace_s) + " s)");
+            service.begin_shutdown();
+            // The HTTP library ends every stream when it stops: the turns in flight end first. After the
+            // grace period the service cuts them, and they end with what they have.
+            const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(o.shutdown_grace_s + 30);
+            while (service.turns_in_flight() > 0 && std::chrono::steady_clock::now() < give_up) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));   // the last events of the streams leave
             http.stop();
         }
     });
@@ -223,7 +286,7 @@ int run(const Options & o) {
     std::signal(SIGTERM, on_signal);
 
     log_line("engine " + engine->tag() + ", " + std::to_string(service.session_count()) + " session(s) loaded, state moves " +
-             (cfg.state_moves ? "on" : "off") + ", eviction " + (cfg.evict == EvictPolicy::lru ? "lru" : "never") +
+             (cfg.state_moves ? "on" : "off") + ", canonical state " + (cfg.canonical_state ? "on" : "off") + ", max active " + std::to_string(cfg.max_active) +
              ", max context " + std::to_string(cfg.limits.max_context_tokens) + " tokens");
     const bool served = http.run();
     serving_done = true;

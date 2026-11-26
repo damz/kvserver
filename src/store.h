@@ -42,6 +42,8 @@ struct SessionData {
     Tier tier = Tier::none;   // informative on disk: the live tier is derived again at startup
     std::optional<StateRef> state;   // set while a serialized state of the current tokens exists
     std::string engine;       // Engine::tag() that produced tokens and states
+    std::string prompt_key;   // PromptOptions::key() of the turn that rendered the tokens; empty: no tools
+    std::vector<Json> history;   // the last transitions of the session's state: {at, event, from, to, kv_tokens, context_tokens, detail}
 
     Json to_json() const;
 };
