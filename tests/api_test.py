@@ -397,6 +397,26 @@ def scenario_basic(c):
     check_eq(sorted(s.keys()), ["busy", "checkpoints", "context_tokens", "created_at", "etag", "history", "id", "kv_tokens", "last_stop_reason", "messages",
                                 "n_messages", "n_tokens", "state", "tier", "updated_at", "usage"], "session resource members")
     check_eq([(e["event"], e["from"], e["to"]) for e in s["history"]], [("created", "none", "vram")], "the history begins with the creation")
+    # the shape of the list, and of the times
+    listing = c.call("GET", "/sessions")
+    check_eq((listing.status, list(listing.json.keys())), (200, ["sessions"]), "GET /sessions is an object with one member, sessions")
+    mine = [x for x in listing.json["sessions"] if x["id"] == sid]
+    check_eq(len(mine), 1, "the new session is listed once")
+    check_eq(sorted(mine[0].keys()), ["busy", "context_tokens", "etag", "id", "kv_tokens", "n_messages", "n_tokens", "tier", "updated_at"],
+             "members of a session in the list")
+    check_eq({k: mine[0][k] for k in mine[0]}, {k: s[k] for k in mine[0]}, "they have the values of the session itself")
+    stamp = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+    check(stamp.match(s["updated_at"]) and stamp.match(s["created_at"]) and stamp.match(s["history"][0]["at"]),
+          "times are RFC 3339 in UTC with milliseconds: %s" % s["updated_at"])
+    check_eq(s["updated_at"], s["created_at"], "a new session was updated when it was created")
+    time.sleep(0.01)
+    c.cont(sid, [user("the clock")], EMPTY_ETAG, 4)
+    later = c.get(sid).json
+    check(later["updated_at"] > s["updated_at"] and later["created_at"] == s["created_at"], "a turn moves updated_at, not created_at")
+    check_eq(c.call("DELETE", "/sessions/" + sid).status, 204, "(the session of this check is deleted)")
+    r = c.put_session()
+    s = r.json
+    sid = s["id"]
     check_eq(c.call("PUT", "/sessions").status, 201, "PUT without a body")
     small = c.put_session(1024)
     check_eq(small.json["context_tokens"], 1024, "PUT with context_tokens")

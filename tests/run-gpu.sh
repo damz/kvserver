@@ -93,7 +93,10 @@ case "$STAGE" in
     KV_AB_CHARS=6000 KV_AB_TAG=canon-default KV_SERVER_FLAGS="$H" run kv-ab-canon-default python3 tests/gpu_test.py ab
     run kv-main python3 tests/gpu_test.py main
     ;;
-  agent) run kv-agent python3 tests/gpu_agent_test.py agent ;;
+  agent)
+    # the stage compares the replies of two sessions: exact only without the fused visit
+    KV_SERVER_FLAGS="${KV_SERVER_FLAGS:---fused-visit off}" run kv-agent python3 tests/gpu_agent_test.py agent
+    ;;
   v2a)
     # one lock for the three runs at 4,000 tokens (about 7 minutes)
     KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-serial   KV_SERVER_FLAGS="" run kv-bench-4k-serial python3 tests/gpu_agent_test.py bench
@@ -162,6 +165,20 @@ case "$STAGE" in
     KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=16384 KV_BENCH_TAG=4k-exact KV_SERVER_FLAGS="--fused-visit off" run kv-bench-4k-exact python3 tests/gpu_agent_test.py bench
     KV_BENCH_DEPTH=4096 KV_BENCH_CONTEXT=12288 KV_BENCH_TAG=4k-serial-ub256 KV_SERVER_FLAGS="--ubatch 256" run kv-bench-4k-serial-ub256 python3 tests/gpu_agent_test.py bench
     ;;
+  edit)
+    # thinking controls, PUT messages, fork: exact comparisons need the kernels without the fused visit
+    KV_BENCH_TAG=exact KV_SERVER_FLAGS="--fused-visit off" run kv-edit python3 tests/gpu_agent_test.py edit
+    ;;
+  editcost)
+    # what PUT messages and fork cost at three depths, with checkpoints and without
+    KV_BENCH_DEPTH=4096  KV_BENCH_CONTEXT=8192  KV_BENCH_TAG=4k  KV_SERVER_FLAGS="" run kv-editcost-4k python3 tests/gpu_agent_test.py editcost
+    KV_BENCH_DEPTH=4096  KV_BENCH_CONTEXT=8192  KV_BENCH_TAG=4k-nocheckpoints  KV_SERVER_FLAGS="--checkpoints 0" run kv-editcost-4k-nocp python3 tests/gpu_agent_test.py editcost
+    KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=24576 KV_BENCH_TAG=18k KV_SERVER_FLAGS="" run kv-editcost-18k python3 tests/gpu_agent_test.py editcost
+    KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=24576 KV_BENCH_TAG=18k-nocheckpoints KV_SERVER_FLAGS="--checkpoints 0" run kv-editcost-18k-nocp python3 tests/gpu_agent_test.py editcost
+    ;;
+  editcost60)
+    KV_BENCH_DEPTH=52000 KV_BENCH_CONTEXT=65536 KV_BENCH_TAG=60k KV_SERVER_FLAGS="" run kv-editcost-60k python3 tests/gpu_agent_test.py editcost
+    ;;
   v2b)
     # one lock for the two runs at 16,000 tokens and the main stage with the default settings (about 12 minutes)
     KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=32768 KV_BENCH_TAG=16k-serial   KV_SERVER_FLAGS="" run kv-bench-16k-serial python3 tests/gpu_agent_test.py bench
@@ -180,5 +197,5 @@ case "$STAGE" in
     run kv-main  python3 tests/gpu_test.py main
     run kv-sweep python3 tests/gpu_test.py sweep
     ;;
-  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|v2h|v2i|v2j|all]" >&2; exit 2 ;;
+  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|v2h|v2i|v2j|edit|editcost|editcost60|all]" >&2; exit 2 ;;
 esac

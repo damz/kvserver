@@ -41,6 +41,21 @@ curl -sN -X POST localhost:8080/sessions/6148f314.../continuation -H 'Content-Ty
 curl -s -X PATCH localhost:8080/sessions/6148f314... -H 'Content-Type: application/json' -d '{"tier": "disk"}'
 ```
 
+A server for the end-to-end tests of a client, under the GPU lock of this host:
+
+```sh
+tools/kv-server/run-e2e-server.sh 18700     # prints the pid when the server answers on 127.0.0.1:18700
+ssh -N -L 18700:127.0.0.1:18700 damz@10.66.0.10   # from the machine of the client
+tools/kv-server/stop-e2e-server.sh 18700    # as soon as the tests are done
+```
+
+It runs through `bench/gpu-run.sh` and **holds the GPU lock until it stops**: no other GPU job of the
+host runs meanwhile. It stops by itself after `KV_E2E_MAX_SECONDS` (7200). Settings: the model
+`/mnt/nvme/optimize/models/variants/Inkling-2-Mini-a1-q8.gguf` (`KV_E2E_MODEL`), `--fused-visit off`
+and `--canonical-state on` (the same conversation gives the same reply in any session, after `PUT
+messages` and in a fork), data and logs under `/mnt/nvme/optimize/kv-server-data/e2e/<port>/`.
+`KV_E2E_FLAGS` adds flags.
+
 ### Flags
 
 | flag | default | meaning |
@@ -52,11 +67,15 @@ curl -s -X PATCH localhost:8080/sessions/6148f314... -H 'Content-Type: applicati
 | `--max-active N` | `4` | turns that are evaluated at once; the others wait |
 | `--max-queue N` | `64` | turns that may wait; beyond: 429 `queue_full` |
 | `--max-body-mb N` | `64` | the largest request body; beyond: 413 `payload_too_large` |
+| `--checkpoints N` | `3` | checkpoints a session keeps in host RAM (see "Checkpoints"); `0`: none |
+| `--checkpoint-budget-mb N` | `16384` | host RAM for the checkpoints of all sessions; the oldest are dropped first |
+| `--checkpoint-interval N` | `0` | also take a checkpoint every N tokens while a prompt is processed |
+| `--pid-file PATH` | | the process id, written when the server is ready to listen |
 | `--queue-timeout S` | `120` | a turn that waited this long fails with 503 `overloaded` |
 | `--prefill-chunk N` | `0` (the micro-batch) | prompt tokens per evaluation while other turns wait |
 | `--batching on\|off` | `off` | `on`: one context with one sequence per live session, all active turns in one evaluation (see "Several turns at once") |
 | `--slots N`, `--slot-context-tokens N` | `4`, `16384` | with `--batching on`: sessions in vram at once, and the largest `context_tokens` |
-| `--kv-unified on\|off` | `off` | with `--batching on`: one pool of KV cells for all sessions, not one stream each. The mode that gains throughput with the number of sessions |
+| `--kv-unified on\|off` | `off` | with `--batching on`: one pool of KV cells for all sessions, not one stream each. Slower than a stream each (78 against 81 tok/s for four sessions), and it works for sessions whose sequences are not neighbours |
 | `--fused-visit on\|off` | `on` | `off`: the fused layer visit of the kernels is not used (sets `GGML_CUDA_FUSION_DISABLE=visit`). Decoding is 13 to 16 % slower, and replies are bit-identical across runs and state moves (see "Exact replies") |
 | `--vram-reserve-mb N` | `512` | VRAM that stays free on every GPU when a context is created; a context that would leave less is refused with 409 `vram_full`. An evaluation allocates work buffers, and the library aborts the process when that fails |
 | `--canonical-state on\|off` | `on` (`off` with `--batching on`) | every turn continues from a restored state, so the reply does not depend on where the state was parked (one save and load of the state per turn) |
@@ -117,6 +136,8 @@ JSON in and out. Every error is `{"error": {"code": "...", "message": "...", "de
 | `DELETE /sessions/{id}` | **204**; cancels a generation in progress, frees VRAM and RAM, removes the directory | 400, 404 |
 | `PATCH /sessions/{id}` body `{"tier": "vram"\|"memory"\|"disk"}` and/or `{"context_tokens": N}` | **200** session | 400, 404, 409, 422 |
 | `POST /sessions/{id}/continuation` | **200** reply, or a stream of events | 400, 404, 409, 412, 413, 415, 422, 428, 429, 503 |
+| `PUT /sessions/{id}/messages` body `{"etag", "messages": [...]}` | **200** session: the conversation is replaced, the KV state of the common prefix is kept, nothing is generated | 400, 404, 409, 412, 413, 415, 422, 428 |
+| `POST /sessions/{id}/fork` body `{"etag", "context_tokens"?}` | **201** a new session with a copy of the messages and of the KV state, `Location`, `ETag` | 400, 404, 409, 412, 422, 428 |
 | `DELETE /sessions/{id}/continuation` | **200** session: cancels the turns of the session and returns it with its etag | 400, 404, 409 `not_generating` |
 | `GET /stats`, `GET /health` | **200** | |
 
@@ -132,9 +153,15 @@ A body over 64 MiB (`--max-body-mb`) is 413: a replay of a long history fits. Ev
  "updated_at": "2026-11-26T16:01:19.154Z", "created_at": "2026-11-26T16:01:19.154Z",
  "messages": [],
  "usage": {"prompt_tokens": 0, "generation_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "requests": 0},
- "state": null,
+ "state": null, "last_stop_reason": null, "checkpoints": [],
  "history": [{"at": "2026-11-26T16:01:19.154Z", "event": "created", "from": "none", "to": "vram", "kv_tokens": 0, "context_tokens": 8192}]}
 ```
+
+Times are RFC 3339 in UTC with milliseconds, always in this form: `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+`updated_at` moves when the record changes: a committed turn, `PUT messages`. A tier move or a resize
+does not move it (the history has their times). `last_stop_reason` is how the last reply ended
+(`stop`, `length`, `tool_calls`, `cancelled`), `null` without one. `GET /sessions` is
+`{"sessions": [...]}`, in the order of the ids, with nothing else in the object.
 
 A summary (`GET /sessions`) has `id`, `etag`, `tier`, `busy`, `n_messages`, `n_tokens`, `kv_tokens`,
 `context_tokens`, `updated_at`. `n_tokens` is the length of the session's token stream: the prompts and
@@ -187,7 +214,7 @@ The server moves a state on its own in three cases. Each is a history entry:
 | `state_lost` | `PATCH memory` found a state file that does not match its record (409 `state_lost`); or a turn was cancelled while its prompt was processed on a server with `--canonical-state off` | to `none` (or to the tier of a copy that is left) |
 
 History entry: `{"at", "event", "from", "to", "kv_tokens", "context_tokens", "detail"}` with `event` one of
-`created`, `moved`, `resized`, `shutdown`, `startup`, `engine_changed`, `state_lost`. The same lines are in
+`created`, `forked`, `moved`, `resized`, `rewritten`, `shutdown`, `startup`, `engine_changed`, `state_lost`. The same lines are in
 the server log (`session <id> event=moved from=vram to=memory ...`).
 
 ## A continuation
@@ -198,10 +225,13 @@ the server log (`session <id> event=moved from=vram to=memory ...`).
  "temperature": 0, "top_p": 1, "top_k": 40, "min_p": 0, "seed": 0,
  "frequency_penalty": 0, "presence_penalty": 0, "stop": ["\n\n"],
  "tools": [{"name": "get_weather", "description": "...", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}],
- "tool_choice": "auto", "parallel_tool_calls": true}
+ "tool_choice": "auto", "parallel_tool_calls": true,
+ "thinking": {"effort": "high", "budget_tokens": 256}}
 ```
 
-Only `messages` is required: a non-empty array of chat messages, text only (`content` is a string, an
+Only `messages` is required: an array of chat messages (empty only when the session's conversation
+ends with a message that is not a reply, see "Changing a conversation"; else 409 `nothing_to_answer`),
+text only (`content` is a string, an
 array of `{"type": "text", "text": ...}` parts, or `null` for an assistant message; `tool_calls` on
 assistant messages, `tool_call_id` on tool messages, `name` anywhere). Unknown members of a message
 are allowed, stored, echoed and **hashed**. Everything else in a message is a 422, and so are unknown
@@ -306,17 +336,57 @@ that template and those tools, in streaming as well.
   one per call. That turn processes only the results: everything before is in the KV state.
 * The etag covers calls and results like any other member of a message, so a history with tool calls
   round-trips: the same messages give the same etags in any session.
-* **The tools are part of the prompt.** The session records a hash of the list its tokens were rendered
-  with (`prompt_key` in `meta.json`). A turn with another list renders the whole conversation and
-  processes it again: `prefix_mismatch: true`, `cached_tokens: 0`. Keep the list constant.
-* `tool_choice`: `auto` (the model decides), `none` (the tools stay in the prompt, the reply is not
-  parsed or constrained for calls), `required` (the sampler is constrained to a call).
-  `parallel_tool_calls: false`: at most one call per reply. With tools the sampler runs under the
-  grammar the template's parser generates.
+* **The tools are part of the prompt, and they are its first part.** The template writes them as
+  `<|message_system|>tool_declare<|content_xml|>[...]<|end_message|>` before every message: per tool
+  `{"description", "name", "parameters", "type"}` with the keys of every object sorted, the tools in
+  the order of the request. The rule for what counts as the same list is therefore the template's:
+  - the **order of the tools** counts, and so does every byte of a name, a description and a schema;
+  - the order of the members inside a tool or inside its schema does not;
+  - `tool_choice` and `parallel_tool_calls` do not (the template renders nothing for them).
+  The session records a key of that rendering (`prompt_key` in `meta.json`: the SHA-256 of what the
+  template renders for a one-message conversation with the request's options; `thinking.effort` is in
+  it as well). A turn whose key is the session's continues from the state.
+* **A changed tool list keeps the session and loses the state.** The conversation is rendered again
+  with the new list and the two token streams are compared: `prefix_mismatch: true`, and the turn
+  processes the conversation from the last checkpoint inside the tokens they share. With the tools at
+  the start of the prompt the shared part ends in the tool block (81 of 185 tokens in the offline
+  test with one tool of two removed), and no checkpoint lies there unless `--checkpoint-interval` is
+  small: in practice the conversation is processed from its first token. `PUT messages` with the new
+  `tools` does the same without generating. The template leaves no way to make it cheaper: every
+  token after the block depends on it through the state. Keep the list constant within a conversation.
+* `tool_choice`: `auto` (the model decides), `none`, `required`. The template renders the same prompt
+  for the three; they act on the sampler through the grammar the template's parser generates.
+  `parallel_tool_calls: false`: at most one call per reply.
 * **A malformed call is reported, not dropped**: when the arguments are not a JSON object (the reply
   was cut by `max_tokens` in the middle of a call), the call is returned as written, its index is in
   `diagnostics.malformed_tool_calls` and `tool_call_done.valid` is false. When the parser cannot read
   the output at all, `diagnostics.unparsed` is true and `content` is the raw text.
+
+### Thinking
+
+`"thinking": {"effort": "none|minimal|low|medium|high|max", "budget_tokens": N}`, both optional.
+
+* **`effort`** is the template's `reasoning_effort`. Inkling's template writes it as a system line,
+  `Thinking effort level: 0 | 0.1 | 0.2 | 0.7 | 0.9 | 0.99`, before the first message that is not a
+  system message. Not sent: the template's default, 0.9, the same prompt as `high`. It is part of the
+  prompt, near its start: a turn with another effort than the session's tokens were rendered with
+  processes the conversation again (`prefix_mismatch`), like a changed tool list. Choose it at the
+  first turn. It is advice to the model, not a switch: with `none` the model still thought for 103
+  tokens on the test question (161 with the default).
+* **`budget_tokens`** is enforced by the sampler and is not part of the prompt: it may change from turn
+  to turn at no cost. The server counts the tokens the model samples between the marker that opens a
+  thinking block (`<|content_thinking|>`) and the one that closes it (`<|end_message|>`). When the
+  budget is spent, the next token of an open block is the closing marker, whatever the logits say, and
+  for the rest of the reply the opening marker cannot be sampled (its logit is set to minus infinity).
+  **`0` is the switch**: the reply has no thinking block at all. The thinking that was cut stays in
+  `reasoning_content` as far as it got. The budget counts against `max_tokens` like every token.
+  A model whose vocabulary does not have the two markers as single tokens: 400
+  `thinking_budget_not_supported`.
+* `usage.reasoning_tokens` is the count: the tokens inside thinking blocks, without the markers.
+
+On the model, the question "What is 17 times 23?" (`tests/run-gpu.sh edit`): 161 thinking tokens of
+195 by default; 0 of 29 with `budget_tokens: 0`; 24 of 56 with `budget_tokens: 24`; the answer is 391
+in all three.
 
 ### Stop strings and sampling
 
@@ -326,6 +396,89 @@ the string stays pending like the last token of a reply cut by `max_tokens`.
 
 The sampler is llama.cpp's `common_sampler`: penalties, top-k, top-p, min-p, temperature, in this
 order. `temperature` 0 selects the most probable token.
+
+## Changing a conversation
+
+### `PUT /sessions/{id}/messages`
+
+```json
+{"etag": "<the session's etag>", "messages": [ ...the whole conversation as it shall be... ]}
+```
+
+The messages of the body replace the conversation. Nothing is generated. `tools`, `tool_choice`,
+`parallel_tool_calls` and `thinking.effort` may be sent as in a continuation; without them the
+conversation is rendered with the options of the session's last turn. The answer is the session, with
+the etag of the new messages. Uses: the replay after a cancelled or unwanted turn, a compaction, an
+edited message, another tool list.
+
+What happens to the KV state:
+
+1. The server builds the token stream of the new conversation. As far as the old and the new
+   conversation have the same messages it keeps the stored tokens (for a reply these are the ids the
+   model sampled, which its text does not give back); the rest is rendered with the chat template.
+2. It compares that stream with the stored one. The longest common **token** prefix is what the KV
+   state could keep.
+3. A state of this model cannot be cut back to fewer tokens: its recurrent part has no rollback. The
+   only way to a state of fewer tokens is a state that was serialized when the context held that
+   many: a **checkpoint**. The context is loaded from the largest checkpoint inside the common prefix,
+   or emptied when there is none. When the new stream begins with everything the context holds, the
+   context is not touched.
+4. The tokens after that point are **not processed by this call**. The next continuation processes
+   them, in chunks between the turns of other sessions, and reports them: its
+   `usage.prompt_tokens - usage.cached_tokens`. The answer of the PUT says how many there are:
+   `n_tokens - kv_tokens`.
+
+| case | what is kept (`kv_tokens`) |
+|---|---|
+| the last turn dropped (a replay after a cancellation) | everything up to that turn: the checkpoint of its start |
+| the last turn dropped, a new user message added | the same; the new message is processed by the next continuation |
+| a compaction that keeps the system messages | the state after the system messages: the checkpoint the first prompt left there |
+| a change inside the first message (a system prompt edited near its end) | nothing, unless `--checkpoint-interval` put a checkpoint before the change |
+| another tool list, or another thinking effort | nothing: they open the prompt |
+| the same messages | everything; nothing changes |
+
+The rules of a continuation apply, and a refusal changes nothing: 428 / 412 on the etag, 409
+`session_busy`, 409 `not_resident` (the session is not in `vram`: no state is loaded for this call),
+409 `context_full` (the conversation does not fit the context; the detail gives the tokens needed),
+409 `vram_full` (a session that never had a context gets one here). The history entry is `rewritten`,
+with messages, tokens and `kv_tokens` before and after.
+
+A conversation may end with a user message or a tool result. `POST continuation` with
+`"messages": []` then generates the reply to it.
+
+### Checkpoints
+
+| checkpoint | taken | cost when taken |
+|---|---|---|
+| the start of every turn | by the round trip of `--canonical-state on`, which serializes the state anyway | none: the copy is kept instead of freed |
+| after the system messages that open a conversation | once, while the first prompt is processed | one serialization (0.2 s at this size) |
+| every `--checkpoint-interval` tokens of a prompt (default: off) | while a prompt is processed | one serialization each |
+
+A checkpoint is a serialized state in host RAM: 164 MiB plus 32 KiB per token (0.3 GiB at 4,000
+tokens, 0.7 GiB at 18,000, 2 GiB at 60,000). A session keeps `--checkpoints` of them (default 3: the
+lowest one, which a compaction goes back to, and the newest ones); all sessions together keep at most
+`--checkpoint-budget-mb` (default 16384), and beyond it the oldest are dropped. They are a cache: a
+dropped checkpoint costs processing time later and nothing else. `GET /sessions/{id}` lists them
+(`checkpoints: [{"kv_tokens", "bytes"}]`), `GET /stats` has their total (`memory.checkpoints_bytes`).
+They do not survive a restart. With `--canonical-state off` no turn leaves one.
+
+### `POST /sessions/{id}/fork`
+
+```json
+{"etag": "<the session's etag>", "context_tokens": 16384}
+```
+
+Creates a session with the messages, the tokens and the options of this one, and a context of its own
+in `vram` that holds a copy of the KV state: the state is serialized from the parent's context and
+loaded into the new one. The parent's context is only read; the parent is not changed in any way.
+The fork has the parent's etag, its own id, an empty usage and no checkpoints. `context_tokens` is
+optional (default: the parent's). 201 with `Location`.
+
+It is for a side request: fork, run the turn on the fork (a summary of the conversation), delete the
+fork. 409 `vram_full` when the second context does not fit (nothing was created), 409 `not_resident`
+when the parent is not in `vram`, 409 `session_busy`, 409 `context_too_small`, 428 / 412 on the etag.
+
+Costs of both calls, measured: `../../results/kv-server.md`.
 
 ## Several turns at once
 
@@ -348,9 +501,11 @@ are active; the others wait in order of priority (`X-Priority: low|normal|high`)
 | `context_tokens` | any, per session; resizable | at most `--slot-context-tokens` |
 | `--canonical-state` default | `on` | `off` |
 
-Measured throughput for both: `../../results/kv-server.md`. On this tree `--batching on` with a stream
-per session is slower than the default for two and four sessions; `--batching on --kv-unified on`
-is the mode that gains with the number of sessions (78 tok/s in total for four, against 55).
+Measured throughput for both: `../../results/kv-server.md`. Decode in total at 4,000 tokens of
+history: 59, 59 and 55 tok/s for one, two and four sessions by default; 51, 69 and 81 with `--batching
+on`. The library puts sequences into one evaluation only when their ids are neighbours, in ascending
+order: the server orders them and gives a new session the lowest free sequence, but two active
+sessions on sequences 0 and 2 are evaluated one after the other.
 
 ### Exact replies
 
@@ -456,7 +611,9 @@ In HTTP the etag appears as a strong entity tag: `ETag: "<etag>"` on responses, 
 `meta.json` (version 1): `version`, `id`, `created_at`, `updated_at`, `context_tokens`, `messages`,
 `tokens`, `held_tokens`, `hash_state` (base64, 112 bytes), `etag`, `usage`, `tier` (the tier at the last
 write: the start compares it with what it finds), `state` (`{"bytes", "sha256"}` or `null`), `engine`
-(the model backend's tag), `prompt_key`, `history`. Ids are 128 random bits in hex.
+(the model backend's tag), `prompt_key`, `options` (the tools and the thinking effort the tokens were rendered
+with), `turn_ends` (pairs `[n_messages, n_tokens]`: where a prefix of the messages ends in the tokens),
+`last_stop_reason`, `history`. Ids are 128 random bits in hex.
 
 ## How it works
 

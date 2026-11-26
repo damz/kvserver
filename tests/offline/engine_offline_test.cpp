@@ -291,6 +291,32 @@ KV_TEST(offline_reply_parser) {
     KV_CHECK(!engine->is_end(vocab().tokens("<|end_message|>").at(0)));
 }
 
+// PUT messages stores a conversation without generating: its token stream is the rendering without the
+// generation prompt, and a later prompt is built on it after any message, not only after a reply.
+KV_TEST(offline_a_stored_history_is_continued_after_any_message) {
+    const std::unique_ptr<Engine> engine = make_engine();
+    const std::vector<Message> four = {message(Role::system, "Be terse."), message(Role::user, "Capital of France?"),
+                                       message(Role::assistant, "Paris."), message(Role::user, "And of Italy?")};
+    const std::vector<Message> three(four.begin(), four.begin() + 3);
+    const std::vector<Message> one(four.begin(), four.begin() + 1);
+    const std::vector<int32_t> stored_three = engine->render_prompt(three, {}, false).tokens;
+    const std::vector<int32_t> stored_four = engine->render_prompt(four, {}, false).tokens;
+    std::cout << "    stored, three messages: " << vocab().text(stored_three) << "\n";
+    std::cout << "    prompt, four messages:  " << vocab().text(engine->render_prompt(four, {}).tokens) << "\n";
+    // a stored history is a prefix of the history with one more message, and of its prompt
+    KV_CHECK(std::equal(stored_three.begin(), stored_three.end(), stored_four.begin()));
+    KV_CHECK_EQ(tokens_of(engine->continue_prompt(four, 2, stored_three, {}, false)).value(), stored_four);
+    KV_CHECK_EQ(tokens_of(engine->continue_prompt(four, 2, stored_three, {})).value(), engine->render_prompt(four, {}).tokens);
+    // after a user message: the prompt of the reply to it, with nothing new
+    KV_CHECK_EQ(tokens_of(engine->continue_prompt(four, 3, stored_four, {})).value(), engine->render_prompt(four, {}).tokens);
+    // after the system message that opens the conversation: what a checkpoint there continues to
+    const std::vector<int32_t> stored_one = engine->render_prompt(one, {}, false).tokens;
+    std::cout << "    stored, the system message alone: " << vocab().text(stored_one) << "\n";
+    KV_CHECK(std::equal(stored_one.begin(), stored_one.end(), stored_four.begin()));
+    // through a reply whose tokens are the model's own: the rest of its closing text is added, nothing twice
+    KV_CHECK_EQ(tokens_of(engine->continue_prompt(three, 2, stored_three, {}, false)).value(), stored_three);
+}
+
 KV_TEST(offline_tools_are_rendered_and_parsed) {
     const std::unique_ptr<Engine> engine = make_engine();
     const PromptOptions tools = with_tools();

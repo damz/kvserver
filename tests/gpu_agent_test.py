@@ -338,11 +338,168 @@ def stage_bench():
     return out
 
 
+# ---- thinking, PUT messages, fork ---------------------------------------------------------------------------------------
+def put_messages(c, sid, messages, **extra):
+    t0 = time.time()
+    r = c.call("PUT", "/sessions/%s/messages" % sid, dict({"etag": c.get(sid).json["etag"], "messages": messages}, **extra))
+    return r, (time.time() - t0) * 1000
+
+
+def stage_edit():
+    """Run with --fused-visit off: the comparisons are exact only then."""
+    s, c = server()
+    out = {"flags": FLAGS}
+    system = {"role": "system", "content": "You are a concise assistant. Answer in one or two sentences."}
+    questions = ["Name the largest planet of the solar system.", "And the smallest one?", "Which of the two has more moons?"]
+    try:
+        print("edit: thinking effort and budget")
+        ask = [T.user("What is 17 times 23? Think it through, then give the number.")]
+        rows = {}
+        for label, extra in (("default", {}), ("effort none", {"thinking": {"effort": "none"}}), ("effort low", {"thinking": {"effort": "low"}}),
+                             ("budget 0", {"thinking": {"budget_tokens": 0}}), ("budget 24", {"thinking": {"budget_tokens": 24}}),
+                             ("effort none, budget 0", {"thinking": {"effort": "none", "budget_tokens": 0}})):
+            sid = c.put_session().json["id"]
+            r = c.cont(sid, ask, T.EMPTY_ETAG, 600, **extra)
+            check_eq(r.status, 200, "thinking %s: %s" % (label, r.describe()))
+            u, m = r.json["usage"], r.json["message"]
+            rows[label] = {"reasoning_tokens": u["reasoning_tokens"], "generation_tokens": u["generation_tokens"], "content": m["content"],
+                           "reasoning": m.get("reasoning_content", "")[:200], "stop_reason": r.json["diagnostics"]["stop_reason"]}
+            print("    %-22s reasoning %4d of %4d tokens; %s; answer %r" % (label, u["reasoning_tokens"], u["generation_tokens"],
+                                                                         r.json["diagnostics"]["stop_reason"], m["content"][:80]))
+            free(c, sid)
+        check_eq(rows["budget 0"]["reasoning_tokens"], 0, "budget 0: no thinking tokens")
+        check(rows["budget 0"]["content"].strip() != "", "budget 0: there is an answer")
+        check(rows["budget 24"]["reasoning_tokens"] <= 24, "budget 24: at most 24 thinking tokens (%d)" % rows["budget 24"]["reasoning_tokens"])
+        check(rows["budget 24"]["content"].strip() != "", "budget 24: there is an answer after the thinking was closed")
+        check(rows["default"]["reasoning_tokens"] > 24, "without a limit the model thinks longer than that (%d)" % rows["default"]["reasoning_tokens"])
+        check_eq(rows["effort none, budget 0"]["reasoning_tokens"], 0, "effort none with budget 0: no thinking tokens")
+        out["thinking"] = rows
+
+        print("edit: PUT messages drops the last turn; the same turn again gives the same reply")
+        def conversation(n_turns):
+            sid = c.put_session().json["id"]
+            replies = []
+            etag = T.EMPTY_ETAG
+            for i in range(n_turns):
+                r = c.cont(sid, ([system] if i == 0 else []) + [T.user(questions[i])], etag, 64)
+                check_eq(r.status, 200, "turn %d: %s" % (i + 1, r.describe()))
+                etag = r.json["etag"]
+                replies.append(r.json)
+            return sid, replies
+        a, a_replies = conversation(3)
+        a_full = c.get(a).json
+        two = a_full["messages"][:5]
+        r, ms = put_messages(c, a, two)
+        check_eq((r.status, r.json["etag"]), (200, T.etag_of(two)), "PUT messages: " + r.describe())
+        check_eq(r.json["kv_tokens"], a_replies[1]["kv_tokens"], "the state is the checkpoint of the start of the third turn")
+        again = c.cont(a, [T.user(questions[2])], r.json["etag"], 64)
+        check_eq(again.json["message"], a_replies[2]["message"], "after the rewrite the third turn gives the reply it gave before")
+        check_eq(again.json["usage"]["cached_tokens"], a_replies[1]["kv_tokens"], "served from the checkpoint")
+        b, b_replies = conversation(3)
+        check_eq([x["message"] for x in b_replies], [x["message"] for x in a_replies], "a new session with the same turns gives the same three replies")
+        check_eq(again.json["etag"], b_replies[2]["etag"], "and the same etag")
+        out["rewrite"] = {"put_ms": round(ms, 1), "kv_tokens": r.json["kv_tokens"], "n_tokens": r.json["n_tokens"], "reply": again.json["message"]["content"][:200]}
+
+        print("edit: the same conversation stored by PUT messages in a new session (replies as text)")
+        d = c.put_session().json["id"]
+        r, _ = put_messages(c, d, two)
+        replay = c.cont(d, [T.user(questions[2])], r.json["etag"], 64)
+        same = replay.json["message"] == a_replies[2]["message"]
+        print("    the reply of the replayed session is %s the reply of the session that generated its history" % ("the same as" if same else "NOT the same as"))
+        out["replay"] = {"same_reply": same, "n_tokens": r.json["n_tokens"], "tokens_of_the_generating_session": a_replies[1]["kv_tokens"] + 1,
+                         "reply": replay.json["message"]["content"][:200]}
+
+        print("edit: compaction keeps the state of the system message")
+        compacted = [system, T.user("Summary of the conversation so far: the largest planet is Jupiter, the smallest is Mercury. Which is closer to the sun?")]
+        marks = c.get(b).json["checkpoints"]
+        r, ms = put_messages(c, b, compacted)
+        check_eq((r.status, r.json["kv_tokens"]), (200, marks[0]["kv_tokens"]), "the state after the system message is kept: " + r.describe()[:200])
+        reply = c.cont(b, [], r.json["etag"], 64)
+        e = c.put_session().json["id"]
+        fresh = c.cont(e, compacted, T.EMPTY_ETAG, 64)
+        check_eq(reply.json["message"], fresh.json["message"], "the reply after the compaction is the one of a new session with the compacted messages")
+        out["compaction"] = {"put_ms": round(ms, 1), "kv_tokens": r.json["kv_tokens"], "n_tokens": r.json["n_tokens"], "checkpoints": marks,
+                             "reply": reply.json["message"]["content"][:200]}
+
+        print("edit: a fork takes a side request; the parent is untouched")
+        p = c.get(a).json
+        t0 = time.time()
+        f = c.call("POST", "/sessions/%s/fork" % a, {"etag": p["etag"]})
+        fork_ms = (time.time() - t0) * 1000
+        check_eq(f.status, 201, "fork: " + f.describe()[:200])
+        side = c.cont(f.json["id"], [T.user("Summarize this conversation in one sentence.")], f.json["etag"], 96)
+        check_eq(side.json["usage"]["cached_tokens"], p["kv_tokens"], "the side request is served from the copied state")
+        check_eq(c.get(a).json, p, "the parent is exactly what it was")
+        free(c, f.json["id"])
+        main_turn = c.cont(a, [T.user("Summarize this conversation in one sentence.")], p["etag"], 96)
+        check_eq(main_turn.json["message"], side.json["message"], "the parent gives the reply that its fork gave to the same message")
+        out["fork"] = {"fork_ms": round(fork_ms, 1), "kv_tokens": p["kv_tokens"], "side_reply": side.json["message"]["content"][:200]}
+        check_eq(s.stop(), 0, "exit code")
+    finally:
+        s.close()
+    return out
+
+
+def stage_editcost():
+    """What PUT messages and fork cost at a depth of KV_BENCH_DEPTH tokens (KV_BENCH_TAG names the run)."""
+    s, c = server()
+    chars = int(DEPTH * 3.7)
+    out = {"tag": TAG, "flags": FLAGS, "depth": DEPTH}
+    try:
+        sid = c.put_session(CONTEXT).json["id"]
+        t0 = time.time()
+        first = c.cont(sid, [T.user(passage(0, chars) + "\n\nIn one sentence: what is this passage about?")], T.EMPTY_ETAG, 32)
+        check_eq(first.status, 200, "fill: " + first.describe()[:300])
+        fill_s = time.time() - t0
+        s1 = c.get(sid).json
+        second = c.cont(sid, [T.user("Give it a title.")], first.json["etag"], 32)
+        s2 = c.get(sid).json
+        out.update({"prompt_tokens": first.json["usage"]["prompt_tokens"], "fill_s": round(fill_s, 2), "turn2_timings_ms": second.json["diagnostics"]["timings_ms"],
+                    "checkpoints": s2["checkpoints"], "stats_memory": T.stats(c)["memory"]})
+        print("editcost %s: %d prompt tokens filled in %.1f s; checkpoints %s" % (TAG, out["prompt_tokens"], fill_s, json.dumps(s2["checkpoints"])))
+
+        # the last turn is dropped
+        r, ms = put_messages(c, sid, s1["messages"])
+        check_eq(r.status, 200, "PUT messages: " + r.describe()[:300])
+        again = timed_stream(c, sid, [T.user("Give it a title.")], r.json["etag"], 32)
+        out["truncate"] = {"put_ms": round(ms, 1), "kv_tokens": r.json["kv_tokens"], "n_tokens": r.json["n_tokens"],
+                           "next_turn_ttft_ms": again["ttft_ms"], "next_turn_usage": again["done"]["usage"], "next_turn_timings_ms": again["done"]["diagnostics"]["timings_ms"],
+                           "same_reply": again["done"]["message"] == second.json["message"]}
+        print("    PUT messages (last turn dropped): %.0f ms; kv_tokens %d of %d; next turn: first token after %.0f ms, %d of %d prompt tokens cached; same reply: %s" % (
+            ms, r.json["kv_tokens"], r.json["n_tokens"], again["ttft_ms"], again["done"]["usage"]["cached_tokens"], again["done"]["usage"]["prompt_tokens"],
+            out["truncate"]["same_reply"]))
+
+        # a fork
+        p = c.get(sid).json
+        before = T.stats(c)["memory"]
+        t0 = time.time()
+        f = c.call("POST", "/sessions/%s/fork" % sid, {"etag": p["etag"]})
+        fork_ms = (time.time() - t0) * 1000
+        if f.status == 201:
+            after = T.stats(c)["memory"]
+            side = timed_stream(c, f.json["id"], [T.user("Summarize it in one sentence.")], f.json["etag"], 32)
+            out["fork"] = {"fork_ms": round(fork_ms, 1), "vram_free_before": before["vram_free_bytes"], "vram_free_after": after["vram_free_bytes"],
+                           "vram_contexts_before": before["vram_contexts_bytes"], "vram_contexts_after": after["vram_contexts_bytes"],
+                           "side_ttft_ms": side["ttft_ms"], "side_cached": side["done"]["usage"]["cached_tokens"]}
+            check_eq(c.get(sid).json, p, "the parent is untouched")
+            print("    fork: %.0f ms; VRAM of the contexts %d -> %d MiB (free on the fullest GPU %d -> %d MiB); side request: first token after %.0f ms" % (
+                fork_ms, before["vram_contexts_bytes"] >> 20, after["vram_contexts_bytes"] >> 20, before["vram_free_bytes"] >> 20,
+                after["vram_free_bytes"] >> 20, side["ttft_ms"]))
+            free(c, f.json["id"])
+        else:
+            out["fork"] = {"fork_ms": round(fork_ms, 1), "status": f.status, "error": f.json["error"]["code"]}
+            print("    fork: refused with %d %s after %.0f ms" % (f.status, f.json["error"]["code"], fork_ms))
+        check_eq(s.stop(), 0, "exit code")
+    finally:
+        s.close()
+    return out
+
+
 def main():
     stage = sys.argv[1] if len(sys.argv) > 1 else "agent"
     os.makedirs(RESULTS, exist_ok=True)
     os.makedirs(T.DATA_PARENT, exist_ok=True)
-    result = stage_agent() if stage == "agent" else stage_bench()
+    result = {"agent": stage_agent, "bench": stage_bench, "edit": stage_edit, "editcost": stage_editcost}[stage]()
     name = "agent-%s-%s%s.json" % (stage, TAG, "-fake" if FAKE else "")
     with open(os.path.join(RESULTS, name), "w", encoding="utf-8") as f:
         json.dump(result, f, indent=1)
