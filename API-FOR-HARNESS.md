@@ -299,6 +299,35 @@ for the second context; nothing was created), 409 `session_busy`, 409 `context_t
 With `--fused-visit off` and `--canonical-state on` the fork answers a message exactly as the parent
 would (tested on the model, with the reply of the parent to the same message afterwards).
 
+## A side request on a long conversation: `"commit": false`
+
+```
+POST /sessions/6148f314.../continuation
+{"etag": "<the session's etag>", "commit": false, "stream": true, "max_tokens": 1024,
+ "messages": [{"role": "user", "content": "Summarize this conversation for a compaction."}]}
+
+200 (or the stream; its `done` event is this body)
+{"etag": "<the same etag>", "committed": false, "message": {"role": "assistant", "content": "..."},
+ "usage": {...}, "tier": "vram", "kv_tokens": <as before the request>, "diagnostics": {...}}
+```
+
+An ephemeral turn: the messages are appended for this turn only, the reply is generated and returned,
+and then the session is rolled back to its state before the request. The etag does not change, the
+history does not grow, the usage of the session does not change. The KV state (cells, recurrent
+state, sliding-window cells) is loaded from the state the turn serialized at its start, the same
+round trip every turn makes under `--canonical-state on`: a normal continuation afterwards computes
+exactly what it would have computed without the ephemeral turn (A/B tests on the fake engine and on
+the model: a fresh session against a session after an ephemeral turn).
+
+- The session is busy while the turn runs: 409 `session_busy` for `PATCH`, `PUT messages`, `fork`; a
+  second continuation waits and then runs (its etag still holds).
+- Cancel (`DELETE .../continuation` or a closed connection) rolls back as well; the partial reply
+  comes with `stop_reason: "cancelled"` and `committed: false`.
+- It needs no second context, unlike a fork: use it when the history is long. It costs one state load
+  at its end (0.5 s at 54,000 tokens; see the results file for more).
+- Preconditions and refusals are those of any continuation (428 / 412, `not_resident`,
+  `context_full`: the side request and its reply must fit the context).
+
 ## Concurrency, queue, capacity signals
 
 - Up to `--max-active` (4) turns are evaluated at once, the others wait in arrival order within
@@ -328,7 +357,7 @@ would (tested on the model, with the reply of the parent to the same message aft
 | resuming a parked agent | `PATCH {"tier": "vram"}`, then the continuation |
 | `context_full` | compact, or `PATCH {"context_tokens": N}` |
 | compaction, an edited history, a replay | `PUT /sessions/{id}/messages` with the new conversation; then the continuation. Only what follows the last checkpoint inside the common prefix is processed |
-| a summary or another side request | `POST .../fork`, the turn on the fork, `DELETE` the fork |
+| a summary or another side request | a continuation with `"commit": false` (no second context; the session is rolled back). `POST .../fork` when the side work has several turns and the VRAM allows a second context |
 | the user interrupts | `DELETE .../continuation` (the answer and the `done` event carry the etag of the partial reply), or close the connection and `GET` the session |
 | agent deleted | `DELETE /sessions/{id}` |
 | server restarted | `GET /sessions`: every session is in `disk` (or `none` after a crash); `PATCH vram` the ones in use |

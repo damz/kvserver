@@ -176,6 +176,17 @@ case "$STAGE" in
     KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=24576 KV_BENCH_TAG=18k KV_SERVER_FLAGS="" run kv-editcost-18k python3 tests/gpu_agent_test.py editcost
     KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=24576 KV_BENCH_TAG=18k-nocheckpoints KV_SERVER_FLAGS="--checkpoints 0" run kv-editcost-18k-nocp python3 tests/gpu_agent_test.py editcost
     ;;
+  long-sizes)
+    # which context capacities fit beside the q8 model, and what growth costs
+    KV_MODEL=/mnt/nvme/optimize/models/variants/Inkling-2-Mini-a1-q8.gguf KV_LONG_PART=sizes KV_BENCH_TAG=sizes \
+      KV_SERVER_FLAGS="--max-context-tokens 400000 --fused-visit off" run kv-long-sizes python3 tests/gpu_agent_test.py long
+    ;;
+  long-deep)
+    # one session of KV_LONG_DEPTH tokens (default 150000) in a context of KV_LONG_CONTEXT (default 180000)
+    KV_MODEL=/mnt/nvme/optimize/models/variants/Inkling-2-Mini-a1-q8.gguf KV_LONG_PART=deep KV_BENCH_TAG=deep \
+      KV_BENCH_DEPTH="${KV_LONG_DEPTH:-150000}" KV_BENCH_CONTEXT="${KV_LONG_CONTEXT:-180000}" \
+      KV_SERVER_FLAGS="--max-context-tokens 400000 --fused-visit off" run kv-long-deep python3 tests/gpu_agent_test.py long
+    ;;
   editcost60)
     KV_BENCH_DEPTH=52000 KV_BENCH_CONTEXT=65536 KV_BENCH_TAG=60k KV_SERVER_FLAGS="" run kv-editcost-60k python3 tests/gpu_agent_test.py editcost
     ;;
@@ -197,5 +208,5 @@ case "$STAGE" in
     run kv-main  python3 tests/gpu_test.py main
     run kv-sweep python3 tests/gpu_test.py sweep
     ;;
-  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|v2h|v2i|v2j|edit|editcost|editcost60|all]" >&2; exit 2 ;;
+  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|v2h|v2i|v2j|edit|editcost|editcost60|long-sizes|long-deep|all]" >&2; exit 2 ;;
 esac

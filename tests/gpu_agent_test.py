@@ -434,6 +434,21 @@ def stage_edit():
         main_turn = c.cont(a, [T.user("Summarize this conversation in one sentence.")], p["etag"], 96)
         check_eq(main_turn.json["message"], side.json["message"], "the parent gives the reply that its fork gave to the same message")
         out["fork"] = {"fork_ms": round(fork_ms, 1), "kv_tokens": p["kv_tokens"], "side_reply": side.json["message"]["content"][:200]}
+
+        print("edit: an ephemeral turn; the next turn against a session that never had it (A/B)")
+        x, x_replies = conversation(2)
+        before = c.get(x).json
+        eph = c.cont(x, [T.user("Summarize this conversation in one sentence.")], before["etag"], 96, commit=False)
+        check_eq((eph.status, eph.json["committed"], eph.json["etag"]), (200, False, before["etag"]), "ephemeral turn: " + eph.describe()[:200])
+        after = c.get(x).json
+        check_eq({k: after[k] for k in after if k != "checkpoints"}, {k: before[k] for k in before if k != "checkpoints"}, "the session is what it was before")
+        third = c.cont(x, [T.user(questions[2])], before["etag"], 64)
+        check_eq(third.json["message"], a_replies[2]["message"], "its next turn gives the reply of a session that never had the ephemeral turn")
+        check_eq(third.json["etag"], a_replies[2]["etag"], "and the same etag")
+        y, _ = conversation(2)
+        normal = c.cont(y, [T.user("Summarize this conversation in one sentence.")], c.get(y).json["etag"], 96)
+        check_eq(eph.json["message"], normal.json["message"], "the ephemeral reply is the reply a committed turn gives")
+        out["ephemeral"] = {"timings_ms": eph.json["diagnostics"]["timings_ms"], "reply": eph.json["message"]["content"][:200]}
         check_eq(s.stop(), 0, "exit code")
     finally:
         s.close()
@@ -495,11 +510,122 @@ def stage_editcost():
     return out
 
 
+def stage_long():
+    """Long contexts. KV_LONG_PART=sizes: which capacities fit, and what growth costs. KV_LONG_PART=deep: a session of
+    KV_BENCH_DEPTH tokens in a context of KV_BENCH_CONTEXT: turn, ephemeral turn, PUT messages, parking."""
+    s, c = server()
+    part = os.environ.get("KV_LONG_PART", "sizes")
+    out = {"tag": TAG, "flags": FLAGS, "part": part, "model": MODEL}
+
+    def timed(method, path, body=None):
+        t0 = time.time()
+        r = c.call(method, path, body)
+        return r, round((time.time() - t0) * 1000, 1)
+
+    def memory():
+        return T.stats(c)["memory"]
+    try:
+        if part == "sizes":
+            out["capacity"] = []
+            base = memory()
+            for n in (65536, 100000, 150000, 200000, 250000, 300000, 400000):
+                sid = c.put_session(n).json["id"]
+                r, ms = timed("POST", "/sessions/%s/continuation" % sid, {"etag": T.EMPTY_ETAG, "messages": [T.user("Say hello.")], "max_tokens": 8})
+                m = memory()
+                row = {"context_tokens": n, "status": r.status, "code": r.json.get("error", {}).get("code"), "first_turn_ms": ms,
+                       "vram_contexts_mib": m["vram_contexts_bytes"] >> 20, "vram_free_mib": m["vram_free_bytes"] >> 20}
+                out["capacity"].append(row)
+                print("    context %7d: %s; the context takes %d MiB on the fuller GPU, %d MiB free there afterwards; first turn %.0f ms" % (
+                    n, r.status if r.status == 200 else "%d %s" % (r.status, row["code"]), row["vram_contexts_mib"], row["vram_free_mib"], ms))
+                free(c, sid)
+            out["free_mib_without_contexts"] = base["vram_free_bytes"] >> 20
+            print("long: growth of a live session that holds about 4,000 tokens")
+            out["growth"] = []
+            sid = c.put_session(65536).json["id"]
+            r = c.cont(sid, [T.user(passage(0, 15000) + "\n\nIn one sentence: what is this about?")], T.EMPTY_ETAG, 16)
+            check_eq(r.status, 200, "the session to grow: " + r.describe()[:200])
+            current = 65536
+            for n in (100000, 150000, 200000, 300000, 400000):
+                before = memory()
+                g, ms = timed("PATCH", "/sessions/" + sid, {"context_tokens": n})
+                row = {"to": n, "live_status": g.status, "live_code": (g.json.get("error") or {}).get("code") if g.status != 200 else None, "live_ms": ms,
+                       "free_before_mib": before["vram_free_bytes"] >> 20}
+                if g.status != 200:
+                    # the documented way: park, resize the record, bring back
+                    p1, ms1 = timed("PATCH", "/sessions/" + sid, {"tier": "memory"})
+                    p2, ms2 = timed("PATCH", "/sessions/" + sid, {"context_tokens": n})
+                    p3, ms3 = timed("PATCH", "/sessions/" + sid, {"tier": "vram"})
+                    row.update({"parked_ms": [ms1, ms2, ms3], "parked_status": [p1.status, p2.status, p3.status],
+                                "parked_code": (p3.json.get("error") or {}).get("code") if p3.status != 200 else None})
+                    if p3.status != 200:
+                        c.call("PATCH", "/sessions/" + sid, {"context_tokens": current})
+                        c.call("PATCH", "/sessions/" + sid, {"tier": "vram"})
+                row["free_after_mib"] = memory()["vram_free_bytes"] >> 20
+                current = c.get(sid).json["context_tokens"]
+                row["context_tokens_now"] = current
+                out["growth"].append(row)
+                print("    to %7d: live %s in %.0f ms%s; free on the fuller GPU %d -> %d MiB" % (
+                    n, g.status if g.status == 200 else "%d %s" % (g.status, row["live_code"]), ms,
+                    "" if g.status == 200 else "; parked: memory %.0f ms, resize %.0f ms, vram %s in %.0f ms" % (
+                        row["parked_ms"][0], row["parked_ms"][1], row["parked_status"][2] if row["parked_status"][2] == 200 else row["parked_code"], row["parked_ms"][2]),
+                    row["free_before_mib"], row["free_after_mib"]))
+                check(c.get(sid).json["tier"] == "vram", "the session is in vram after the step to %d" % n)
+            nxt = c.cont(sid, [T.user("Give it a title.")], c.get(sid).json["etag"], 16)
+            check_eq((nxt.status, nxt.json["diagnostics"]["prefix_mismatch"]), (200, False), "the grown session continues")
+        else:
+            chars = int(DEPTH * 3.7)
+            text = (TEXT * (chars // len(TEXT) + 1))[:chars]
+            body = {"etag": T.EMPTY_ETAG, "messages": [T.user(text + "\n\nIn one sentence: what is this text about?")], "max_tokens": 32}
+            out["request_bytes"] = len(json.dumps(body))
+            sid = c.put_session(CONTEXT).json["id"]
+            first, ms = timed("POST", "/sessions/%s/continuation" % sid, body)
+            check_eq(first.status, 200, "fill: " + first.describe()[:300])
+            n = first.json["usage"]["prompt_tokens"]
+            out.update({"prompt_tokens": n, "fill_ms": ms, "fill_tok_s": round(n / (first.json["diagnostics"]["timings_ms"]["prefill"] / 1000), 1),
+                        "bytes_per_token": round(out["request_bytes"] / n, 2), "memory_after_fill": memory()})
+            print("long %s: %d prompt tokens in a request of %d bytes (%.2f bytes per token); filled in %.1f s (%.0f tok/s); context %d MiB" % (
+                TAG, n, out["request_bytes"], out["bytes_per_token"], ms / 1000, out["fill_tok_s"], out["memory_after_fill"]["vram_contexts_bytes"] >> 20))
+            s1 = c.get(sid).json
+            second, ms = timed("POST", "/sessions/%s/continuation" % sid, {"etag": s1["etag"], "messages": [T.user("Give it a title.")], "max_tokens": 32})
+            out["turn"] = {"ms": ms, "timings_ms": second.json["diagnostics"]["timings_ms"], "checkpoints": c.get(sid).json["checkpoints"]}
+            print("    a turn of 32 tokens: %.2f s (the round trip of the state: %.0f ms); checkpoints %s" % (
+                ms / 1000, second.json["diagnostics"]["timings_ms"]["seat"], json.dumps(out["turn"]["checkpoints"])))
+            s2 = c.get(sid).json
+            eph, ms = timed("POST", "/sessions/%s/continuation" % sid, {"etag": s2["etag"], "messages": [T.user("Summarize the text in two sentences.")],
+                                                                        "max_tokens": 64, "commit": False})
+            after = c.get(sid).json
+            check_eq((eph.status, eph.json.get("committed"), eph.json.get("etag")), (200, False, s2["etag"]), "ephemeral turn: " + eph.describe()[:200])
+            check_eq({k: after[k] for k in after if k != "checkpoints"}, {k: s2[k] for k in s2 if k != "checkpoints"}, "the session is what it was")
+            out["ephemeral"] = {"ms": ms, "timings_ms": eph.json["diagnostics"]["timings_ms"], "generated": eph.json["usage"]["generation_tokens"]}
+            print("    an ephemeral turn of %d tokens: %.2f s in all; first token after %.0f ms; so the roll back took about %.0f ms" % (
+                eph.json["usage"]["generation_tokens"], ms / 1000, eph.json["diagnostics"]["timings_ms"]["prefill"], ms - eph.json["diagnostics"]["timings_ms"]["total"]))
+            # exactness at this depth: the second turn again, after the ephemeral turn, from the checkpoint of its start
+            r, ms = timed("PUT", "/sessions/%s/messages" % sid, {"etag": s2["etag"], "messages": s1["messages"]})
+            check_eq(r.status, 200, "PUT messages: " + r.describe()[:200])
+            again = c.cont(sid, [T.user("Give it a title.")], r.json["etag"], 32)
+            check_eq(again.json["message"], second.json["message"], "after the ephemeral turn and the rewrite the second turn gives its reply again")
+            out["rewrite"] = {"put_ms": ms, "kv_tokens": r.json["kv_tokens"], "n_tokens": r.json["n_tokens"], "next_timings_ms": again.json["diagnostics"]["timings_ms"]}
+            print("    PUT messages (last turn dropped): %.0f ms; kv_tokens %d of %d" % (ms, r.json["kv_tokens"], r.json["n_tokens"]))
+            p1, ms1 = timed("PATCH", "/sessions/" + sid, {"tier": "memory"})
+            state = p1.json.get("state") or {}
+            p2, ms2 = timed("PATCH", "/sessions/" + sid, {"tier": "disk"})
+            p3, ms3 = timed("PATCH", "/sessions/" + sid, {"tier": "vram"})
+            out["park"] = {"memory_ms": ms1, "disk_ms": ms2, "vram_ms": ms3, "state_bytes": state.get("bytes"), "status": [p1.status, p2.status, p3.status]}
+            print("    state %d MiB; to memory %.1f s, to disk %.1f s, back to vram %.1f s" % ((state.get("bytes") or 0) >> 20, ms1 / 1000, ms2 / 1000, ms3 / 1000))
+            last = c.cont(sid, [T.user("One more word about it.")], c.get(sid).json["etag"], 16)
+            check_eq((last.status, last.json["diagnostics"]["prefix_mismatch"]), (200, False), "the session continues after the move")
+            out["stats"] = T.stats(c)
+        check_eq(s.stop(), 0, "exit code")
+    finally:
+        s.close()
+    return out
+
+
 def main():
     stage = sys.argv[1] if len(sys.argv) > 1 else "agent"
     os.makedirs(RESULTS, exist_ok=True)
     os.makedirs(T.DATA_PARENT, exist_ok=True)
-    result = {"agent": stage_agent, "bench": stage_bench, "edit": stage_edit, "editcost": stage_editcost}[stage]()
+    result = {"agent": stage_agent, "bench": stage_bench, "edit": stage_edit, "editcost": stage_editcost, "long": stage_long}[stage]()
     name = "agent-%s-%s%s.json" % (stage, TAG, "-fake" if FAKE else "")
     with open(os.path.join(RESULTS, name), "w", encoding="utf-8") as f:
         json.dump(result, f, indent=1)

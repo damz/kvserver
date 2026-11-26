@@ -69,6 +69,7 @@ messages` and in a fork), data and logs under `/mnt/nvme/optimize/kv-server-data
 | `--max-body-mb N` | `64` | the largest request body; beyond: 413 `payload_too_large` |
 | `--checkpoints N` | `3` | checkpoints a session keeps in host RAM (see "Checkpoints"); `0`: none |
 | `--checkpoint-budget-mb N` | `16384` | host RAM for the checkpoints of all sessions; the oldest are dropped first |
+| `--checkpoint-session-share P` | `50` | percent of the checkpoint budget one session may hold; a state larger than the share is not kept as a checkpoint |
 | `--checkpoint-interval N` | `0` | also take a checkpoint every N tokens while a prompt is processed |
 | `--pid-file PATH` | | the process id, written when the server is ready to listen |
 | `--queue-timeout S` | `120` | a turn that waited this long fails with 503 `overloaded` |
@@ -455,9 +456,13 @@ A conversation may end with a user message or a tool result. `POST continuation`
 | every `--checkpoint-interval` tokens of a prompt (default: off) | while a prompt is processed | one serialization each |
 
 A checkpoint is a serialized state in host RAM: 164 MiB plus 32 KiB per token (0.3 GiB at 4,000
-tokens, 0.7 GiB at 18,000, 2 GiB at 60,000). A session keeps `--checkpoints` of them (default 3: the
-lowest one, which a compaction goes back to, and the newest ones); all sessions together keep at most
-`--checkpoint-budget-mb` (default 16384), and beyond it the oldest are dropped. They are a cache: a
+tokens, 0.7 GiB at 18,000, 2 GiB at 60,000, 6.3 GiB at 200,000). Three bounds, all in host RAM:
+a session keeps at most `--checkpoints` of them (default 3: the lowest one, which a compaction goes
+back to, and the newest ones); the checkpoints of one session together hold at most
+`--checkpoint-session-share` percent (default 50) of `--checkpoint-budget-mb` (default 16384), and a
+state that is larger than that share is not kept at all (a session of 200,000 tokens keeps one
+checkpoint of its last turn with the defaults, a session of 300,000 none); all sessions together keep
+at most the budget, and beyond it the oldest are dropped first. They are a cache: a
 dropped checkpoint costs processing time later and nothing else. `GET /sessions/{id}` lists them
 (`checkpoints: [{"kv_tokens", "bytes"}]`), `GET /stats` has their total (`memory.checkpoints_bytes`).
 They do not survive a restart. With `--canonical-state off` no turn leaves one.
@@ -478,7 +483,39 @@ It is for a side request: fork, run the turn on the fork (a summary of the conve
 fork. 409 `vram_full` when the second context does not fit (nothing was created), 409 `not_resident`
 when the parent is not in `vram`, 409 `session_busy`, 409 `context_too_small`, 428 / 412 on the etag.
 
-Costs of both calls, measured: `../../results/kv-server.md`.
+### Ephemeral turns: `"commit": false`
+
+```json
+{"etag": "<the session's etag>", "commit": false, "stream": true, "max_tokens": 1024,
+ "messages": [{"role": "user", "content": "Summarize this conversation for a compaction."}]}
+```
+
+A continuation with `"commit": false` answers from the state of the session and then **rolls the
+session back** to what it was before the request. For a side request on a long conversation, where a
+fork is not possible: it needs no second context.
+
+* The messages of the request are appended for this turn only. The reply is generated and returned as
+  usual (stream, tools, thinking, sampling parameters). The response has `"committed": false`, and its
+  `etag` is the etag the session had before the request and still has.
+* Nothing is stored: `messages`, `etag`, `n_tokens`, `kv_tokens`, `usage`, `updated_at` and
+  `last_stop_reason` of the session do not change.
+* The KV state goes back exactly. The turn serializes the state at its start (the round trip that
+  `--canonical-state on` makes for every turn; an ephemeral turn makes it whatever the flag says), and
+  when the turn ends the context is emptied and loaded from that state. The next turn starts from a
+  restored state of the same bytes as if the ephemeral turn had never run, so it computes the same
+  reply. Tested as an A/B on the fake engine, over HTTP and on the model.
+* While it runs the session is `busy`: `PATCH`, `PUT messages` and `fork` answer 409 `session_busy`,
+  and another continuation for the session waits (its etag still holds afterwards).
+* A cancellation (`DELETE .../continuation`, a closed connection, a shutdown) rolls back in the same
+  way; the partial reply is returned with `stop_reason: "cancelled"`.
+* The state of the start stays as a checkpoint (it is one anyway).
+* Cost over a normal turn: one load of the state at the end (the save at the start is the round trip
+  of every turn). Host RAM while it runs: one serialized state.
+* On an empty session the turn leaves an empty session, without a context. 400
+  `ephemeral_not_supported` with `--state-moves off`. If the state does not load back, the session
+  goes to `none` with a `state_lost` history entry, as for any turn that cannot be taken back.
+
+Costs of these calls, measured: `../../results/kv-server.md`.
 
 ## Several turns at once
 
