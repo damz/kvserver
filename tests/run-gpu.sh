@@ -25,7 +25,7 @@
 # at most; removed when the job starts).
 set -u
 ROOT=/home/damz/Optimize
-HERE=$ROOT/tools/kv-server
+HERE=$(cd "$(dirname "$0")/.." && pwd)
 LOCK=$ROOT/.gpu.lock
 
 if [[ "${1:-}" != "--locked" ]]; then
@@ -35,6 +35,7 @@ if [[ "${1:-}" != "--locked" ]]; then
   exec flock "$LOCK" "$0" --locked "${1:-all}"
 fi
 STAGE=${2:-all}
+cd "$HERE"
 
 OUT=$ROOT/results/raw/kv-server
 DATA=/mnt/nvme/optimize/kv-server-data/stage2

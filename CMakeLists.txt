@@ -17,7 +17,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(KV_WITH_LLAMA "Build the real engine against llama.cpp" ON)
 option(KV_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
-set(KV_LLAMA_TREE "/home/damz/Optimize/llama.cpp-master-pf" CACHE PATH "llama.cpp tree: upstream master + placement fix")
+set(KV_LLAMA_TREE "/home/damz/Optimize/llama.cpp-serve" CACHE PATH "llama.cpp tree: branch visit-fused (prefill-depth + fused visit), build-cuda")
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
@@ -89,6 +89,16 @@ if(KV_WITH_LLAMA)
   target_compile_options(kv-offline-tests PRIVATE ${KV_WARNINGS})
   target_link_libraries(kv-offline-tests PRIVATE kvllama)
   set_target_properties(kv-offline-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${KV_BIN})
+endif()
+
+# Library-level throughput of the ways to decode several sessions at once (GPU; run under bench/gpu-run.sh).
+if(KV_WITH_LLAMA)
+  add_executable(kv-sched-bench bench/sched_bench.cpp)
+  target_include_directories(kv-sched-bench SYSTEM PRIVATE ${KV_LLAMA_TREE}/include ${KV_LLAMA_TREE}/ggml/include)
+  target_compile_options(kv-sched-bench PRIVATE ${KV_WARNINGS})
+  target_link_options(kv-sched-bench PRIVATE "-L${KV_LLAMA_BIN}" "-Wl,-rpath,${KV_LLAMA_BIN}")
+  target_link_libraries(kv-sched-bench PRIVATE llama ggml ggml-base ggml-cpu ggml-cuda)
+  set_target_properties(kv-sched-bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${KV_BIN})
 endif()
 
 # Unit tests: no model, no GPU.
