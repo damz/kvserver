@@ -27,6 +27,7 @@
 #include "common/chat.h"
 #include "ggml-cuda.h"
 #include "llama.h"
+#include "reply_split.h"
 #include "state_layout.h"
 #include "util.h"
 
@@ -132,6 +133,8 @@ public:
     bool load_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) override;
     bool context_holds(ContextId ctx, size_t n_tokens) override;
     Generation continue_generation(ContextId ctx, const std::vector<Token> & new_tokens, const GenParams & params) override;
+    // the parser of the model's output, from the prompt applied last
+    const ReplySplitter & splitter() const { return splitter_; }
 
 private:
     struct Ctx {
@@ -159,10 +162,7 @@ private:
     // Tokenizes the parts from `first` on: template text may contain special tokens, request text may not.
     std::vector<Token> tokenize_parts(const std::vector<common_chat_prompt_part> & rendered, size_t first) const;
     std::vector<Token> render(const std::vector<Message> & messages, bool with_generation_prompt);
-    // The model's own parser splits what it wrote into the reply (first) and its thinking (second).
-    std::pair<std::string, std::string> split_reply(const std::string & raw) const;
     std::vector<Token> tokenize(std::string_view text, bool add_special, bool parse_special) const;
-    std::string piece(llama_token token, bool special) const;
     std::vector<size_t> free_per_device() const;
     void learn(const std::vector<size_t> & cost, uint32_t n_ctx);
     void check_state_layout();
@@ -171,9 +171,7 @@ private:
     std::vector<float> tensor_split_;
     ModelPtr model_;
     common_chat_templates_ptr templates_;
-    common_peg_arena parser_;                 // the parser of the model's output, from the prompt applied last
-    common_chat_format format_ = COMMON_CHAT_FORMAT_CONTENT_ONLY;
-    std::string generation_prompt_;
+    ReplySplitter splitter_;                  // splits what the model writes; from the prompt applied last
     const llama_vocab * vocab_ = nullptr;
     std::string tag_;
     int32_t n_vocab_ = 0;
@@ -191,14 +189,15 @@ LlamaEngine::LlamaEngine(const LlamaEngineConfig & config) : cfg_(config) {
     llama_backend_init();
 
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = cfg_.n_gpu_layers;
+    mp.n_gpu_layers = cfg_.vocab_only ? 0 : cfg_.n_gpu_layers;
+    mp.vocab_only = cfg_.vocab_only;
     mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
     // the model copies llama_max_devices() floats: the array has to have that many entries
     tensor_split_.assign(llama_max_devices(), 0.0f);
     for (size_t i = 0; i < cfg_.tensor_split.size() && i < tensor_split_.size(); i++) {
         tensor_split_[i] = cfg_.tensor_split[i];
     }
-    mp.tensor_split = tensor_split_.data();
+    mp.tensor_split = cfg_.vocab_only ? nullptr : tensor_split_.data();
 
     const double t0 = seconds();
     model_.reset(llama_model_load_from_file(cfg_.model_path.c_str(), mp));
@@ -219,6 +218,10 @@ LlamaEngine::LlamaEngine(const LlamaEngineConfig & config) : cfg_(config) {
     log_line("model " + basename_of(cfg_.model_path) + " loaded in " + std::to_string(size_t((seconds() - t0) * 1000)) + " ms: " +
              std::to_string(n_vocab_) + " tokens in the vocabulary, " + std::to_string(n_devices_) + " CUDA device(s), micro-batch " +
              std::to_string(cfg_.n_ubatch));
+    if (cfg_.vocab_only) {
+        log_line("vocabulary only: no context is created, no state is moved (offline tests of rendering and parsing)");
+        return;
+    }
     check_state_layout();
 }
 
@@ -538,9 +541,7 @@ common_chat_params LlamaEngine::apply(const std::vector<Message> & messages, boo
 
 // What a generation call needs to split the output: the parser of the prompt that was applied last.
 void LlamaEngine::keep_parser(common_chat_params & applied) {
-    parser_ = std::move(applied.parser);
-    format_ = applied.format;
-    generation_prompt_ = applied.generation_prompt;
+    splitter_ = ReplySplitter(applied);
 }
 
 // The template engine returns the prompt in parts: text that came from the template may contain the
@@ -611,8 +612,9 @@ std::optional<std::vector<Token>> LlamaEngine::continue_prompt(const std::vector
     // The reply's blocks come after everything the conversation before it renders. A block of the
     // reply is a request part equal to its thinking or to its text.
     const std::vector<Message> before(messages.begin(), messages.begin() + std::ptrdiff_t(last_reply));
-    const size_t parts_before = std::count_if(apply(before, false).prompt.parts.begin(), apply(before, false).prompt.parts.end(),
-                                              [](const common_chat_prompt_part & part) { return part.is_input; });
+    const common_chat_params applied_before = apply(before, false);
+    const auto is_request_text = [](const common_chat_prompt_part & part) { return part.is_input; };
+    const size_t parts_before = std::count_if(applied_before.prompt.parts.begin(), applied_before.prompt.parts.end(), is_request_text);
     size_t request_parts_seen = 0;
     size_t after = std::numeric_limits<size_t>::max();   // the part after the reply's last block
     bool thinking_found = false;
@@ -667,32 +669,6 @@ std::optional<std::vector<Token>> LlamaEngine::continue_prompt(const std::vector
     return out;
 }
 
-// What the model wrote, with its markers, is split by the model's own parser (the one llama-server
-// uses) into the reply and its thinking. A reply that was cut off at max_tokens is not a complete
-// output: it is parsed as the partial output it is. Without a parser everything is the reply.
-std::pair<std::string, std::string> LlamaEngine::split_reply(const std::string & raw) const {
-    if (parser_.empty()) {
-        return {raw, std::string()};
-    }
-    common_chat_parser_params params;
-    params.format = format_;
-    params.generation_prompt = common_chat_input(generation_prompt_);
-    for (const bool partial : {false, true}) {
-        try {
-            const common_chat_msg msg = common_chat_peg_parse(parser_, common_chat_input(raw), partial, params);
-            if (msg.empty()) {
-                continue;
-            }
-            const std::string content = msg.content_parts.empty() ? msg.content : msg.render_content();
-            return {content, msg.reasoning_content};
-        } catch (const std::exception &) {
-            if (partial) {
-                return {raw, std::string()};
-            }
-        }
-    }
-    return {raw, std::string()};
-}
 std::vector<Token> LlamaEngine::tokenize(std::string_view text, bool add_special, bool parse_special) const {
     std::vector<Token> out(text.size() + 8);
     int32_t n = llama_tokenize(vocab_, text.data(), int32_t(text.size()), out.data(), int32_t(out.size()), add_special, parse_special);
@@ -705,13 +681,6 @@ std::vector<Token> LlamaEngine::tokenize(std::string_view text, bool add_special
     }
     out.resize(size_t(n));
     return out;
-}
-
-// `special`: the model's special tokens are written as their text ("<|content_text|>"), not dropped
-std::string LlamaEngine::piece(llama_token token, bool special) const {
-    char buf[512];
-    const int32_t n = llama_token_to_piece(vocab_, token, buf, int32_t(sizeof buf), 0, special);
-    return n > 0 ? std::string(buf, size_t(n)) : std::string();
 }
 
 // ---- generation ---------------------------------------------------------------------------------------------------
@@ -779,7 +748,6 @@ Generation LlamaEngine::continue_generation(ContextId ctx, const std::vector<Tok
             break;   // the end of the turn: it is the pending token of the next call
         }
         g.tokens.push_back(token);
-        g.text += piece(token, true);
         if (g.tokens.size() >= size_t(params.max_tokens)) {
             break;   // the last sampled token stays pending too
         }
@@ -788,7 +756,8 @@ Generation LlamaEngine::continue_generation(ContextId ctx, const std::vector<Tok
     }
     g.held = size_t(std::max<llama_pos>(0, llama_memory_seq_pos_max(mem, 0) + 1));
     g.stopped_at_limit = g.tokens.size() >= size_t(params.max_tokens);
-    const std::pair<std::string, std::string> split = split_reply(g.text);
+    // the model's own parser splits what it wrote into the answer and its thinking
+    const std::pair<std::string, std::string> split = splitter_.split(*vocab_, g.tokens, &g.text);
     g.content = split.first;
     g.reasoning = split.second;
     g.feed_ms = (t_generate - t_feed) * 1000.0;
@@ -797,5 +766,7 @@ Generation LlamaEngine::continue_generation(ContextId ctx, const std::vector<Tok
 }
 
 std::unique_ptr<Engine> make_llama_engine(const LlamaEngineConfig & config) { return std::make_unique<LlamaEngine>(config); }
+
+const ReplySplitter & llama_reply_splitter(const Engine & engine) { return static_cast<const LlamaEngine &>(engine).splitter(); }
 
 }   // namespace kv

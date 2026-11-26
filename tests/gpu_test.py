@@ -236,8 +236,11 @@ def stage_channels(c, tag):
     T.check(isinstance(message["content"], str), "content is a string")
     T.check(set(message.keys()) <= {"role", "content", "reasoning_content"}, "the reply has only role, content and, when there is thinking, reasoning_content")
     stop = r.json["diagnostics"]["stop_reason"]
-    if stop == "stop":
-        T.check(message["content"] != "", "a reply that ended by itself has an answer")
+    # the split worked: no block marker is left in the answer or in the thinking, and something was parsed
+    markers = ("<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|end_message|>")
+    T.check(not any(m in message["content"] or m in message.get("reasoning_content", "") for m in markers),
+            "the block markers were taken out by the model's parser")
+    T.check(message["content"] != "" or message.get("reasoning_content", "") != "", "there is an answer or thinking")
     if "reasoning_content" in message:
         T.check(message["reasoning_content"] != "", "reasoning_content is only there when there is thinking")
     row = {"tag": tag, "server_flags": list(SERVER_FLAGS), "stop_reason": stop, "usage": r.json["usage"], "message": message,

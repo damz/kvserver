@@ -50,8 +50,12 @@ curl -s -X PATCH localhost:8080/sessions/6148f314... -H 'Content-Type: applicati
 | `--evict lru\|never` | `lru` | `never`: answer 409 `vram_full` instead of demoting the least recently used session |
 | `--max-context-tokens N` | `65536` | a session never grows beyond this (also the upper bound of `context_tokens`) |
 | `--ubatch N` | `64` | micro-batch of the model: 64 = little VRAM per context, 512 = faster prompt processing (trade-off below) |
+| `--canonical-state on\|off` | `off` | every turn continues from a restored state, so the reply does not depend on where the state was parked (one state copy per turn; see "Logits after a restore") |
 | `--threads N` | `16` | CPU threads of the model, at most 16 |
-| `--fake-vram-mb N`, `--fake-corrupt-states on\|off` | | the fake engine's emulated VRAM; a test hook |
+| `--fake-vram-mb N` | `4096` | the fake engine's emulated VRAM |
+| `--fake-corrupt-states on\|off`, `--fake-channels on\|off` | `off` | fake engine test hooks: saved states fail validation; half of every reply is thinking |
+| `--debug-feed on\|off` | `off` | test hook: one log line per evaluation (tokens, positions, position count, n_ctx, state size) |
+| `--debug-verify-state on\|off` | `off` | test hook: every loaded state is read back and compared cell by cell with what was set |
 | `--debug-logits DIR` | | test hook: the logits that select the first token of each reply, one file per generation call |
 
 One server per data directory: a second server on the same directory exits at startup (the directory
@@ -66,17 +70,21 @@ flock /home/damz/Optimize/.gpu.lock tools/kv-server/tests/run-gpu.sh all    # St
 ```
 
 * `tests/run.sh` builds `build/` (release) and `build-asan/` (ASan + UBSan) and runs
-  * `kv-unit-tests`: 43 tests, about 3,400 checks, in both configurations: SHA-256 against the NIST
+  * `kv-unit-tests`: 45 tests, 3,407 checks, in both configurations: SHA-256 against the NIST
     vectors, the block boundaries and OpenSSL; the etag stream against a hand-assembled byte stream,
     streaming against one-shot, the persisted hash state; canonical JSON; the validation layer; the two
     header tokenizers; the record on disk; the state layout reader; the whole service against the fake
     engine (tiers, preconditions, growth, eviction, restarts, lost and invalid states, the etag chain).
-  * `tests/api_test.py`: 965 checks over real HTTP against the fake engine, stdlib only. The etags are
+  * `tests/api_test.py`: 994 checks over real HTTP against the fake engine, stdlib only. The etags are
     compared with a Python re-implementation of the definition (`hashlib`), and every field of the
     responses with `openapi.json`.
-* `tests/run-gpu.sh` (stages `smoke`, `main`, `sweep`) runs `tests/gpu_test.py` against the real model:
-  the six measurements (a) to (f) of the brief. `KV_FAKE=1` runs the same script against the fake engine
-  as a dry run. Measurements land in `results/raw/kv-server/stage2-*.json`.
+* `tests/run-gpu.sh` runs `tests/gpu_test.py` against the real model: stage `main` is the six
+  measurements (a) to (f) of the brief, `diag` the A/B test of the after-move differences (a never-moved
+  session against one moved through memory and one through disk, below and above the sliding window,
+  at several micro-batches, with `--state-moves off`), `diag2` the same with `--canonical-state on`.
+  `KV_FAKE=1` runs the same script against the fake engine as a dry run (215 checks).
+  Measurements land in `results/raw/kv-server/stage2-*.json`; `tests/ab_table.py` turns the A/B logs
+  into the table in `results/kv-server.md`.
 
 ## API
 
@@ -142,6 +150,13 @@ The response:
                  "timings_ms": {"seat": 180.2, "prefill": 310.4, "generate": 1180.9, "total": 1181.3}}}
 ```
 
+The reply is what the model wrote, split by the model's own parser (the one llama-server uses) into
+the answer (`content`) and the thinking that came before it (`reasoning_content`, left out when there
+is none). This model decides itself whether it writes a thinking block, an answer block or both; a
+reply that was cut off at `max_tokens` keeps what it got to: when that is only thinking, `content` is
+`""` and `reasoning_content` holds the thinking. The message is stored, returned and hashed exactly in
+this form, and a client may send an assistant message with `reasoning_content` itself.
+
 `state_source` says where the KV state of the prompt came from: `reused` (the session was in VRAM),
 `moved` (a saved state was loaded and validated) or `reprefilled` (it had to be rebuilt from the stored
 tokens). `cached_tokens` is the number of prompt tokens that were not processed again. `usage` counts
@@ -151,6 +166,9 @@ the whole prompt, cached tokens included. The timings are cumulative millisecond
 `*` matches; weak tags never match; several field lines are one list). Both may be sent; they must
 agree. None: **428**. One that does not hold: **412**, and nothing changes: there is no repair path,
 the only way out is `DELETE` and a new session. A malformed `If-Match` is 400.
+
+**Samples.** With the fake engine, `--fake-channels on` makes the first half of every reply its
+thinking: the way to exercise all of this without a model.
 
 **Capacity.** A continuation needs room for the prompt, `max_tokens` generated tokens and the
 end-of-turn marker. When the session has less, its capacity is doubled (by copying the state into the
@@ -264,6 +282,15 @@ bits in hex.
 
 ## How it works
 
+**The reply.** The model writes its turn as blocks, `<|message_model|><|content_thinking|>...<|end_message|>`
+and `<|message_model|><|content_text|>...<|end_message|>`, and ends it with
+`<|content_model_end_sampling|>`. The engine keeps these markers in what it generated and hands the
+text to the model's parser, the PEG grammar the common library builds for this template
+(`common_chat_peg_parse`, the call llama-server makes). The thinking blocks become
+`reasoning_content`, the text blocks `content`. A turn that ended at `max_tokens` is not a complete
+output: the parser is then run in its partial mode, which gives the blocks that were closed and the
+text of the one that was not. Should the parser fail altogether, the generated text is the reply.
+
 **Locks.** Three, always taken in this order:
 
 * `engine_mutex_`: one mutating operation at a time. Every call into the model backend happens under
@@ -279,13 +306,15 @@ details), anything else is logged and answered as 500 with a generic message.
 **A turn.** (1) Preconditions, then a snapshot of the record: nothing has changed before this point.
 (2) The prompt is built and the needed capacity computed; too much is 409 before anything happens.
 The prompt is the session's stored token stream, as it is, followed by what the chat template renders
-after the last reply: its end-of-turn marker, the newer messages, the generation prompt. The stored
-stream is used instead of rendering the conversation again because it is what the context holds and
-tokenizing the text again would not give the same ids: this model's template has no generation
-prompt, the model samples the turn header and a channel tag itself, and sampled pieces can merge.
-Without stored tokens (a new session), or when the template does not find the reply, the whole
-conversation is rendered; that stream must then extend the stored tokens, else everything is fed
-again (`prefix_mismatch`). (3) A context of that capacity is obtained: reused, grown, or created and
+after the last reply. The stored stream is used instead of rendering the conversation again because
+it is what the context holds and tokenizing the text again would not give the same ids: this model's
+template has no generation prompt, the model samples the turn header and its channel tags itself
+(`<|message_model|><|content_thinking|>...`), and sampled pieces can merge. What follows the reply
+in the rendering is its end-of-turn marker (minus what the model already sampled of it), the newer
+messages and the generation prompt; the reply is found in the rendering by its thinking and its text.
+Without stored tokens (a new session), or when the template does not render the reply's text, the
+whole conversation is rendered; that stream must then extend the stored tokens, else everything is
+fed again (`prefix_mismatch`). (3) A context of that capacity is obtained: reused, grown, or created and
 either filled from a parked state or left empty. (4) The tokens the state does not cover yet are fed.
 (5) Generation. The last sampled token is **not** fed when the turn ends at `max_tokens`: it stays
 pending, so the next turn always has something to feed after a restore. A saved state carries no
@@ -329,22 +358,17 @@ the KV cache. Measured for this model (GPU0 + GPU1, above the weights; from
 | 65536 | does not fit | 4780 + 4904 | 2040 + 2072 | 1356 + 1364 |
 
 With about 6.5 GiB free on the second GPU, the default micro-batch allows three 8192-token sessions,
-micro-batch 64 about fifteen. What a smaller micro-batch costs in prompt-processing speed is measured
-by `tests/run-gpu.sh sweep`; the numbers are in `results/kv-server.md`.
+micro-batch 64 about fifteen. Measured by this server (`tests/run-gpu.sh`, one first prompt of 4428
+tokens per micro-batch):
+
+MICROBATCH_TABLE
+
+The micro-batch also sets how far a moved session can differ from a never-moved one above the sliding
+window: see the next section.
 
 ## Limitations
 
-* **Logits after a restore.** State moves preserve the state exactly, but above the sliding window
-  (1024 tokens) a restored context attends a different number of padded rows, which changes the kernel's
-  summation order by about 1e-7; a close expert-routing decision can lift that to differences of 1e-3
-  to a few units in single logits (`results/agent-store-test.md`, section 3). In every test the greedy
-  tokens stayed identical. Do not read a logit difference above 1024 tokens as a lost state;
-  `--state-moves off` avoids the path altogether. Bit-identical below 1025 tokens. What this server
-  measured is in `results/kv-server.md`.
-* **The reply is the raw generated text.** This model's template has no generation prompt: the model
-  samples the turn header and a channel (`<|content_thinking|>` or `<|content_text|>`) itself, and it
-  may answer in the thinking channel and then stop. The channels are not parsed; the text is returned
-  as `content`. With a small `max_tokens` the reply can be the beginning of its reasoning.
+LOGITS_SECTION
 * The stored token ids are the prefix of the next prompt as they are. The record is protected by the
   etag check for the messages; token ids edited outside the server are not noticed.
 * One generation at a time: the engine mutex serialises all GPU work. Reads are never blocked by it.

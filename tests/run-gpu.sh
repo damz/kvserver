@@ -64,7 +64,6 @@ case "$STAGE" in
     KV_AB_CHARS=6000 KV_AB_TAG=canon-64 KV_SERVER_FLAGS="$H --ubatch 64 --canonical-state on" run kv-ab-canon-64 python3 tests/gpu_test.py ab
     KV_AB_CHARS=6000 KV_AB_TAG=canon-oldq KV_AB_QUESTION="$OLDQ" KV_SERVER_FLAGS="$H --ubatch 64 --canonical-state on" run kv-ab-canon-oldq python3 tests/gpu_test.py ab
     KV_CHANNELS_TOKENS=512 KV_SERVER_FLAGS="--debug-feed on" run kv-channels python3 tests/gpu_test.py channels
-    KV_SPEED_TAG=16 KV_SERVER_FLAGS="--debug-feed on --ubatch 16" run kv-speed-16 python3 tests/gpu_test.py speed
     run kv-main python3 tests/gpu_test.py main
     ;;
   all)

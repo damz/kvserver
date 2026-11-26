@@ -51,7 +51,7 @@ target_link_libraries(kvcore PUBLIC kvhttplib OpenSSL::Crypto)
 
 if(KV_WITH_LLAMA AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/llama_engine.cpp)
   set(KV_LLAMA_BIN ${KV_LLAMA_TREE}/build-cuda/bin)
-  add_library(kvllama STATIC src/llama_engine.cpp)
+  add_library(kvllama STATIC src/llama_engine.cpp src/reply_split.cpp)
   # common/ for the Jinja engine of the chat template (libllama-common): llama_chat_apply_template()
   # of libllama cannot apply the template of this model
   target_include_directories(kvllama SYSTEM PRIVATE ${KV_LLAMA_TREE}/include ${KV_LLAMA_TREE}/ggml/include
@@ -79,6 +79,17 @@ add_executable(kv-server src/main.cpp)
 target_compile_options(kv-server PRIVATE ${KV_WARNINGS})
 target_link_libraries(kv-server PRIVATE kvllama)
 set_target_properties(kv-server PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${KV_BIN})
+
+# Offline tests of the model backend: the vocabulary of the model only, no weights, no GPU (a few seconds).
+if(KV_WITH_LLAMA)
+  add_executable(kv-offline-tests tests/offline/engine_offline_test.cpp tests/unit/test_main.cpp)
+  target_include_directories(kv-offline-tests PRIVATE src tests/unit)
+  target_include_directories(kv-offline-tests SYSTEM PRIVATE ${KV_LLAMA_TREE}/include ${KV_LLAMA_TREE}/ggml/include
+                                                                 ${KV_LLAMA_TREE}/common ${KV_LLAMA_TREE})
+  target_compile_options(kv-offline-tests PRIVATE ${KV_WARNINGS})
+  target_link_libraries(kv-offline-tests PRIVATE kvllama)
+  set_target_properties(kv-offline-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${KV_BIN})
+endif()
 
 # Unit tests: no model, no GPU.
 add_executable(kv-unit-tests
