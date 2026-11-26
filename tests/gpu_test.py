@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -276,6 +277,85 @@ def stage_ab(c, server, chars, tag, turn1_tokens=32, turn2_tokens=64):
     return result
 
 
+def next_call():
+    """The number the server gives its next generation call: one more than the last logits file. A cancelled
+    turn may or may not have reached its first sample, so the files are counted, not the turns."""
+    numbers = [int(m.group(1)) for m in (re.match(r"call-(\d+)\.bin$", name) for name in os.listdir(LOGITS)) if m]
+    return max(numbers, default=0) + 1
+
+
+def stage_ephemeral(c, server, chars, tag):
+    """A has two turns. B has the same first turn, then an ephemeral turn (`commit: false`), then the second
+    turn. C the same, with an ephemeral turn that is cancelled while it generates. The second turn of B and of
+    C must be A's: the same tokens evaluated, the same first-token logits, the same reply and etag."""
+    print("ephemeral %s: first prompt %d characters; server flags %s" % (tag, chars, " ".join(SERVER_FLAGS) or "(defaults)"))
+    for name in os.listdir(LOGITS):   # the files of an earlier server: its numbers are not this server's
+        os.remove(os.path.join(LOGITS, name))
+    ids ={name: c.put_session(8192).json["id"] for name in "ABC"}
+    first = T.user(passage[:chars])
+    t1 = {name: turn(c, ids[name], first, 32, "eph-%s-%s1" % (tag, name)) for name in "ABC"}
+    for name in "BC":
+        T.check_eq(t1[name], t1["A"], "ephemeral %s: turn 1 of %s is A's" % (tag, name))
+    before = {name: c.get(ids[name]).json for name in "ABC"}
+    side = T.user("Summarize the passage above in three sentences, for a compaction of this conversation.")
+
+    t0 = time.time()
+    e = c.cont(ids["B"], [side], before["B"]["etag"], 96, commit=False)
+    eph_ms = (time.time() - t0) * 1000
+    T.check_eq((e.status, e.json.get("committed"), e.json.get("etag")), (200, False, before["B"]["etag"]),
+               "ephemeral %s: B's ephemeral turn answers with the etag it had: %s" % (tag, e.describe()[:200]))
+    T.check_eq(c.get(ids["B"]).json, before["B"], "ephemeral %s: B is exactly what it was, checkpoints included" % tag)
+    calls["next"] = next_call()
+
+    result = {"tag": tag, "chars": chars, "server_flags": list(SERVER_FLAGS), "ephemeral_ms": round(eph_ms, 1),
+              "ephemeral_timings_ms": e.json["diagnostics"]["timings_ms"], "ephemeral_reply": said(e.json["message"])[:300]}
+    # C: the same ephemeral turn, cancelled once it generates
+    done = {}
+
+    def run():
+        done["r"] = T.Client(c.port).cont(ids["C"], [side], before["C"]["etag"], 400, commit=False)
+    worker = threading.Thread(target=run)
+    worker.start()
+    deadline = time.time() + 120
+    if FAKE:
+        time.sleep(0.2)   # with --fake-step-us 2000 the turn generates for 0.8 s
+    while not FAKE and time.time() < deadline and not os.path.exists(os.path.join(LOGITS, "call-%d.bin" % calls["next"])):
+        time.sleep(0.05)   # the first sample of C's turn writes its logits file
+    time.sleep(0.5)
+    d = c.call("DELETE", "/sessions/%s/continuation" % ids["C"])
+    worker.join(300)
+    r = done.get("r")
+    T.check(r is not None and r.status == 200, "ephemeral %s: C's cancelled turn answers 200" % tag)
+    if r is not None and r.status == 200:
+        T.check_eq((r.json["diagnostics"]["stop_reason"], r.json["etag"]), ("cancelled", before["C"]["etag"]),
+                   "ephemeral %s: C's turn was cancelled and kept the etag" % tag)
+        result["cancelled_generated"] = r.json["usage"]["generation_tokens"]
+    T.check_eq(d.status, 200, "ephemeral %s: DELETE continuation: %s" % (tag, d.describe()[:200]))
+    T.check_eq(c.get(ids["C"]).json, before["C"], "ephemeral %s: C is exactly what it was after the cancel" % tag)
+    calls["next"] = next_call()
+
+    mark = log_mark(server)
+    second = T.user("In one sentence: what is the passage about?")
+    t2 = {name: turn(c, ids[name], second, 64, "eph-%s-%s2" % (tag, name)) for name in "ABC"}
+    evals = [m.groups() for m in (EVAL.search(line) for line in log_after(server, mark).splitlines()) if m]
+    T.check_eq(len(evals), 3, "ephemeral %s: turn 2 evaluated exactly once per session" % tag)
+    if len(evals) == 3:
+        for i in (1, 2):
+            T.check_eq(evals[i][1:], evals[0][1:], "ephemeral %s: turn 2 of %s evaluates what A's evaluates" % (tag, "ABC"[i]))
+    for name in "BC":
+        res = compare_logits(call_of["eph-%s-A2" % tag], call_of["eph-%s-%s2" % (tag, name)], "ephemeral %s: turn 2, A against %s" % (tag, name))
+        T.check(FAKE or (res is not None and res["max_abs"] == 0.0), "ephemeral %s: the first-token logits of %s are A's, bit for bit" % (tag, name))
+        T.check_eq(t2[name], t2["A"], "ephemeral %s: the reply of %s is A's" % (tag, name))
+        T.check_eq(c.get(ids[name]).json["etag"], c.get(ids["A"]).json["etag"], "ephemeral %s: the etag of %s is A's" % (tag, name))
+        result[name] = {"logits": res, "text_identical": t2[name] == t2["A"]}
+        if res:
+            print("    %s against A: first-token logits max |d| %.4g, %d values differ; reply %s" %
+                  (name, res["max_abs"], res["n_diff"], "IDENTICAL" if t2[name] == t2["A"] else "DIFFERENT"))
+    print("    ephemeral turn: %.0f ms in all, %d tokens; cancelled one: %s tokens" % (eph_ms, e.json["usage"]["generation_tokens"], result.get("cancelled_generated")))
+    ab.append(result)
+    return result
+
+
 def stage_channels(c, tag):
     """One real turn: the model's own parser splits what it wrote into the answer and its thinking."""
     print("channels: one real turn on the model; server flags %s" % (" ".join(SERVER_FLAGS) or "(defaults)"))
@@ -333,7 +413,7 @@ def stage_speed(c, server, tag):
            "generated": rec["generated"], "generate_ms": round(t["generate"] - t["prefill"], 1)}
     row["decode_tok_s"] = rec["generated"] / (row["generate_ms"] / 1000.0) if row["generate_ms"] > 0 else None
     for line in log_after(server, 0).splitlines():
-        if "n_ctx 8192 takes" in line:
+        if "n_ctx 8192, " in line:
             row["context_vram"] = line.split("takes", 1)[1].split(" of VRAM")[0].strip()
         if " loaded in " in line:
             row["model_load_ms"] = int(line.split("loaded in", 1)[1].split("ms", 1)[0].strip())
@@ -524,7 +604,7 @@ def stage_sweep(ubatch):
     rec["decode_tok_s"] = rec["generated"] / (rec["timings_ms"]["generate"] / 1000.0) if rec["timings_ms"]["generate"] else None
     log = open(server.log, encoding="utf-8", errors="replace").read()
     for line in log.splitlines():
-        if "n_ctx 8192 takes" in line:   # the first two contexts are the startup check
+        if "n_ctx 8192, " in line:   # the first two contexts are the startup check
             rec["context_vram"] = line.split("takes", 1)[1].strip()
         if "model " in line and " loaded in " in line:
             rec["model_load_ms"] = int(line.split("loaded in", 1)[1].split("ms", 1)[0].strip())
@@ -590,6 +670,11 @@ def main():
         stage_ab(c, server, int(os.environ.get("KV_AB_CHARS", "6000")), tag, int(os.environ.get("KV_AB_TURN1", "32")),
                  int(os.environ.get("KV_AB_TURN2", "64")))
         T.check_eq(server.stop(), 0, "exit code after SIGTERM")
+    if what == "ephemeral":
+        tag = os.environ.get("KV_AB_TAG", "ephemeral")
+        c, server = start("ephemeral-" + tag)
+        stage_ephemeral(c, server, int(os.environ.get("KV_AB_CHARS", "6000")), tag)
+        T.check_eq(server.stop(), 0, "exit code after SIGTERM")
     if what == "channels":
         tag = os.environ.get("KV_CHANNELS_TAG", "channels")
         c, server = start("channels-" + tag)
@@ -609,7 +694,7 @@ def main():
     out["checks"] = T.checks
     out["failures"] = list(T.failures)
     # one file per configuration: ab, speed and channels carry their tag
-    tagged = {"ab": os.environ.get("KV_AB_TAG", "ab"), "speed": os.environ.get("KV_SPEED_TAG", "speed"),
+    tagged = {"ab": os.environ.get("KV_AB_TAG", "ab"), "ephemeral": os.environ.get("KV_AB_TAG", "ephemeral"),"speed": os.environ.get("KV_SPEED_TAG", "speed"),
               "channels": os.environ.get("KV_CHANNELS_TAG", "channels")}
     path = os.path.join(RESULTS, "stage2-%s%s%s.json" % (what, "-" + tagged[what] if what in tagged else "", "-fake" if FAKE else ""))
     with open(path, "w") as f:

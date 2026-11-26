@@ -19,6 +19,7 @@ Results: results/raw/kv-server/agent-<stage>-<tag>.json. KV_FAKE=1 runs the scri
 import http.client
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -616,18 +617,152 @@ def stage_long():
             last = c.cont(sid, [T.user("One more word about it.")], c.get(sid).json["etag"], 16)
             check_eq((last.status, last.json["diagnostics"]["prefix_mismatch"]), (200, False), "the session continues after the move")
             out["stats"] = T.stats(c)
-        check_eq(s.stop(), 0, "exit code")
+        # the shutdown writes every state that is not on disk: about 20 s for a state of 5 GiB
+        check_eq(s.signal(signal.SIGTERM, 300), 0, "exit code")
     finally:
         s.close()
     return out
+
+
+DEEP_CAPACITIES = (100000, 200000, 300000, 400000)
+
+
+def stage_deep():
+    """One session that grows to KV_DEEP_TARGET tokens over several GPU jobs. Each job starts the server on the data
+    the job before left (its shutdown wrote the session to disk), brings the session to vram, and adds pieces of
+    KV_DEEP_PIECE tokens as user messages for at most KV_DEEP_BUDGET_S seconds. When a piece does not fit, the
+    context grows to the next of DEEP_CAPACITIES: live, or parked in memory when the two contexts do not fit. Once
+    the target is reached the job measures a turn, an ephemeral turn twice, and the committed turn of the same
+    question at that depth. Results: agent-deep-<KV_BENCH_TAG>-<n>.json, one file per job."""
+    target = int(os.environ.get("KV_DEEP_TARGET", "300000"))
+    piece_tokens = int(os.environ.get("KV_DEEP_PIECE", "20000"))
+    budget_s = float(os.environ.get("KV_DEEP_BUDGET_S", "300"))
+    chars_per_token = 1.0 if FAKE else 3.7
+    data = os.path.join(DATA, "deep")
+    id_file = os.path.join(DATA, "deep-session.txt")
+    resumed = os.path.exists(id_file)
+    flags = list(FLAGS) + (["--fake-vram-mib", "1000000"] if FAKE else ["--model", MODEL])
+    s = T.Server("deep", PORT, *flags, data=data, fresh=not resumed, engine="fake" if FAKE else "llama").start()
+    c = T.Client(s.port)
+    c.timeout = 3600
+    t_start = time.time()
+    out = {"tag": TAG, "flags": FLAGS, "model": MODEL, "target": target, "piece_tokens": piece_tokens, "steps": [], "growth": []}
+
+    def timed(method, path, body=None):
+        t0 = time.time()
+        r = c.call(method, path, body)
+        return r, round((time.time() - t0) * 1000, 1)
+
+    def free_mib():
+        return T.stats(c)["memory"]["vram_free_bytes"] >> 20
+
+    def micro_batches():
+        lines = open(s.log, encoding="utf-8", errors="replace").read().splitlines()
+        return [line.split(": ", 1)[1] for line in lines if " micro-batch " in line and "n_ctx" in line]
+
+    def grow(sid, capacity):
+        row = {"to": capacity, "free_before_mib": free_mib()}
+        g, ms = timed("PATCH", "/sessions/" + sid, {"context_tokens": capacity})
+        row.update({"live_status": g.status, "live_ms": ms})
+        if g.status != 200:
+            row["live_code"] = (g.json.get("error") or {}).get("code")
+            p1, ms1 = timed("PATCH", "/sessions/" + sid, {"tier": "memory"})
+            p2, ms2 = timed("PATCH", "/sessions/" + sid, {"context_tokens": capacity})
+            p3, ms3 = timed("PATCH", "/sessions/" + sid, {"tier": "vram"})
+            row.update({"parked_ms": [ms1, ms2, ms3], "parked_status": [p1.status, p2.status, p3.status],
+                        "parked_code": (p3.json.get("error") or {}).get("code") if p3.status != 200 else None})
+        row["free_after_mib"] = free_mib()
+        row["context_tokens_now"] = c.get(sid).json["context_tokens"]
+        out["growth"].append(row)
+        print("    grow to %d: live %s in %.0f ms%s; free on the fuller GPU %d -> %d MiB" % (
+            capacity, g.status, ms, "" if g.status == 200 else "; parked: memory %.0f ms, resize %.0f ms, vram %s in %.0f ms" % (
+                row["parked_ms"][0], row["parked_ms"][1], row["parked_status"][2] if row["parked_status"][2] == 200 else row["parked_code"],
+                row["parked_ms"][2]), row["free_before_mib"], row["free_after_mib"]))
+        return row["context_tokens_now"] == capacity and c.get(sid).json["tier"] == "vram"
+
+    try:
+        if resumed:
+            sid = open(id_file).read().strip()
+            p, ms = timed("PATCH", "/sessions/" + sid, {"tier": "vram"})
+            check_eq(p.status, 200, "the session comes back to vram from disk: " + p.describe()[:200])
+            out["resume"] = {"ms": ms, "status": p.status, "kv_tokens": p.json.get("kv_tokens")}
+            print("deep: resumed at %s tokens, disk -> vram in %.1f s" % (p.json.get("kv_tokens"), ms / 1000))
+        else:
+            sid = c.put_session(DEEP_CAPACITIES[0]).json["id"]
+            with open(id_file, "w") as f:
+                f.write(sid)
+            print("deep: new session in a context of %d tokens" % DEEP_CAPACITIES[0])
+        i = len(c.get(sid).json["messages"])
+        while time.time() - t_start < budget_s:
+            sess = c.get(sid).json
+            if sess["n_tokens"] >= target:
+                break
+            piece = int(min(piece_tokens, target - sess["n_tokens"] + 64))
+            need = sess["n_tokens"] + piece + 256
+            if need > sess["context_tokens"]:
+                larger = [n for n in DEEP_CAPACITIES if n >= need]
+                if not larger or not grow(sid, larger[0]):
+                    print("    the context does not grow to %s: the fill stops at %d tokens" % (larger[:1], sess["n_tokens"]))
+                    out["stopped_at"] = sess["n_tokens"]
+                    break
+            text = passage(i, int(piece * chars_per_token))
+            r, ms = timed("POST", "/sessions/%s/continuation" % sid,
+                          {"etag": c.get(sid).json["etag"], "messages": [T.user(text + "\n\nReply with one word.")], "max_tokens": 1})
+            check_eq(r.status, 200, "piece %d: %s" % (i, r.describe()[:200]))
+            if r.status != 200:
+                break
+            t = r.json["diagnostics"]["timings_ms"]
+            fed = r.json["usage"]["prompt_tokens"] - r.json["usage"]["cached_tokens"]
+            row = {"piece": i, "tokens_after": c.get(sid).json["n_tokens"], "fed": fed, "ms": ms, "prefill_ms": t["prefill"], "seat_ms": t["seat"],
+                   "tok_s": round(fed / (t["prefill"] / 1000.0), 1) if t["prefill"] > 0 else None, "context_tokens": r.json["context_tokens"]}
+            out["steps"].append(row)
+            print("    piece %d: %d tokens fed at %s tok/s (seat %.0f ms); %d tokens in a context of %d" % (
+                i, fed, row["tok_s"], t["seat"], row["tokens_after"], row["context_tokens"]))
+            i += 1
+        sess = c.get(sid).json
+        out["final"] = {k: sess[k] for k in ("n_tokens", "kv_tokens", "context_tokens", "tier", "checkpoints")}
+        if sess["n_tokens"] >= target and os.environ.get("KV_DEEP_MEASURE", "1") == "1" and time.time() - t_start < budget_s + 60:
+            print("deep: at %d tokens in a context of %d" % (sess["n_tokens"], sess["context_tokens"]))
+            q = [T.user("In two sentences: what is the text above about?")]
+            e1, ms1 = timed("POST", "/sessions/%s/continuation" % sid, {"etag": sess["etag"], "messages": q, "max_tokens": 48, "commit": False})
+            check_eq((e1.status, e1.json.get("committed"), e1.json.get("etag")), (200, False, sess["etag"]), "ephemeral turn: " + e1.describe()[:200])
+            check_eq(c.get(sid).json, sess, "the session is exactly what it was after the ephemeral turn")
+            e2, ms2 = timed("POST", "/sessions/%s/continuation" % sid, {"etag": sess["etag"], "messages": q, "max_tokens": 48, "commit": False})
+            check_eq(e2.json.get("message"), e1.json.get("message"), "the second ephemeral turn gives the reply of the first")
+            n, ms3 = timed("POST", "/sessions/%s/continuation" % sid, {"etag": sess["etag"], "messages": q, "max_tokens": 48})
+            check_eq(n.status, 200, "the committed turn: " + n.describe()[:200])
+            check_eq(n.json.get("message"), e1.json.get("message"), "the committed turn gives the reply of the ephemeral turns")
+            out["at_depth"] = {"ephemeral_ms": [ms1, ms2], "committed_ms": ms3, "ephemeral_timings_ms": e1.json["diagnostics"]["timings_ms"],
+                               "committed_timings_ms": n.json["diagnostics"]["timings_ms"], "reply": e1.json["message"]["content"][:200],
+                               "checkpoints": c.get(sid).json["checkpoints"], "stats": T.stats(c)}
+            print("    ephemeral turns of 48 tokens: %.1f s and %.1f s; the committed turn %.1f s; seat %.0f ms, first token %.0f ms" % (
+                ms1 / 1000, ms2 / 1000, ms3 / 1000, e1.json["diagnostics"]["timings_ms"]["seat"], e1.json["diagnostics"]["timings_ms"]["prefill"]))
+            print("    reply: %r" % e1.json["message"]["content"][:160])
+        out["micro_batches"] = micro_batches()
+        for line in out["micro_batches"]:
+            print("    " + line)
+        t0 = time.time()
+        # the shutdown writes the state to disk: about 20 s for 5 GiB
+        check_eq(s.signal(signal.SIGTERM, 600), 0, "exit code")
+        out["shutdown_ms"] = round((time.time() - t0) * 1000, 1)
+        print("    shutdown (the state to disk) %.1f s" % (out["shutdown_ms"] / 1000))
+    finally:
+        s.close()
+    out["job"] = len([f for f in os.listdir(RESULTS) if f.startswith("agent-deep-%s-" % TAG)]) + 1
+    TAG_FILE[0] = "%s-%d" % (TAG, out["job"])
+    return out
+
+
+TAG_FILE = [None]
 
 
 def main():
     stage = sys.argv[1] if len(sys.argv) > 1 else "agent"
     os.makedirs(RESULTS, exist_ok=True)
     os.makedirs(T.DATA_PARENT, exist_ok=True)
-    result = {"agent": stage_agent, "bench": stage_bench, "edit": stage_edit, "editcost": stage_editcost, "long": stage_long}[stage]()
-    name = "agent-%s-%s%s.json" % (stage, TAG, "-fake" if FAKE else "")
+    result = {"agent": stage_agent, "bench": stage_bench, "edit": stage_edit, "editcost": stage_editcost, "long": stage_long,
+              "deep": stage_deep}[stage]()
+    name = "agent-%s-%s%s.json" % (stage, TAG_FILE[0] or TAG, "-fake" if FAKE else "")
     with open(os.path.join(RESULTS, name), "w", encoding="utf-8") as f:
         json.dump(result, f, indent=1)
     print("%d checks, %d failed; results in %s" % (T.checks, len(T.failures), os.path.join(RESULTS, name)))

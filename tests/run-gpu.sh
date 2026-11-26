@@ -26,6 +26,10 @@
 #                              a never-moved session against one moved through memory and one through disk,
 #                              below the sliding window first, then at micro-batches 64 / 256 / 512, then
 #                              with --state-moves off; then one clean prompt-processing measurement at 64 and 256
+#   tests/run-gpu.sh ephemeral the A/B test of an ephemeral turn and of a cancelled one (tests/gpu_test.py, stage
+#                              ephemeral), with --fused-visit off and with the default kernels
+#   tests/run-gpu.sh deep      one job of the fill of a session to 300,000 tokens through the API (gpu_agent_test.py
+#                              deep): run it until it reports the measurements at the target; deep-reset starts over
 #
 # Each stage leaves its audit trail in results/raw/kv-server/ (kv-<stage>.log/.out/.err/.mon.csv, written
 # by bench/gpu-run.sh) and its measurements in results/raw/kv-server/stage2-<stage>.json (written by
@@ -47,8 +51,15 @@ cd "$HERE"
 
 OUT=$ROOT/results/raw/kv-server
 DATA=/mnt/nvme/optimize/kv-server-data/stage2
+if [[ "$STAGE" == deep ]]; then
+  DATA=/mnt/nvme/optimize/kv-server-data/deep   # kept from job to job; deep-reset removes it
+fi
 mkdir -p "$OUT"
-rm -rf "$DATA"
+if [[ "$STAGE" == deep-reset ]]; then
+  rm -rf /mnt/nvme/optimize/kv-server-data/deep
+elif [[ "$STAGE" != deep ]]; then
+  rm -rf "$DATA"
+fi
 mkdir -p "$DATA"
 export KV_TEST_DATA=$DATA KV_RESULTS=$OUT
 
@@ -176,6 +187,23 @@ case "$STAGE" in
     KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=24576 KV_BENCH_TAG=18k KV_SERVER_FLAGS="" run kv-editcost-18k python3 tests/gpu_agent_test.py editcost
     KV_BENCH_DEPTH=16384 KV_BENCH_CONTEXT=24576 KV_BENCH_TAG=18k-nocheckpoints KV_SERVER_FLAGS="--checkpoints 0" run kv-editcost-18k-nocp python3 tests/gpu_agent_test.py editcost
     ;;
+  ephemeral)
+    # the A/B test of an ephemeral turn: exact kernels, then the default kernels (the fused visit)
+    H="--debug-feed on --debug-verify-state on"
+    KV_AB_TAG=exact KV_SERVER_FLAGS="$H --fused-visit off" run kv-ephemeral-exact python3 tests/gpu_test.py ephemeral
+    KV_AB_TAG=fused KV_SERVER_FLAGS="$H" run kv-ephemeral-fused python3 tests/gpu_test.py ephemeral
+    ;;
+  ephemeral-fused)
+    KV_AB_TAG=fused KV_SERVER_FLAGS="--debug-feed on --debug-verify-state on" run kv-ephemeral-fused python3 tests/gpu_test.py ephemeral
+    ;;
+  deep)
+    # one job of the fill of a session to KV_DEEP_TARGET tokens (default 300000), at most KV_DEEP_BUDGET_S of
+    # filling per job; run it again until the job reports the measurements at the target
+    n=$(ls "$OUT" | grep -c '^kv-deep-.*\.log$')
+    KV_MODEL=/mnt/nvme/optimize/models/variants/Inkling-2-Mini-a1-q8.gguf KV_BENCH_TAG=deep \
+      KV_SERVER_FLAGS="--max-context-tokens 400000 --fused-visit off" run "kv-deep-$((n + 1))" timeout -s INT 590 python3 tests/gpu_agent_test.py deep
+    ;;
+  deep-reset) ;;
   long-sizes)
     # which context capacities fit beside the q8 model, and what growth costs
     KV_MODEL=/mnt/nvme/optimize/models/variants/Inkling-2-Mini-a1-q8.gguf KV_LONG_PART=sizes KV_BENCH_TAG=sizes \
