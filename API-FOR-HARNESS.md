@@ -20,6 +20,8 @@ JSON in and out, `Content-Type: application/json`, bodies up to 64 MiB (`--max-b
 | `POST /sessions/{id}/fork` body `{"etag", "context_tokens"?}` | a new session in `vram` with a copy of the messages and of the KV state; 201 |
 | `DELETE /sessions/{id}/continuation` | cancel the turns of the session; 200 with the session and its etag once they have ended; 409 `not_generating` |
 | `DELETE /sessions/{id}` | end of the conversation; cancels a generation in progress; 204 |
+| `POST /sessions/{id}/fork` body `{"etag", "tier": "memory"\|"disk"}` | a parked copy of the state: no VRAM, no context |
+| `GET /prefix-cache`, `DELETE /prefix-cache`, `DELETE /prefix-cache/{id}` | the stored prompt prefixes (see "A new agent: the prefix cache") |
 | `GET /stats` | sessions per tier, memory in use, queue, cache hit rate, throughput |
 | `GET /health` | `{"status": "ok"}` |
 
@@ -313,6 +315,44 @@ for the second context; nothing was created), 409 `session_busy`, 409 `context_t
 
 With `--fused-visit off` and `--canonical-state on` the fork answers a message exactly as the parent
 would (tested on the model, with the reply of the parent to the same message afterwards).
+
+`"tier": "memory"` or `"disk"` makes the copy parked: the state is copied into host RAM, or written to
+the new session's `state.bin`, and no context is created. The parent may be in any tier that has a state.
+The response has that tier; `PATCH vram` brings the copy into a context when it is needed. 409
+`memory_full` / `disk_full` when the copy does not fit. Use it to keep many branches of a long session
+without VRAM; each parked copy is a whole state (32 KiB per token).
+
+## A new agent: the prefix cache
+
+The first prompt of a Beacon agent is 54,231 tokens, 53,478 of which are the declaration of the tools
+(the template renders `tools` first). A server started with `--prefix-cache-mb` stores the state after the
+tool block the first time any session processes it, and starts every later session with the same tools
+from that state: 0.4 s to load instead of 110 s to process. Nothing in the requests changes. The turn's
+`diagnostics.prefix_cache` says what happened:
+`{"hit": true, "kind": "whole", "tokens": 53478, "entry": "<id>", "created": null, "load_ms": 410}`.
+`usage.cached_tokens` counts the tokens from the cache. `kind: "rung"` (with `--prefix-rung`): the
+tool lists share only the first part; the session started from the nearest snapshot below it and
+processed the rest.
+
+What the client must keep stable for a hit:
+
+1. **The tools, byte for byte and in order, before anything else.** The cache key is the token ids of the
+   tool block. A tool added, removed, reordered or reworded changes every token after it: with
+   `--prefix-rung N` the part before the change is still used (rounded down to a multiple of N); without it,
+   nothing. Put the tools that differ between agents (the sandbox tools) after the ones that all agents
+   share, in a fixed order, and keep the whole list identical for agents of the same kind.
+2. **`thinking.effort`.** It is rendered after the tools and does not change the tool block, but it
+   does change what follows: the same entry serves any effort.
+3. **Volatile text after the tools.** The system message (name, ids, dates, project fields) comes after the
+   tool block in the prompt, so it may differ for every agent. Do not put anything that varies (a clock, a
+   session id) into a tool description.
+4. **The micro-batch.** An entry made by a session with micro-batch 64 serves sessions of capacity up to
+   174,762 tokens; larger capacities have a smaller micro-batch and their own entries.
+
+`GET /prefix-cache` lists the entries (`kv_tokens`, `state_bytes`, `rungs`, `stored`: `ram`, `ram+disk`,
+`disk`, `hits`) and the counters; `DELETE /prefix-cache/{id}` removes one (the next session that needs it
+processes the prefix again and stores it). A turn that makes an entry pays one state save (about 1.2 s
+at 1.7 GiB) on the engine thread.
 
 ## A side request on a long conversation: `"commit": false`
 

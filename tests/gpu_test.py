@@ -434,7 +434,7 @@ def synthetic_tools(n):
     return tools
 
 
-def prefix_turn(c, sid, system, tools, question, label, max_tokens=24):
+def prefix_turn(c, sid, system, tools, question, label, max_tokens=24, drop=False):
     """A first turn with a system message and tools. Returns the response."""
     before = c.get(sid).json
     t0 = time.time()
@@ -451,6 +451,8 @@ def prefix_turn(c, sid, system, tools, question, label, max_tokens=24):
     print("    %-22s prompt %6d  cached %6d  prefill %8.0f ms  load %6.0f ms  prefix_cache %s" %
           (label, r.json["usage"]["prompt_tokens"], d["cached_tokens"], d["timings_ms"]["prefill"], d["prefix_cache"]["load_ms"],
            ("%s %d" % (d["prefix_cache"]["kind"], d["prefix_cache"]["tokens"])) if d["prefix_cache"]["hit"] else "miss"))
+    if drop:
+        c.call("DELETE", "/sessions/" + sid)   # the contexts of 71,680 tokens are big: one at a time
     return r.json
 
 
@@ -525,6 +527,7 @@ def stage_prefixbench(c, server, tag):
     (KV_PREFIX_META: a copy of a session record): its tools and its system text; B has another system text; D the
     tools without the last one; C the tools without the sandbox tools."""
     meta = json.load(open(os.environ["KV_PREFIX_META"]))
+    c.timeout = 580   # a cold first prompt of 54,000 tokens takes two minutes
     tools = meta["options"]["tools"]
     system = meta["messages"][0]["content"]
     question = meta["messages"][1]["content"]
@@ -534,14 +537,14 @@ def stage_prefixbench(c, server, tag):
     c.call("DELETE", "/prefix-cache")
     out = {"tag": tag, "server_flags": list(SERVER_FLAGS)}
     rows = {}
-    rows["cold"] = prefix_turn(c, new(), system, tools, question, "bench-%s-A-cold" % tag, 16)
-    rows["warm"] = prefix_turn(c, new(), system_b, tools, question, "bench-%s-B-warm" % tag, 16)
-    rows["warm_same"] = prefix_turn(c, new(), system, tools, question, "bench-%s-A-warm-same" % tag, 16)
-    rows["last_tool"] = prefix_turn(c, new(), system, tools[:-1], question, "bench-%s-D-without-last-tool" % tag, 16)
+    rows["cold"] = prefix_turn(c, new(), system, tools, question, "bench-%s-A-cold" % tag, 16, drop=True)
+    rows["warm"] = prefix_turn(c, new(), system_b, tools, question, "bench-%s-B-warm" % tag, 16, drop=True)
+    rows["warm_same"] = prefix_turn(c, new(), system, tools, question, "bench-%s-A-warm-same" % tag, 16, drop=True)
+    rows["last_tool"] = prefix_turn(c, new(), system, tools[:-1], question, "bench-%s-D-without-last-tool" % tag, 16, drop=True)
     if os.environ.get("KV_PREFIX_SANDBOXLESS", "1") == "1":
         less = [t for t in tools if t["name"] not in sandbox]
-        rows["sandboxless_cold"] = prefix_turn(c, new(), system, less, question, "bench-%s-C-cold" % tag, 16)
-        rows["sandboxless_warm"] = prefix_turn(c, new(), system_b, less, question, "bench-%s-C-warm" % tag, 16)
+        rows["sandboxless_cold"] = prefix_turn(c, new(), system, less, question, "bench-%s-C-cold" % tag, 16, drop=True)
+        rows["sandboxless_warm"] = prefix_turn(c, new(), system_b, less, question, "bench-%s-C-warm" % tag, 16, drop=True)
     out["cache"] = c.call("GET", "/prefix-cache").json
     out["stats"] = c.call("GET", "/stats").json
     out["rows"] = {k: (v and {"prompt_tokens": v["usage"]["prompt_tokens"], "cached_tokens": v["usage"]["cached_tokens"],
