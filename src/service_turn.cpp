@@ -322,6 +322,10 @@ Service::StartOutcome Service::start(Work & w) {
                      (same_tools ? "" : " (the options of the prompt changed)") + ": " + std::to_string(w.common) +
                      " tokens in common, " + std::to_string(w.next) + " kept from a snapshot");
         }
+        // A context that holds nothing starts from the cache of shared prefixes when it can.
+        if (r.commit && cfg_.state_moves && prefix_->enabled() && w.next == 0) {
+            seat_from_cache(w, r.options);
+        }
         w.reused = w.next;
         // Where the prompt gets a snapshot while it is processed: after the system messages that open
         // the conversation (what a compacted conversation keeps), and every --checkpoint-interval tokens.
@@ -330,7 +334,7 @@ Service::StartOutcome Service::start(Work & w) {
             while (system_count < all.size() && all[system_count].role == Role::system) {
                 system_count++;
             }
-            if (w.next == 0 && system_count > 0 && system_count < all.size()) {
+            if ((w.next == 0 || w.cache_loaded) && system_count > 0 && system_count < all.size()) {
                 const std::vector<Message> opening(all.begin(), all.begin() + std::ptrdiff_t(system_count));
                 const std::vector<Token> head = engine_.render_prompt(opening, r.options, false).tokens;
                 const size_t shared = size_t(std::mismatch(head.begin(), head.end(), w.prompt.tokens.begin(), w.prompt.tokens.end()).first - head.begin());
@@ -389,7 +393,17 @@ void Service::abandon(Work & w) {
         const std::unique_lock lk(s.mutex);
         if (w.fed && s.ctx) {
             bool restored = false;
-            if (s.data.held == 0) {
+            if (w.cache_loaded) {
+                // the context holds a state of the cache, which the record does not describe
+                engine_.clear(s.ctx);
+                if (s.data.held != 0) {
+                    s.data.held = 0;
+                    forget_all_checkpoints(s);
+                    record(s, "rewound", Tier::vram, "a turn ended while it processed a prompt that started from the prefix cache: kv_tokens is now 0");
+                    persist(s);
+                }
+                restored = true;
+            } else if (s.data.held == 0) {
                 engine_.clear(s.ctx);
                 restored = true;
             } else if (w.pre_state) {
@@ -594,6 +608,12 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
                                {"malformed_tool_calls", malformed},
                                {"dropped_tool_calls", dropped},
                                {"unparsed", reply.unparsed},
+                               {"prefix_cache", Json{{"hit", w.cache_loaded},
+                                                      {"kind", w.cache_loaded ? Json(w.cache_whole ? "whole" : "rung") : Json(nullptr)},
+                                                      {"tokens", w.cache_hit_tokens},
+                                                      {"entry", w.cache_source ? Json(w.cache_source->id) : Json(nullptr)},
+                                                      {"created", w.cache_created.empty() ? Json(nullptr) : Json(w.cache_created)},
+                                                      {"load_ms", w.t_cache}}},
                                {"timings_ms", Json{{"queue", ms_between(w.queued_at, w.started_at)},
                                                     {"seat", w.t_seat},
                                                     {"snapshot", w.t_snapshot},
@@ -763,6 +783,9 @@ bool Service::round() {
             if (!w->marks.empty() && w->marks.front() < w->next + n) {
                 n = w->marks.front() - w->next;   // the evaluation ends at the mark
             }
+            if (!w->cache_marks.empty() && w->cache_marks.front() < w->next + n) {
+                n = w->cache_marks.front() - w->next;
+            }
             items.push_back(Item{w, Feed{w->s->ctx, w->prompt.tokens.data() + w->next, n, w->next + n == w->prompt.tokens.size()}});
         }
     }
@@ -809,6 +832,10 @@ bool Service::round() {
                         c.held = w.next;
                         c.snapshot = engine_.snapshot(w.s->ctx);
                         w.fresh.push_back(std::move(c));
+                    }
+                    if (!w.cache_marks.empty() && w.cache_marks.front() == w.next) {
+                        w.cache_marks.erase(w.cache_marks.begin());
+                        run_cache_mark(w);
                     }
                 }
                 after_feed(w, item.feed.logits);

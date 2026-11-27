@@ -34,6 +34,7 @@
 #include "engine.h"
 #include "engine_thread.h"
 #include "headers.h"
+#include "prefix_cache.h"
 #include "prompt_order.h"
 #include "store.h"
 #include "validate.h"
@@ -63,6 +64,9 @@ struct ServiceConfig {
     uint64_t checkpoint_budget = uint64_t(16) << 30;    // bytes of all checkpoints; the oldest go first
     uint32_t checkpoint_interval = 0;                   // tokens between two checkpoints while a prompt is processed; 0: none of these
     uint32_t checkpoint_session_share = 50;             // percent of the budget that the checkpoints of one session may hold
+    // The states of the prefixes that sessions share (the declaration of the tools): a new session, or
+    // one that is processed again, starts from one instead of processing the prefix. Off unless a budget is set.
+    PrefixCacheConfig prefix_cache;
 };
 
 // What a turn is asked to do: new messages for one session, under an etag precondition.
@@ -183,6 +187,9 @@ public:
     // Queues a turn. Throws 429 queue_full or 503 shutting_down. Everything else is reported by the turn.
     TurnPtr submit(TurnRequest request);
     Json stats();   // GET /stats
+    Json prefix_cache_status();                     // GET /prefix-cache
+    size_t prefix_cache_clear();                    // DELETE /prefix-cache: the number of entries removed
+    void prefix_cache_remove(const std::string & id);   // DELETE /prefix-cache/{id}; 404 when there is none
 
 private:
     struct Session {
@@ -243,6 +250,16 @@ private:
         size_t common = SIZE_MAX;      // prefix_mismatch: how many tokens the prompt shares with the stored stream
         bool fed = false;              // the context no longer holds what the record says
         uint32_t skipped = 0;          // rounds in which another prompt took the chunk (prompt_order.h)
+        // the prefix cache (prefix_cache.h)
+        size_t cache_boundary = 0;                      // the end of the prefix this prompt may store; 0: none
+        std::vector<size_t> cache_marks;                // rungs and the boundary, where the context goes through a snapshot and back
+        std::vector<PrefixCache::Rung> cache_rungs;     // the snapshots taken at the rungs so far (and inherited ones)
+        PrefixCache::EntryPtr cache_source;             // the entry the context was started from
+        bool cache_loaded = false;                      // the context holds a state of the cache, not what the record says
+        size_t cache_hit_tokens = 0;
+        bool cache_whole = false;
+        std::string cache_created;                      // id of the entry this turn stored
+        double t_cache = 0;                             // ms: lookup, state load and rollback
         bool created_context = false;  // the session had no context before this turn
         StateSource source = StateSource::reused;
         size_t held_before = 0;
@@ -309,6 +326,14 @@ private:
     void abandon(Work & w);   // the turn ends without a reply: the context goes back to the record
     uint32_t chunk(ContextId ctx) const;
 
+    // The prefix cache, on the engine thread.
+    // The tokens at the start of `prompt` that every prompt with these options shares (the declaration of the tools).
+    size_t prefix_boundary(const PromptOptions & options, const std::string & key, const std::vector<Token> & prompt);
+    // Starts the empty context of `w` from the entry that covers most of its prompt; plans the marks of the rest.
+    void seat_from_cache(Work & w, const PromptOptions & options);
+    // The context goes through a snapshot and back (so that a prefix does not depend on whether it was cached), and at the boundary the state is stored.
+    void run_cache_mark(Work & w);
+
     Engine & engine_;
     Store & store_;
     const ServiceConfig cfg_;
@@ -334,6 +359,9 @@ private:
         double prefill_s = 0, decode_s = 0, decode_wall_s = 0;
         uint64_t evaluations = 0;
     } counters_;
+
+    std::unique_ptr<PrefixCache> prefix_;
+    std::map<std::string, std::vector<Token>> boundary_probe_;   // by prompt key: the prompt of the options with a probe message
 
     EngineThread thread_;   // last: it runs round(), which uses everything above
 };

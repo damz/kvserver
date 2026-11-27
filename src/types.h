@@ -111,6 +111,7 @@ struct ReplaceMessagesRequest {
 struct ForkRequest {
     std::optional<std::string> etag;
     std::optional<uint32_t> context_tokens;   // not set: the capacity of the parent
+    std::optional<Tier> tier;                 // not set (or vram): the copy is live; memory or disk: a parked copy, no VRAM
 };
 
 struct Issue {

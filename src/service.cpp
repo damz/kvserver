@@ -23,13 +23,20 @@ Json messages_json(const std::vector<Json> & messages) {
 }   // namespace
 
 Service::Service(Engine & engine, Store & store, ServiceConfig config)
-    : engine_(engine), store_(store), cfg_(std::move(config)), model_tag_(engine.tag()), thread_([this] { return round(); }) {}
+    : engine_(engine), store_(store), cfg_(std::move(config)), model_tag_(engine.tag()),
+      prefix_([&] {
+          PrefixCacheConfig c = cfg_.prefix_cache;
+          c.engine_tag = model_tag_;
+          return std::make_unique<PrefixCache>(std::move(c));
+      }()),
+      thread_([this] { return round(); }) {}
 
 Service::~Service() = default;
 
 // ---- lifecycle --------------------------------------------------------------------------------
 
 void Service::open() {
+    prefix_->open();
     for (const std::string & id : store_.list_sessions()) {
         std::string why;
         std::optional<SessionData> data = store_.read_meta(id, why);
@@ -151,6 +158,7 @@ void Service::shutdown() {
                 all.push_back(s);
             }
         }
+        prefix_->close();
         for (const SessionPtr & s : all) {
             try {
                 const std::unique_lock lk(s->mutex);
@@ -299,7 +307,7 @@ uint64_t Service::disk_bytes() const {
     for (const auto & [id, s] : sessions_) {
         total += s->on_disk && s->data.state ? s->data.state->bytes : 0;
     }
-    return total;
+    return total + prefix_->disk_bytes();
 }
 
 // ---- create, read, delete -----------------------------------------------------------------------
@@ -666,6 +674,22 @@ Json Service::patch_session(const std::string & id, const PatchSessionRequest & 
 
 // ---- statistics -----------------------------------------------------------------------------------
 
+Json Service::prefix_cache_status() {
+    return thread_.run([&] { return prefix_->to_json(); });
+}
+
+size_t Service::prefix_cache_clear() {
+    return thread_.run([&] { return prefix_->clear(); });
+}
+
+void Service::prefix_cache_remove(const std::string & id) {
+    thread_.run([&] {
+        if (!prefix_->erase(id)) {
+            throw ApiError(404, "prefix_not_found", "there is no prefix cache entry " + id);
+        }
+    });
+}
+
 Json Service::stats() {
     return thread_.run([&] {
         std::map<std::string, size_t> tiers{{"vram", 0}, {"memory", 0}, {"disk", 0}, {"none", 0}};
@@ -700,8 +724,12 @@ Json Service::stats() {
                                  {"decode_tokens_per_second_engine", rate(double(c.completion_tokens), c.decode_wall_s)},
                                  {"evaluations", c.evaluations}}},
             {"memory", Json{{"vram_contexts_bytes", vram}, {"vram_free_bytes", pic.available}, {"vram_total_bytes", pic.total},
-                             {"ram_states_bytes", ram_bytes()}, {"disk_states_bytes", disk_bytes()},
-                             {"checkpoints_bytes", checkpoint_bytes()}, {"checkpoints_disk_bytes", checkpoint_disk_bytes()}}},
+                             {"ram_states_bytes", ram_bytes()}, {"disk_states_bytes", disk_bytes() - prefix_->disk_bytes()},
+                             {"checkpoints_bytes", checkpoint_bytes()}, {"checkpoints_disk_bytes", checkpoint_disk_bytes()},
+                             {"prefix_cache_ram_bytes", prefix_->ram_bytes()}, {"prefix_cache_disk_bytes", prefix_->disk_bytes()}}},
+            {"prefix_cache", Json{{"enabled", prefix_->enabled()}, {"entries", prefix_->size()}, {"hits", prefix_->hits},
+                                   {"partial_hits", prefix_->partial_hits}, {"misses", prefix_->misses}, {"created", prefix_->created},
+                                   {"evicted", prefix_->evicted}, {"tokens_saved", prefix_->tokens_saved}}},
             {"states_lost", c.states_lost}};
     });
 }

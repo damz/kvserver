@@ -304,7 +304,7 @@ def scenario_openapi(c):
     matches(error, schemas["Error"], "error")
     matches(error["error"]["details"][0], schemas["ErrorDetail"], "error detail")
     # the routes and their documented status codes
-    check_eq(sorted(doc["paths"].keys()), ["/health", "/sessions", "/sessions/{id}", "/sessions/{id}/continuation", "/sessions/{id}/fork", "/sessions/{id}/messages", "/stats"],
+    check_eq(sorted(doc["paths"].keys()), ["/health", "/prefix-cache", "/prefix-cache/{id}", "/sessions", "/sessions/{id}", "/sessions/{id}/continuation", "/sessions/{id}/fork", "/sessions/{id}/messages", "/stats"],
              "the paths")
     matches(c.call("GET", "/stats").json, schemas["Stats"], "stats")
     check_eq(sorted(doc["paths"]["/sessions/{id}/continuation"]["post"]["responses"].keys()), ["200", "default"], "continuation responses")
@@ -1540,9 +1540,70 @@ def scenario_rewrite(c):
     is_error(c.call("POST", "/sessions/%s/fork" % parent, {"etag": EMPTY_ETAG}), 412, "precondition_failed")
     is_error(c.call("POST", "/sessions/%s/fork" % parent), 428, "precondition_required")
     is_error(c.call("POST", "/sessions/%s/fork" % sid2, {"etag": c.get(sid2).json["etag"]}), 409, "not_resident")
-    is_error(c.call("POST", "/sessions/%s/fork" % parent, {"etag": "x", "tier": "vram"}), 422, "validation_failed")
+    is_error(c.call("POST", "/sessions/%s/fork" % parent, {"etag": "x", "tier": "gpu"}), 422, "validation_failed")
     is_error(c.call("GET", "/sessions/%s/fork" % parent), 405, "method_not_allowed")
     check(stats(c)["memory"]["checkpoints_bytes"] > 0, "GET /stats shows the RAM of the checkpoints")
+
+
+def scenario_fork_tiers(c):
+    print("fork: a parked copy in memory or on disk, no VRAM")
+    parent = c.put_session().json["id"]
+    c.cont(parent, [{"role": "system", "content": "You are a careful assistant."}, user("first question")], EMPTY_ETAG, 8)
+    c.turn(parent, "second question")
+    p = c.get(parent).json
+    for tier in ("memory", "disk"):
+        r = c.call("POST", "/sessions/%s/fork" % parent, {"etag": p["etag"], "tier": tier})
+        check_eq(r.status, 201, "fork to %s: %s" % (tier, r.describe()))
+        child = r.json
+        check_eq((child["tier"], child["etag"], child["kv_tokens"]), (tier, p["etag"], p["kv_tokens"]), "the %s copy has the conversation and the state" % tier)
+        check_eq(child["state"], c.get(parent).json["state"] or child["state"], "its state is described")
+        check_eq(c.get(parent).json["etag"], p["etag"], "the parent is untouched")
+        back = c.patch(child["id"], "vram")
+        check_eq((back.status, back.json["tier"]), (200, "vram"), "the %s copy comes back to vram" % tier)
+        side = c.turn(child["id"], "summarize")
+        check_eq((side.status, side.json["usage"]["cached_tokens"]), (200, p["kv_tokens"]), "a turn on the %s copy is served from the copied state" % tier)
+    # a copy of a parked parent
+    c.patch(parent, "disk")
+    r = c.call("POST", "/sessions/%s/fork" % parent, {"etag": p["etag"], "tier": "memory"})
+    check_eq((r.status, r.json["tier"]), (201, "memory"), "a parked parent is copied from its parked state")
+    check_eq(c.get(parent).json["tier"], "disk", "the parent stays where it was")
+    r = c.call("POST", "/sessions/%s/fork" % parent, {"etag": p["etag"]})
+    is_error(r, 409, "not_resident")
+
+
+def scenario_prefix_cache(c):
+    print("prefix cache: a new session starts from the stored prefix; partial matches go back to a rung; the endpoints")
+    tools = [{"name": "tool_number_%d" % i, "description": "d", "parameters": {"type": "object"}} for i in range(30)]
+    fewer = tools[:15] + tools[16:]
+    def first(tools_, system_text, question):
+        sid = c.put_session(16384).json["id"]
+        return c.cont(sid, [{"role": "system", "content": system_text}, user(question)], EMPTY_ETAG, 8, tools=tools_)
+    a = first(tools, "You are agent one.", "hello")
+    check_eq((a.status, a.json["diagnostics"]["prefix_cache"]["hit"]), (200, False), "the first session finds nothing: " + a.describe()[:200])
+    created = a.json["diagnostics"]["prefix_cache"]["created"]
+    check(created is not None and len(created) == 64, "it stored its prefix")
+    b = first(tools, "You are another agent, with other words.", "something else")
+    pc = b.json["diagnostics"]["prefix_cache"]
+    check_eq((pc["hit"], pc["kind"], pc["entry"]), (True, "whole", created), "the second session starts from it")
+    check_eq(b.json["usage"]["cached_tokens"], pc["tokens"], "cached_tokens is the prefix")
+    same = first(tools, "You are agent one.", "hello")
+    check_eq((same.json["message"], same.json["etag"]), (a.json["message"], a.json["etag"]), "the same conversation gives the same reply and etag from the cache")
+    part = first(fewer, "You are agent one.", "hello")
+    pp = part.json["diagnostics"]["prefix_cache"]
+    check_eq((pp["hit"], pp["kind"]), (True, "rung"), "the tools without one tool start from a rung")
+    check(0 < pp["tokens"] < pc["tokens"] and pp["tokens"] % 32 == 0, "the rung is a multiple of the spacing below the shared part")
+    listing = c.call("GET", "/prefix-cache")
+    check_eq(listing.status, 200, "GET /prefix-cache")
+    check_eq(len(listing.json["entries"]), 2, "two entries")
+    check(listing.json["entries"][0]["rungs"], "the entries have rungs")
+    st = stats(c)["prefix_cache"]
+    check_eq((st["hits"], st["partial_hits"], st["created"]), (2, 1, 2), "GET /stats counts hits, partial hits and entries")
+    check_eq(c.call("DELETE", "/prefix-cache/" + created).status, 204, "DELETE an entry")
+    is_error(c.call("DELETE", "/prefix-cache/" + created), 404, "prefix_not_found")
+    is_error(c.call("PUT", "/prefix-cache"), 405, "method_not_allowed")
+    r = c.call("DELETE", "/prefix-cache")
+    check_eq((r.status, r.json["removed"]), (200, 1), "DELETE empties the cache")
+    check_eq(c.call("GET", "/prefix-cache").json["entries"], [], "empty")
 
 
 def scenario_queue(c):
@@ -1573,7 +1634,7 @@ def scenario_queue(c):
     check_eq(stats(c)["turns"]["queue_rejections"], 1, "the rejection is counted")
     check_eq(c.get(d).json["n_messages"], 0, "the refused request changed nothing")
     st = stats(c)
-    check_eq(sorted(st.keys()), ["limits", "memory", "model", "sessions", "state_source", "states_lost", "throughput", "tokens", "turns"], "members of GET /stats")
+    check_eq(sorted(st.keys()), ["limits", "memory", "model", "prefix_cache", "sessions", "state_source", "states_lost", "throughput", "tokens", "turns"], "members of GET /stats")
     check_eq((st["limits"]["max_active"], st["limits"]["max_queue"]), (1, 1), "GET /stats shows the limits")
     check_eq(c.call("GET", "/health").json, {"status": "ok"}, "GET /health")
 
@@ -1685,6 +1746,10 @@ def main():
         scenario_snapshots(start("snapshots", "--canonical-state", "on", "--checkpoints", "2", "--fake-snapshot-kib", "4", *roomy))
     if wants("rewrite") or wants("fork"):
         scenario_rewrite(start("rewrite", "--canonical-state", "on", *roomy))
+    if wants("fork") or wants("prefix"):
+        scenario_fork_tiers(start("forktiers", "--canonical-state", "on", *roomy))
+    if wants("prefix"):
+        scenario_prefix_cache(start("prefix", "--canonical-state", "on", "--prefix-cache-mb", "64", "--prefix-min-tokens", "16", "--prefix-rung", "32", *roomy))
     if wants("turns"):
         scenario_concurrent_turns(start("turns", "--fake-step-us", "1000", "--prefill-chunk", "32", *roomy))
     if wants("queue"):

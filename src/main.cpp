@@ -75,6 +75,11 @@ struct Options {
     int checkpoint_session_share = 50;
     std::string kv_type = "f16";
     std::vector<float> tensor_split;
+    int64_t prefix_cache_mib = 0;
+    int64_t prefix_cache_disk_mib = 0;
+    int prefix_rung = 0;
+    int prefix_min_tokens = 4096;
+    bool prefix_lookup = true;
     bool fused_visit = true;
     std::optional<bool> canonical_given;
     std::optional<int> checkpoints_given;
@@ -109,6 +114,14 @@ void usage(std::ostream & out) {
            "  --checkpoint-budget-mb N   RAM for the snapshots of all sessions (default 16384); the least valuable go first\n"
            "  --checkpoint-session-share P  percent of that budget one session may hold (default 50)\n"
            "  --checkpoint-interval N    also take a checkpoint every N tokens while a prompt is processed (default 0: no)\n"
+           "  --prefix-cache-mb N        host RAM for the states of shared prompt prefixes (default 0: no prefix cache). A new\n"
+           "                             session whose prompt begins with a stored prefix (the declaration of the tools) loads\n"
+           "                             its state and processes only the rest. One state is 164 MiB + 32 KiB per token\n"
+           "  --prefix-cache-disk-mb N   disk for the same states (default 0: none); counted in the disk tier's total\n"
+           "  --prefix-rung N            also keep a snapshot every N tokens of the prefix (default 0: none): a prompt that\n"
+           "                             shares only the first part of a stored prefix goes back to the nearest rung\n"
+           "  --prefix-min-tokens N      a prefix shorter than this is not stored (default 4096)\n"
+           "  --prefix-lookup on|off     test hook: off stores prefixes and never uses them\n"
            "  --pid-file PATH            the process id is written there when the server is ready to listen, and removed at the end\n"
            "  --max-body-mb N            largest request body (default 64); beyond: 413 payload_too_large\n"
            "  --max-queue N              turns that may wait (default 64); beyond: 429 queue_full\n"
@@ -222,6 +235,16 @@ Options parse_options(int argc, char ** argv) {
             o.checkpoint_session_share = int(parse_int(value(), arg, 1, 100));
         } else if (arg == "--checkpoint-interval") {
             o.checkpoint_interval = int(parse_int(value(), arg, 0, 1 << 20));
+        } else if (arg == "--prefix-cache-mb") {
+            o.prefix_cache_mib = parse_int(value(), arg, 0, int64_t(1) << 30);
+        } else if (arg == "--prefix-cache-disk-mb") {
+            o.prefix_cache_disk_mib = parse_int(value(), arg, 0, int64_t(1) << 30);
+        } else if (arg == "--prefix-rung") {
+            o.prefix_rung = int(parse_int(value(), arg, 0, 1 << 24));
+        } else if (arg == "--prefix-min-tokens") {
+            o.prefix_min_tokens = int(parse_int(value(), arg, 1, 1 << 24));
+        } else if (arg == "--prefix-lookup") {
+            o.prefix_lookup = parse_switch(value(), arg);
         } else if (arg == "--pid-file") {
             o.pid_file = value();
         } else if (arg == "--kv-type") {
@@ -345,6 +368,14 @@ int run(const Options & o) {
     cfg.checkpoint_budget = uint64_t(o.checkpoint_budget_mib) << 20;
     cfg.checkpoint_interval = uint32_t(o.checkpoint_interval);
     cfg.checkpoint_session_share = uint32_t(o.checkpoint_session_share);
+    if (!o.batching) {   // the states of a sequence of the shared context are not verified
+        cfg.prefix_cache.dir = o.data / "prefix";
+        cfg.prefix_cache.ram_budget = uint64_t(o.prefix_cache_mib) << 20;
+        cfg.prefix_cache.disk_budget = uint64_t(o.prefix_cache_disk_mib) << 20;
+        cfg.prefix_cache.rung = uint32_t(o.prefix_rung);
+        cfg.prefix_cache.min_tokens = uint32_t(o.prefix_min_tokens);
+        cfg.prefix_cache.lookup = o.prefix_lookup;
+    }
     Service service(*engine, store, cfg);
     service.open();
 

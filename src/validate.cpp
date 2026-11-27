@@ -459,7 +459,7 @@ ForkRequest validate_fork(const Json & body, const Limits & limits, Validator & 
     if (!v.is_object(body, "")) {
         return r;
     }
-    v.reject_unknown(body, {"etag", "context_tokens"}, "");
+    v.reject_unknown(body, {"etag", "context_tokens", "tier"}, "");
     if (const Json * e = field(body, "etag")) {
         std::string s;
         if (v.get_string(*e, "etag", s)) {
@@ -470,6 +470,20 @@ ForkRequest validate_fork(const Json & body, const Limits & limits, Validator & 
         int64_t n = 0;
         if (v.get_int(*capacity, "context_tokens", limits.min_context_tokens, limits.max_context_tokens, n)) {
             r.context_tokens = uint32_t(n);
+        }
+    }
+    if (const Json * tier = field(body, "tier")) {
+        std::string s;
+        if (v.get_string(*tier, "tier", s)) {
+            if (s == "vram") {
+                r.tier = Tier::vram;
+            } else if (s == "memory") {
+                r.tier = Tier::memory;
+            } else if (s == "disk") {
+                r.tier = Tier::disk;
+            } else {
+                v.fail("tier", "enum", "must be one of: vram, memory, disk");
+            }
         }
     }
     return r;

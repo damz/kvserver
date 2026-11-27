@@ -435,7 +435,11 @@ Json Service::fork(const std::string & id, const ForkRequest & request, const st
         }
         const std::shared_lock lk(parent->mutex);
         check_precondition(*parent, request.etag, if_match);
-        if (parent->tier() != Tier::vram) {
+        const bool parked = request.tier && *request.tier != Tier::vram;
+        // A live copy is made from the parent's context. A parked copy is made from whatever state the parent
+        // has, in any tier, and takes no VRAM; a parent without a state is not copied.
+        const bool copyable = parked ? parent->tier() != Tier::none : parent->tier() == Tier::vram;
+        if (!copyable) {
             not_resident(parent->tier());
         }
         const SessionData & from = parent->data;
@@ -454,8 +458,53 @@ Json Service::fork(const std::string & id, const ForkRequest & request, const st
         child->data.usage = Usage{};
         child->data.history.clear();
         child->data.state.reset();
+        child->data.snapshots.clear();
         child->data.tier = Tier::vram;
-        if (parent->ctx) {
+        if (parked) {
+            std::vector<uint8_t> blob;
+            if (from.held > 0) {
+                if (!cfg_.state_moves) {
+                    throw ApiError(400, "fork_not_supported", "a parked copy is a saved state, and this server does not use saved states (--state-moves off)");
+                }
+                if (parent->ctx) {
+                    blob = engine_.save_state(parent->ctx);
+                } else if (!parent->blob.empty()) {
+                    blob = parent->blob;
+                } else {
+                    blob = store_.read_state(id);
+                    if (describe_state(blob) != from.state) {
+                        throw ApiError(409, "state_lost", "state.bin of session " + id + " does not match its record; nothing was copied");
+                    }
+                }
+            }
+            if (*request.tier == Tier::memory && cfg_.memory_budget > 0 && ram_bytes() + blob.size() > cfg_.memory_budget) {
+                throw ApiError(409, "memory_full",
+                               "the copy of " + std::to_string(blob.size()) + " bytes does not fit into the RAM budget (" + std::to_string(ram_bytes()) +
+                                   " of " + std::to_string(cfg_.memory_budget) + " bytes in use). Nothing was changed.")
+                    .retry_after(1);
+            }
+            if (*request.tier == Tier::disk && cfg_.disk_budget > 0 && disk_bytes() + blob.size() > cfg_.disk_budget) {
+                throw ApiError(409, "disk_full",
+                               "the copy of " + std::to_string(blob.size()) + " bytes does not fit into the disk budget (" + std::to_string(disk_bytes()) +
+                                   " of " + std::to_string(cfg_.disk_budget) + " bytes in use). Nothing was changed.")
+                    .retry_after(1);
+            }
+            if (!blob.empty()) {
+                child->data.state = describe_state(blob);
+            }
+            if (*request.tier == Tier::disk && !blob.empty()) {
+                store_.create_session(child->data.id);
+                try {
+                    store_.write_state(child->data.id, blob);
+                } catch (...) {
+                    store_.remove_session(child->data.id);
+                    throw;
+                }
+                child->on_disk = true;
+            } else if (!blob.empty()) {
+                child->blob = std::move(blob);
+            }
+        } else if (parent->ctx) {
             // the copy: the state of the parent's context, serialized and loaded into a context of the fork.
             // Serializing reads the parent's context and changes nothing in it.
             const ContextId fresh = create_context(context_tokens);   // 409 vram_full, nothing changed
@@ -478,8 +527,11 @@ Json Service::fork(const std::string & id, const ForkRequest & request, const st
             guard.keep = true;
         }
         record(*child, "forked", Tier::none, "from " + id);
+        child->data.tier = child->tier();
         try {
-            store_.create_session(child->data.id);
+            if (!child->on_disk) {
+                store_.create_session(child->data.id);
+            }
             store_.write_meta(child->data);
         } catch (...) {
             discard_context(*child);

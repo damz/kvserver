@@ -72,6 +72,11 @@ messages` and in a fork), data and logs under `/mnt/nvme/optimize/kv-server-data
 | `--checkpoint-budget-mb N` | `16384` | host RAM for the snapshots of all sessions; the least valuable go first |
 | `--checkpoint-session-share P` | `50` | percent of the snapshot budget one session may hold |
 | `--checkpoint-interval N` | `0` | also take a snapshot every N tokens while a prompt is processed |
+| `--prefix-cache-mb N` | `0` (off) | host RAM for the states of shared prompt prefixes (see "Prefix cache"). One state is 164 MiB + 32 KiB per token: 1.7 GiB at 52,000 tokens |
+| `--prefix-cache-disk-mb N` | `0` | disk for the same states; written in the background, read again after a restart; counted in the total of the disk tier |
+| `--prefix-rung N` | `0` | also keep a snapshot every N tokens of the prefix, so that a prompt that shares only the first part of it still saves that part |
+| `--prefix-min-tokens N` | `4096` | a prefix shorter than this is not stored |
+| `--prefix-lookup on\|off` | `on` | test hook: `off` stores prefixes and never uses them |
 | `--pid-file PATH` | | the process id, written when the server is ready to listen |
 | `--queue-timeout S` | `120` | a turn that waited this long fails with 503 `overloaded` |
 | `--prefill-chunk N` | `0` (the micro-batch) | prompt tokens per evaluation while other turns wait |
@@ -129,7 +134,9 @@ tools/kv-server/tests/run-gpu.sh agent   # the real model: one stage per call, o
   turn at 299,000 tokens on a copy of that session), `rollback` and `rollback-20k` (PUT messages back to a
   turn start, and a committed turn cancelled during its prompt, against a session that never had them:
   first-token logits bit for bit at 4,300 and 23,600 tokens), `park` (memory and disk against a session that
-  never moved), `overhead` (the start of a turn at 4k, 20k and 100k tokens; `KV_OVERHEAD_FLAGS`). `KV_FAKE=1` runs the Python scripts against the fake
+  never moved), `prefix` (a session that starts from a stored prefix against one that computed it: whole hit
+  and rung hit, first-token logits bit for bit) and `prefixbench` (first token of a new agent with the prompt of a
+  real session, cold and warm), `overhead` (the start of a turn at 4k, 20k and 100k tokens; `KV_OVERHEAD_FLAGS`). `KV_FAKE=1` runs the Python scripts against the fake
   engine.
 * `bench/sched-bench-run` (`bin/kv-sched-bench`): the library alone, without the server: one context
   per session in turn, one thread per session, or one batch.
@@ -521,6 +528,55 @@ optional (default: the parent's). 201 with `Location`.
 It is for a side request: fork, run the turn on the fork (a summary of the conversation), delete the
 fork. 409 `vram_full` when the second context does not fit (nothing was created), 409 `not_resident`
 when the parent is not in `vram`, 409 `session_busy`, 409 `context_too_small`, 428 / 412 on the etag.
+
+`POST /sessions/{id}/fork` with `"tier": "memory"` or `"disk"` makes a parked copy and takes no VRAM: the
+state is copied into host RAM (`memory`) or written to `state.bin` of the new session (`disk`), from the parent
+in any tier that has a state (`vram`: serialized from the context; `memory`: the blob; `disk`: the file,
+verified). The response has `tier` `memory` or `disk`; `PATCH vram` brings the copy into a context. 409
+`memory_full` / `disk_full` when the copy does not fit its budget, 409 `not_resident` when the parent has no
+state. Cost: one serialization of the parent's context (about 0.6 s per GiB) and, for `disk`, the write; no
+second context and no VRAM, so a parent of 300,000 tokens can have any number of parked copies that the
+budgets hold (each is a full state: the sealed chunk store of `results/cheap-fork-design.md` that would share
+the prefix between copies is not built).
+
+## Prefix cache
+
+Every agent of a harness begins its prompt with the same tool declarations (`tools` are the first thing
+the chat template renders), and for Beacon that is 53,478 of the first 54,231 tokens. The prefix cache keeps
+the state of a context after that shared prefix and starts a new session from it: the prefix is loaded
+(0.4 s per 1.7 GiB from RAM) instead of processed (110 s at 481 tokens/s).
+
+* **What is stored.** When a session's context is empty (a new session, or one that goes back to nothing:
+  `PUT messages` with other tools, a state that was lost), the server computes the *boundary* of the prompt:
+  the tokens that every prompt with these tools shares, whatever its first message is (the tool block, found by
+  rendering the options with a system probe and with a user probe, and keeping what is common). When the
+  prompt processing reaches the boundary, the context goes through a snapshot and back in place (the
+  canonical round trip, 2 ms) and its full state is saved as an entry. Entries are keyed by the SHA-256 of
+  the engine tag, the micro-batch and the token ids.
+* **What is used.** A prompt that begins with a stored entry loads the entry's state into the new context
+  and processes only the rest (`diagnostics.prefix_cache.hit`, `kind: "whole"`, `usage.cached_tokens`). The
+  state of an entry is valid at its own length only. A prompt that shares only the first `c` tokens of an
+  entry (another tool list) is a miss, unless `--prefix-rung N` is set: then the entry also keeps the
+  snapshot (164 MiB) at every multiple of N tokens below its boundary, and the new context loads the
+  entry, goes back in place to the largest rung of at most `c` tokens (what a rollback does: load the
+  snapshot, drop the full-attention cells above it) and processes from there (`kind: "rung"`). The cost of a
+  partial match is the state load, the rollback (40 ms) and at most N tokens of replay.
+* **Exactness.** The state at the boundary is the state of the context after the canonical round trip at
+  that position, in every session that passes it: the session that computes the prefix, and the one that
+  loads it, continue from the same bytes with the same micro-batches (the evaluation ends at each rung
+  and at the boundary, in both). A new session with a cached prefix gives the same first-token logits, reply
+  and etag as one that computed it (stage `prefix`). The numerics are those of a session that went through
+  the round trip, so they differ from a server without the prefix cache by the usual live-against-restored
+  difference (`--canonical-state` explains it); a server with `--prefix-cache-mb 0` never makes the round trip.
+* **Budgets.** `--prefix-cache-mb` for RAM and `--prefix-cache-disk-mb` for disk; the least recently used
+  entry goes first; an entry bigger than the RAM budget lives on disk only and is read when it is needed
+  (SHA-256 checked). The disk bytes count in the total of the disk tier (`--disk-budget-mb`). Entries of the
+  disk survive a restart; one of another engine tag or with a damaged file is removed.
+* **Endpoints.** `GET /prefix-cache` (entries with `kv_tokens`, `state_bytes`, `rungs`, `stored`, `hits`;
+  counters), `DELETE /prefix-cache/{id}`, `DELETE /prefix-cache`; `GET /stats` has `prefix_cache` and the bytes
+  in `memory`. `--batching on` has no prefix cache.
+* **The cost of storing**: one `save_state` on the engine thread when an entry is made (1.1 s at 1.7 GiB; the
+  other sessions wait for it) and one 164 MiB snapshot per rung; the disk write runs in the background.
 
 ### Ephemeral turns: `"commit": false`
 

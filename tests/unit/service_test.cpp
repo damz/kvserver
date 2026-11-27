@@ -1561,7 +1561,7 @@ KV_TEST(rewrite_with_other_tools_and_its_refusals) {
     const TurnPtr running = slow.submit(busy, {user("long")}, 2000);
     running->wait_started();
     expect_error(409, "session_busy", [&] { slow.service->replace_messages(busy, replace_request({}, empty_etag()), std::nullopt); });
-    expect_error(409, "session_busy", [&] { slow.service->fork(busy, ForkRequest{empty_etag(), std::nullopt}, std::nullopt); });
+    expect_error(409, "session_busy", [&] { slow.service->fork(busy, ForkRequest{empty_etag(), std::nullopt, std::nullopt}, std::nullopt); });
     slow.service->cancel_turns(busy);
 }
 
@@ -1619,7 +1619,7 @@ KV_TEST(fork_copies_the_messages_and_the_state) {
     f.turn(parent, "one");
     f.turn(parent, "two");
     const Json p = f.get(parent);
-    const Json child = f.service->fork(parent, ForkRequest{text_of(p.at("etag")), std::nullopt}, std::nullopt);
+    const Json child = f.service->fork(parent, ForkRequest{text_of(p.at("etag")), std::nullopt, std::nullopt}, std::nullopt);
     const std::string cid = text_of(child.at("id"));
     KV_CHECK(cid != parent);
     for (const char * key : {"etag", "messages", "n_tokens", "kv_tokens", "context_tokens", "tier", "last_stop_reason"}) {
@@ -1646,11 +1646,11 @@ KV_TEST(fork_copies_the_messages_and_the_state) {
     KV_CHECK_EQ(main_turn.at("diagnostics").at("cached_tokens"), p.at("kv_tokens"));
 
     // a fork with another capacity; a fork of an empty session
-    const Json wide = f.service->fork(parent, ForkRequest{f.etag(parent), 16384u}, std::nullopt);
+    const Json wide = f.service->fork(parent, ForkRequest{f.etag(parent), 16384u, std::nullopt}, std::nullopt);
     KV_CHECK_EQ(wide.at("context_tokens"), Json(16384));
     KV_CHECK_EQ(wide.at("kv_tokens"), f.get(parent).at("kv_tokens"));
     const std::string blank = f.put();
-    const Json blank_fork = f.service->fork(blank, ForkRequest{empty_etag(), std::nullopt}, std::nullopt);
+    const Json blank_fork = f.service->fork(blank, ForkRequest{empty_etag(), std::nullopt, std::nullopt}, std::nullopt);
     KV_CHECK_EQ(blank_fork.at("n_messages"), Json(0));
     KV_CHECK_EQ(blank_fork.at("tier"), Json("vram"));
 
@@ -1663,11 +1663,11 @@ KV_TEST(fork_copies_the_messages_and_the_state) {
     const std::string again = f.put();
     f.turn(again, "one");
     const Json before = f.get(again);
-    expect_error(412, "precondition_failed", [&] { f.service->fork(again, ForkRequest{empty_etag(), std::nullopt}, std::nullopt); });
+    expect_error(412, "precondition_failed", [&] { f.service->fork(again, ForkRequest{empty_etag(), std::nullopt, std::nullopt}, std::nullopt); });
     expect_error(428, "precondition_required", [&] { f.service->fork(again, ForkRequest{}, std::nullopt); });
-    expect_error(404, "session_not_found", [&] { f.service->fork("00000000000000000000000000000000", ForkRequest{empty_etag(), std::nullopt}, std::nullopt); });
+    expect_error(404, "session_not_found", [&] { f.service->fork("00000000000000000000000000000000", ForkRequest{empty_etag(), std::nullopt, std::nullopt}, std::nullopt); });
     f.patch(again, Tier::memory);
-    expect_error(409, "not_resident", [&] { f.service->fork(again, ForkRequest{f.etag(again), std::nullopt}, std::nullopt); });
+    expect_error(409, "not_resident", [&] { f.service->fork(again, ForkRequest{f.etag(again), std::nullopt, std::nullopt}, std::nullopt); });
     KV_CHECK_EQ(f.get(again).at("tier"), Json("memory"));
 
     // no room for the second context: vram_full, and nothing was created
@@ -1675,7 +1675,7 @@ KV_TEST(fork_copies_the_messages_and_the_state) {
     const std::string only = small.put(2048);
     small.turn(only, "one");
     const size_t sessions = small.service->session_count();
-    expect_error(409, "vram_full", [&] { small.service->fork(only, ForkRequest{small.etag(only), std::nullopt}, std::nullopt); });
+    expect_error(409, "vram_full", [&] { small.service->fork(only, ForkRequest{small.etag(only), std::nullopt, std::nullopt}, std::nullopt); });
     KV_CHECK_EQ(small.service->session_count(), sessions);
     KV_CHECK_EQ(small.engine->live_contexts(), size_t(1));
     KV_CHECK_EQ(small.turn(only, "two").at("diagnostics").at("prefix_mismatch"), Json(false));

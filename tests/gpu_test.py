@@ -422,6 +422,134 @@ def stage_rollback(c, server, chars, tag):
     return result
 
 
+
+# ---- the prefix cache -------------------------------------------------------------------------------------------------
+def synthetic_tools(n):
+    """n tool declarations of about 100 tokens each, all different."""
+    tools = []
+    for i in range(n):
+        tools.append({"name": "tool_%03d" % i, "description": passage[i * 380:(i + 1) * 380].replace("\n", " "),
+                      "parameters": {"type": "object", "properties": {"arg_%d" % j: {"type": "string", "description": "argument %d of tool %d" % (j, i)} for j in range(3)},
+                                     "required": ["arg_0"]}})
+    return tools
+
+
+def prefix_turn(c, sid, system, tools, question, label, max_tokens=24):
+    """A first turn with a system message and tools. Returns the response."""
+    before = c.get(sid).json
+    t0 = time.time()
+    r = c.cont(sid, [{"role": "system", "content": system}, T.user(question)], before["etag"], max_tokens, tools=tools)
+    wall = (time.time() - t0) * 1000
+    T.check_eq(r.status, 200, label + ": " + r.describe()[:300])
+    if r.status != 200:
+        return None
+    call_of[label] = calls["next"]
+    calls["next"] += 1
+    d = r.json["diagnostics"]
+    records.append({"label": label, "wall_ms": round(wall, 1), "timings_ms": d["timings_ms"], "cached_tokens": d["cached_tokens"],
+                    "prompt_tokens": r.json["usage"]["prompt_tokens"], "prefix_cache": d["prefix_cache"], "state_source": d["state_source"]})
+    print("    %-22s prompt %6d  cached %6d  prefill %8.0f ms  load %6.0f ms  prefix_cache %s" %
+          (label, r.json["usage"]["prompt_tokens"], d["cached_tokens"], d["timings_ms"]["prefill"], d["prefix_cache"]["load_ms"],
+           ("%s %d" % (d["prefix_cache"]["kind"], d["prefix_cache"]["tokens"])) if d["prefix_cache"]["hit"] else "miss"))
+    return r.json
+
+
+def prefix_cache_flag(name):
+    return SERVER_FLAGS[SERVER_FLAGS.index(name) + 1] if name in SERVER_FLAGS else None
+
+
+def stage_prefix(c, server, n_tools, tag):
+    """A session that starts from a stored prefix is a session that computed it: the same first-token logits bit
+    for bit, the same reply. Cold: the cache is empty. Warm: another session (another system text) stored the
+    prefix. Whole hit: the same tools. Rung hit (when --prefix-rung is set): the tools without one tool."""
+    print("prefix %s: %d tools; server flags %s" % (tag, n_tools, " ".join(SERVER_FLAGS) or "(defaults)"))
+    for name in os.listdir(LOGITS):
+        os.remove(os.path.join(LOGITS, name))
+    tools = synthetic_tools(n_tools)
+    tools_less = tools[:n_tools // 2] + tools[n_tools // 2 + 1:]
+    system_a = "You are agent one, a careful assistant for the logistics team. " + passage[100:400]
+    system_b = "You are agent two, who writes poems about trains. " + passage[900:1200]
+    question = "In one sentence: what is the first tool you can call?"
+    new = lambda: c.put_session(16384).json["id"]
+    result = {"tag": tag, "tools": n_tools, "server_flags": list(SERVER_FLAGS)}
+
+    # whole hit
+    c.call("DELETE", "/prefix-cache")
+    cold = prefix_turn(c, new(), system_b, tools, question, "pfx-%s-cold" % tag)
+    T.check(cold is not None and cold["diagnostics"]["prefix_cache"]["created"] is not None, "prefix %s: the cold session stored its prefix" % tag)
+    T.check(cold is not None and not cold["diagnostics"]["prefix_cache"]["hit"], "prefix %s: the cold session found nothing" % tag)
+    c.call("DELETE", "/prefix-cache")
+    seed = prefix_turn(c, new(), system_a, tools, question, "pfx-%s-seed" % tag)
+    warm = prefix_turn(c, new(), system_b, tools, question, "pfx-%s-warm" % tag)
+    again = prefix_turn(c, new(), system_b, tools, question, "pfx-%s-warm2" % tag)
+    if seed and warm and cold and again:
+        pc = warm["diagnostics"]["prefix_cache"]
+        T.check_eq((pc["hit"], pc["kind"]), (True, "whole"), "prefix %s: the second system text starts from the stored prefix" % tag)
+        T.check(pc["tokens"] >= 500 and warm["usage"]["cached_tokens"] == pc["tokens"], "prefix %s: cached_tokens is the prefix" % tag)
+        for name, other in (("warm", warm), ("warm2", again)):
+            res = compare_logits(call_of["pfx-%s-cold" % tag], call_of["pfx-%s-%s" % (tag, name)], "prefix %s: cold against %s" % (tag, name))
+            T.check(res is not None and res["max_abs"] == 0.0, "prefix %s: the first-token logits of %s are the cold session's, bit for bit" % (tag, name))
+            T.check_eq(other["message"], cold["message"], "prefix %s: the reply of %s is the cold session's" % (tag, name))
+            T.check_eq(other["etag"], cold["etag"], "prefix %s: the etag of %s is the cold session's" % (tag, name))
+            if res:
+                print("    cold against %s: max |d| %.4g, %d values differ" % (name, res["max_abs"], res["n_diff"]))
+                result["logits_" + name] = res
+        result["cold_prefill_ms"] = cold["diagnostics"]["timings_ms"]["prefill"]
+        result["warm_prefill_ms"] = warm["diagnostics"]["timings_ms"]["prefill"]
+
+    # rung hit
+    if prefix_cache_flag("--prefix-rung") not in (None, "0"):
+        c.call("DELETE", "/prefix-cache")
+        cold2 = prefix_turn(c, new(), system_b, tools_less, question, "pfx-%s-rung-cold" % tag)
+        c.call("DELETE", "/prefix-cache")
+        prefix_turn(c, new(), system_a, tools, question, "pfx-%s-rung-seed" % tag)
+        warm2 = prefix_turn(c, new(), system_b, tools_less, question, "pfx-%s-rung-warm" % tag)
+        if cold2 and warm2:
+            pc = warm2["diagnostics"]["prefix_cache"]
+            T.check_eq((pc["hit"], pc["kind"]), (True, "rung"), "prefix %s: the tools without one tool start from a rung" % tag)
+            res = compare_logits(call_of["pfx-%s-rung-cold" % tag], call_of["pfx-%s-rung-warm" % tag], "prefix %s: cold against rung" % tag)
+            T.check(res is not None and res["max_abs"] == 0.0, "prefix %s: the first-token logits after a rung are the cold session's, bit for bit" % tag)
+            T.check_eq(warm2["message"], cold2["message"], "prefix %s: the reply after a rung is the cold session's" % tag)
+            T.check_eq(warm2["etag"], cold2["etag"], "prefix %s: the etag after a rung is the cold session's" % tag)
+            if res:
+                print("    cold against rung: max |d| %.4g, %d values differ" % (res["max_abs"], res["n_diff"]))
+                result["logits_rung"] = res
+    listing = c.call("GET", "/prefix-cache").json
+    result["cache"] = listing
+    ab.append(result)
+    return result
+
+
+def stage_prefixbench(c, server, tag):
+    """Time to the first token of a new agent with a cold and a warm prefix cache, with the prompt of a real session
+    (KV_PREFIX_META: a copy of a session record): its tools and its system text; B has another system text; D the
+    tools without the last one; C the tools without the sandbox tools."""
+    meta = json.load(open(os.environ["KV_PREFIX_META"]))
+    tools = meta["options"]["tools"]
+    system = meta["messages"][0]["content"]
+    question = meta["messages"][1]["content"]
+    sandbox = {"bash", "edit", "list", "read", "write", "web_fetch", "web_search"}
+    new = lambda: c.put_session(71680).json["id"]
+    system_b = system.replace("e2e-chat", "other-name").replace("agt_dc4cr8hv76lalsippe70", "agt_zzzzzzzzzzzzzzzzzzzz")
+    c.call("DELETE", "/prefix-cache")
+    out = {"tag": tag, "server_flags": list(SERVER_FLAGS)}
+    rows = {}
+    rows["cold"] = prefix_turn(c, new(), system, tools, question, "bench-%s-A-cold" % tag, 16)
+    rows["warm"] = prefix_turn(c, new(), system_b, tools, question, "bench-%s-B-warm" % tag, 16)
+    rows["warm_same"] = prefix_turn(c, new(), system, tools, question, "bench-%s-A-warm-same" % tag, 16)
+    rows["last_tool"] = prefix_turn(c, new(), system, tools[:-1], question, "bench-%s-D-without-last-tool" % tag, 16)
+    if os.environ.get("KV_PREFIX_SANDBOXLESS", "1") == "1":
+        less = [t for t in tools if t["name"] not in sandbox]
+        rows["sandboxless_cold"] = prefix_turn(c, new(), system, less, question, "bench-%s-C-cold" % tag, 16)
+        rows["sandboxless_warm"] = prefix_turn(c, new(), system_b, less, question, "bench-%s-C-warm" % tag, 16)
+    out["cache"] = c.call("GET", "/prefix-cache").json
+    out["stats"] = c.call("GET", "/stats").json
+    out["rows"] = {k: (v and {"prompt_tokens": v["usage"]["prompt_tokens"], "cached_tokens": v["usage"]["cached_tokens"],
+                              "timings_ms": v["diagnostics"]["timings_ms"], "prefix_cache": v["diagnostics"]["prefix_cache"]}) for k, v in rows.items()}
+    ab.append(out)
+    return out
+
+
 def stage_channels(c, tag):
     """One real turn: the model's own parser splits what it wrote into the answer and its thinking."""
     print("channels: one real turn on the model; server flags %s" % (" ".join(SERVER_FLAGS) or "(defaults)"))
@@ -746,6 +874,16 @@ def main():
         c, server = start("rollback-" + tag)
         stage_rollback(c, server, int(os.environ.get("KV_AB_CHARS", "6000")), tag)
         T.check_eq(server.stop(), 0, "exit code after SIGTERM")
+    if what == "prefix":
+        tag = os.environ.get("KV_AB_TAG", "prefix")
+        c, server = start("prefix-" + tag)
+        stage_prefix(c, server, int(os.environ.get("KV_PREFIX_TOOLS", "40")), tag)
+        T.check_eq(server.stop(), 0, "exit code after SIGTERM")
+    if what == "prefixbench":
+        tag = os.environ.get("KV_AB_TAG", "prefixbench")
+        c, server = start("prefixbench-" + tag)
+        stage_prefixbench(c, server, tag)
+        T.check_eq(server.stop(), 0, "exit code after SIGTERM")
     if what == "channels":
         tag = os.environ.get("KV_CHANNELS_TAG", "channels")
         c, server = start("channels-" + tag)
@@ -765,7 +903,7 @@ def main():
     out["checks"] = T.checks
     out["failures"] = list(T.failures)
     # one file per configuration: ab, speed and channels carry their tag
-    tagged = {"ab": os.environ.get("KV_AB_TAG", "ab"), "ephemeral": os.environ.get("KV_AB_TAG", "ephemeral"), "rollback": os.environ.get("KV_AB_TAG", "rollback"), "speed": os.environ.get("KV_SPEED_TAG", "speed"),
+    tagged = {"ab": os.environ.get("KV_AB_TAG", "ab"), "ephemeral": os.environ.get("KV_AB_TAG", "ephemeral"), "rollback": os.environ.get("KV_AB_TAG", "rollback"), "prefix": os.environ.get("KV_AB_TAG", "prefix"), "prefixbench": os.environ.get("KV_AB_TAG", "prefixbench"), "speed": os.environ.get("KV_SPEED_TAG", "speed"),
               "channels": os.environ.get("KV_CHANNELS_TAG", "channels")}
     path = os.path.join(RESULTS, "stage2-%s%s%s.json" % (what, "-" + tagged[what] if what in tagged else "", "-fake" if FAKE else ""))
     with open(path, "w") as f:

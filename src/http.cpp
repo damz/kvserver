@@ -25,6 +25,8 @@ constexpr char kMessages[] = R"(^/sessions/([^/]+)/messages$)";
 constexpr char kFork[] = R"(^/sessions/([^/]+)/fork$)";
 
 constexpr char kStats[] = R"(^/stats$)";
+constexpr char kPrefixCache[] = R"(^/prefix-cache$)";
+constexpr char kPrefixEntry[] = R"(^/prefix-cache/([0-9a-f]{64})$)";
 constexpr char kHealth[] = R"(^/health$)";
 constexpr size_t kHttpThreads = 64;
 
@@ -245,6 +247,17 @@ void patch_session(Service & service, const Request & req, Response & res) {
 }
 
 void get_stats(Service & service, const Request &, Response & res) { send_json(res, 200, service.stats(), ""); }
+
+void get_prefix_cache(Service & service, const Request &, Response & res) { send_json(res, 200, service.prefix_cache_status(), ""); }
+
+void delete_prefix_cache(Service & service, const Request &, Response & res) {
+    send_json(res, 200, Json{{"removed", service.prefix_cache_clear()}}, "");
+}
+
+void delete_prefix_entry(Service & service, const Request & req, Response & res) {
+    service.prefix_cache_remove(req.matches[1].str());
+    res.status = 204;
+}
 
 void get_health(Service &, const Request &, Response & res) { send_json(res, 200, Json{{"status", "ok"}}, ""); }
 
@@ -602,6 +615,12 @@ HttpServer::HttpServer(Service & service, const HttpConfig & config) : impl_(std
         }
     }
     svr.Get(kStats, guarded(service, get_stats));
+    svr.Get(kPrefixCache, guarded(service, get_prefix_cache));
+    svr.Delete(kPrefixCache, guarded(service, delete_prefix_cache));
+    svr.Delete(kPrefixEntry, guarded(service, delete_prefix_entry));
+    svr.Put(kPrefixCache, method_not_allowed("GET, DELETE"));
+    svr.Post(kPrefixCache, method_not_allowed("GET, DELETE"));
+    svr.Patch(kPrefixCache, method_not_allowed("GET, DELETE"));
     svr.Get(kHealth, guarded(service, get_health));
     svr.Post(kStats, method_not_allowed("GET"));
     // a stream holds its thread for as long as it lasts

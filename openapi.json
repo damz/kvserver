@@ -398,6 +398,69 @@
           }
         }
       }
+    },
+    "/prefix-cache": {
+      "get": {
+        "operationId": "getPrefixCache",
+        "summary": "The stored prompt prefixes",
+        "responses": {
+          "200": {
+            "description": "The cache",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrefixCache"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "clearPrefixCache",
+        "summary": "Remove every entry",
+        "responses": {
+          "200": {
+            "description": "The number of entries removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "removed": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/prefix-cache/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "deletePrefixEntry",
+        "summary": "Remove one entry",
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1061,7 +1124,8 @@
           "timings_ms",
           "malformed_tool_calls",
           "unparsed",
-          "dropped_tool_calls"
+          "dropped_tool_calls",
+          "prefix_cache"
         ],
         "properties": {
           "state_source": {
@@ -1126,6 +1190,61 @@
                 "arguments": {
                   "type": "string"
                 }
+              }
+            }
+          },
+          "prefix_cache": {
+            "type": "object",
+            "description": "The prefix cache for this turn: `hit` (the context started from a stored prefix), `kind` (`whole`: the prompt begins with the whole entry; `rung`: it shares the first part of an entry and went back to a rung; null on a miss), `tokens` (the prompt tokens that came from the cache), `entry` (its id), `created` (the id of the entry this turn stored, or null), `load_ms` (lookup, state load and rollback). `usage.cached_tokens` includes `tokens`.",
+            "required": [
+              "hit",
+              "kind",
+              "tokens",
+              "entry",
+              "created",
+              "load_ms"
+            ],
+            "properties": {
+              "hit": {
+                "type": "boolean"
+              },
+              "kind": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "whole",
+                  "rung",
+                  null
+                ]
+              },
+              "tokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "entry": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "created": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "load_ms": {
+                "type": "number"
               }
             }
           }
@@ -1371,6 +1490,7 @@
           "tokens",
           "throughput",
           "memory",
+          "prefix_cache",
           "states_lost"
         ],
         "properties": {
@@ -1408,6 +1528,10 @@
           "states_lost": {
             "type": "integer",
             "minimum": 0
+          },
+          "prefix_cache": {
+            "type": "object",
+            "description": "`enabled`, `entries`, `hits` (whole), `partial_hits` (rung), `misses`, `created`, `evicted`, `tokens_saved`. Bytes are in `memory.prefix_cache_ram_bytes` and `memory.prefix_cache_disk_bytes`."
           }
         },
         "additionalProperties": false
@@ -1498,10 +1622,114 @@
             "type": "integer",
             "minimum": 1024,
             "description": "The capacity of the fork's context. Not sent: the capacity of the parent. At most `--max-context-tokens` (default 65536; the flag accepts up to 16777216)."
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "vram",
+              "memory",
+              "disk"
+            ],
+            "description": "`vram` (default): a live copy in a context of its own. `memory` or `disk`: a parked copy of the parent's state (from any tier that has one) that takes no VRAM; `PATCH vram` brings it into a context. 409 `memory_full` / `disk_full` when it does not fit the budget."
           }
         },
         "example": {
           "etag": "9fe332ad01ec093a9f5b383d8312eac750d03852b816f4519425e9006a10063f"
+        }
+      },
+      "PrefixCache": {
+        "type": "object",
+        "description": "The cache of shared prompt prefixes: budgets, counters and the entries.",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "ram_budget_bytes": {
+            "type": "integer"
+          },
+          "disk_budget_bytes": {
+            "type": "integer"
+          },
+          "ram_bytes": {
+            "type": "integer"
+          },
+          "disk_bytes": {
+            "type": "integer"
+          },
+          "rung_tokens": {
+            "type": "integer"
+          },
+          "min_tokens": {
+            "type": "integer"
+          },
+          "lookup": {
+            "type": "boolean"
+          },
+          "hits": {
+            "type": "integer"
+          },
+          "partial_hits": {
+            "type": "integer"
+          },
+          "misses": {
+            "type": "integer"
+          },
+          "created": {
+            "type": "integer"
+          },
+          "evicted": {
+            "type": "integer"
+          },
+          "tokens_saved": {
+            "type": "integer"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kv_tokens": {
+                  "type": "integer"
+                },
+                "micro_batch": {
+                  "type": "integer"
+                },
+                "state_bytes": {
+                  "type": "integer"
+                },
+                "rungs": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "stored": {
+                  "type": "string",
+                  "enum": [
+                    "ram",
+                    "ram+writing",
+                    "ram+disk",
+                    "disk"
+                  ]
+                },
+                "ram_bytes": {
+                  "type": "integer"
+                },
+                "disk_bytes": {
+                  "type": "integer"
+                },
+                "hits": {
+                  "type": "integer"
+                },
+                "created_at": {
+                  "type": "string"
+                }
+              }
+            }
+          }
         }
       }
     }
