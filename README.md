@@ -87,7 +87,7 @@ messages` and in a fork), data and logs under `/mnt/nvme/optimize/kv-server-data
 | `--shutdown-grace S` | `10` | turns in flight get this long after `SIGINT` / `SIGTERM` |
 | `--ubatch N` | `64` | micro-batch of the model: 64 = little VRAM per context, 512 = faster prompt processing (trade-off below); the ceiling: a large context gets a smaller one ("Long contexts") |
 | `--threads N` | `16` | CPU threads of the model, at most 16 |
-| `--fake-vram-mib N`, `--fake-corrupt-states`, `--fake-channels`, `--fake-step-us N` | | fake engine test hooks: emulated VRAM; saved states fail validation; half of every reply is thinking; every evaluation takes this long |
+| `--fake-vram-mib N`, `--fake-corrupt-states`, `--fake-channels`, `--fake-step-us N`, `--fake-snapshot-kib N` | | fake engine test hooks: emulated VRAM; saved states fail validation; half of every reply is thinking; every evaluation takes this long; a snapshot is N KiB larger |
 | `--debug-feed`, `--debug-verify-state`, `--debug-logits DIR` | `off` | test hooks: a log line per prompt evaluation; every loaded state is read back and compared; the logits that select the first token of each reply |
 
 One server per data directory: a second server on the same directory exits at startup (the directory
@@ -125,7 +125,11 @@ tools/kv-server/tests/run-gpu.sh agent   # the real model: one stage per call, o
   contexts and other micro-batches), `ephemeral` (an ephemeral turn and a cancelled one against a
   session that never had them: evaluated tokens, first-token logits, reply, etag), `long-sizes`
   (capacities and growth up to 400,000), `deep` (one session filled to 299,000 tokens in jobs of less
-  than 10 minutes; `deep-reset` starts over). `KV_FAKE=1` runs the Python scripts against the fake
+  than 10 minutes; `deep-reset` starts over; `deep-copy` measures a turn, an ephemeral turn and a committed
+  turn at 299,000 tokens on a copy of that session), `rollback` and `rollback-20k` (PUT messages back to a
+  turn start, and a committed turn cancelled during its prompt, against a session that never had them:
+  first-token logits bit for bit at 4,300 and 23,600 tokens), `park` (memory and disk against a session that
+  never moved), `overhead` (the start of a turn at 4k, 20k and 100k tokens; `KV_OVERHEAD_FLAGS`). `KV_FAKE=1` runs the Python scripts against the fake
   engine.
 * `bench/sched-bench-run` (`bin/kv-sched-bench`): the library alone, without the server: one context
   per session in turn, one thread per session, or one batch.
