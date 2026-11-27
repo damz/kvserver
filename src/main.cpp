@@ -7,6 +7,8 @@
 // Shutdown on SIGINT / SIGTERM: stop accepting requests, let the requests in flight finish, park
 // every live state on disk, exit 0.
 
+#include <sstream>
+#include <vector>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -71,6 +73,8 @@ struct Options {
     int64_t checkpoint_budget_mib = 16384;
     int checkpoint_interval = 0;
     int checkpoint_session_share = 50;
+    std::string kv_type = "f16";
+    std::vector<float> tensor_split;
     bool fused_visit = true;
     std::optional<bool> canonical_given;
     std::optional<int> checkpoints_given;
@@ -90,6 +94,8 @@ void usage(std::ostream & out) {
            "                             was parked in memory or on disk then continues slightly differently\n"
            "  --max-context-tokens N     a session never grows beyond this (default 65536)\n"
            "  --threads N                CPU threads of the model, 1..16 (default 16)\n"
+           "  --kv-type f16|q8_0         type of the K and V caches (default f16); with q8_0 the fused visits are not used\n"
+           "  --tensor-split A,B         share of the layers per GPU (default 0.235,0.765)\n"
            "  --ubatch N                 micro-batch of the model, 8..2048 (default 64): small = far less VRAM per\n"
            "                             context and more sessions, large = faster prompt processing. The ceiling: a\n"
            "                             context larger than 11,184,810 / N tokens (174,762 for 64) gets about\n"
@@ -218,6 +224,18 @@ Options parse_options(int argc, char ** argv) {
             o.checkpoint_interval = int(parse_int(value(), arg, 0, 1 << 20));
         } else if (arg == "--pid-file") {
             o.pid_file = value();
+        } else if (arg == "--kv-type") {
+            o.kv_type = value();
+            if (o.kv_type != "f16" && o.kv_type != "q8_0") {
+                throw std::runtime_error("--kv-type must be f16 or q8_0, got \"" + o.kv_type + "\"");
+            }
+        } else if (arg == "--tensor-split") {
+            std::stringstream parts(value());
+            std::string part;
+            o.tensor_split.clear();
+            while (std::getline(parts, part, ',')) {
+                o.tensor_split.push_back(std::stof(part));
+            }
         } else if (arg == "--max-body-mb") {
             o.max_body_mib = int(parse_int(value(), arg, 1, 4096));
         } else if (arg == "--fused-visit") {
@@ -279,6 +297,10 @@ std::unique_ptr<Engine> make_engine(const Options & o) {
     cfg.model_path = o.model;
     cfg.threads = o.threads;
     cfg.n_ubatch = uint32_t(o.ubatch);
+    cfg.kv_type = o.kv_type;
+    if (!o.tensor_split.empty()) {
+        cfg.tensor_split = o.tensor_split;
+    }
     cfg.max_context_tokens = o.max_context_tokens;
     cfg.debug_logits_dir = o.debug_logits;
     cfg.debug_feed = o.debug_feed;

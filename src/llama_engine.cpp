@@ -447,8 +447,10 @@ ContextPtr LlamaEngine::new_context(uint32_t n_ctx, uint32_t n_seq) {
     p.n_threads = cfg_.threads;
     p.n_threads_batch = cfg_.threads;
     p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;   // on with this build
-    p.type_k = GGML_TYPE_F16;
-    p.type_v = GGML_TYPE_F16;
+    // The fused layer visits read F16 caches only: with q8_0 every visit runs on the stock nodes.
+    const ggml_type kv = cfg_.kv_type == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    p.type_k = kv;
+    p.type_v = kv;
     p.offload_kqv = true;
     p.swa_full = false;
     p.kv_unified = cfg_.batching && cfg_.kv_unified;

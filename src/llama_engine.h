@@ -12,6 +12,7 @@ struct LlamaEngineConfig {
     std::string model_path;
     int n_gpu_layers = 99;                               // every layer on the GPUs
     std::vector<float> tensor_split = {0.235f, 0.765f};  // the split that works for this model
+    std::string kv_type = "f16";                         // type of the K and V caches: f16 or q8_0
     int threads = 16;
     uint32_t n_batch = 2048;
     // The micro-batch sets the size of the compute buffers, and those dominate the VRAM of a context:
