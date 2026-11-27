@@ -153,7 +153,7 @@ public:
     bool context_holds(ContextId ctx, size_t n_tokens) override { return held(ctx) == n_tokens; }
     size_t held(ContextId ctx) override;
     bool reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) override;
-    std::shared_ptr<const Snapshot> snapshot(ContextId ctx) override;
+    std::shared_ptr<const Snapshot> snapshot(ContextId ctx, bool host = true) override;
     bool rollback(ContextId ctx, const Snapshot & snap, std::string & why) override;
 
     void decode(std::span<const Feed> feeds) override;
@@ -714,18 +714,21 @@ bool LlamaEngine::reload_state(ContextId ctx, const std::vector<uint8_t> & state
     return load_state(ctx, state, why);
 }
 
-std::shared_ptr<const Snapshot> LlamaEngine::snapshot(ContextId ctx) {
+std::shared_ptr<const Snapshot> LlamaEngine::snapshot(ContextId ctx, bool host) {
     Ctx & c = at(ctx);
     auto snap = std::make_shared<Snapshot>();
     snap->held = held(ctx);
-    const size_t size = llama_state_seq_get_size_ext(c.ll, c.seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-    if (size == 0) {
-        throw EngineException(EngineError::engine, "llama: the snapshot of the sequence is empty");
-    }
-    snap->data.resize(size);
-    const size_t written = llama_state_seq_get_data_ext(c.ll, snap->data.data(), size, c.seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-    if (written != size) {
-        throw EngineException(EngineError::engine, "llama: " + std::to_string(written) + " of " + std::to_string(size) + " snapshot bytes were written");
+    const bool host_copy = host || !cfg_.snapshot_device;
+    if (host_copy) {
+        const size_t size = llama_state_seq_get_size_ext(c.ll, c.seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (size == 0) {
+            throw EngineException(EngineError::engine, "llama: the snapshot of the sequence is empty");
+        }
+        snap->data.resize(size);
+        const size_t written = llama_state_seq_get_data_ext(c.ll, snap->data.data(), size, c.seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (written != size) {
+            throw EngineException(EngineError::engine, "llama: " + std::to_string(written) + " of " + std::to_string(size) + " snapshot bytes were written");
+        }
     }
     if (cfg_.snapshot_device) {
         // taking a device copy invalidates the one before it, so it is taken after the host copy
@@ -739,6 +742,9 @@ std::shared_ptr<const Snapshot> LlamaEngine::snapshot(ContextId ctx) {
         } else {
             c.device_id = 0;
             c.device_handle.clear();
+            if (!host_copy) {
+                throw EngineException(EngineError::engine, "llama: the device copy of the snapshot failed");
+            }
         }
     }
     llama_synchronize(c.ll);
@@ -753,6 +759,10 @@ bool LlamaEngine::rollback(ContextId ctx, const Snapshot & snap, std::string & w
         return false;
     }
     const bool on_device = snap.device_id != 0 && snap.device_id == c.device_id;
+    if (!on_device && snap.data.empty()) {
+        why = "the snapshot has no host copy and its device copy was replaced by a newer snapshot";
+        return false;
+    }
     const std::vector<uint8_t> & source = on_device ? c.device_handle : snap.data;
     const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | (on_device ? LLAMA_STATE_SEQ_FLAGS_ON_DEVICE : 0);
     const size_t read = llama_state_seq_set_data_ext(c.ll, source.data(), source.size(), c.seq, flags);

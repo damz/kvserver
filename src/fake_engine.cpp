@@ -479,7 +479,7 @@ bool FakeEngine::load_state(ContextId ctx, const std::vector<uint8_t> & state, s
 
 // Snapshot: "KFSN", the tokens held, the SHA-256 of those tokens (what the full-attention cells of the
 // context must still be when it is rolled back), then padding.
-std::shared_ptr<const Snapshot> FakeEngine::snapshot(ContextId ctx) {
+std::shared_ptr<const Snapshot> FakeEngine::snapshot(ContextId ctx, bool host) {
     Ctx & c = at(ctx);
     auto snap = std::make_shared<Snapshot>();
     snap->held = c.tokens.size();
@@ -494,7 +494,11 @@ std::shared_ptr<const Snapshot> FakeEngine::snapshot(ContextId ctx) {
     snap->data.resize(snap->data.size() + cfg_.snapshot_pad_bytes, 0);
     if (cfg_.snapshot_device) {
         c.device_id = next_device_id_++;
+        c.device_data = snap->data;
         snap->device_id = c.device_id;
+        if (!host) {
+            snap->data.clear();
+        }
     }
     snapshots_taken_++;
     return snap;
@@ -509,7 +513,13 @@ bool FakeEngine::rollback(ContextId ctx, const Snapshot & snap, std::string & wh
         why = "test hook: the snapshot did not load";
         return false;
     }
-    if (snap.data.size() < 40 || std::memcmp(snap.data.data(), "KFSN", 4) != 0 || get_u32(snap.data, 4) != snap.held) {
+    const bool on_device = snap.device_id != 0 && snap.device_id == c.device_id;
+    const std::vector<uint8_t> & data = on_device ? c.device_data : snap.data;
+    if (data.empty()) {
+        why = "the snapshot has no host copy and its device copy was replaced by a newer snapshot";
+        return false;
+    }
+    if (data.size() < 40 || std::memcmp(data.data(), "KFSN", 4) != 0 || get_u32(data, 4) != snap.held) {
         why = "not a well-formed fake snapshot";
         return false;
     }
@@ -522,13 +532,13 @@ bool FakeEngine::rollback(ContextId ctx, const Snapshot & snap, std::string & wh
         put_u32(prefix, uint32_t(c.tokens[i]));
     }
     const Digest d = sha256(prefix);
-    if (std::memcmp(d.data(), snap.data.data() + 8, 32) != 0) {
+    if (std::memcmp(d.data(), data.data() + 8, 32) != 0) {
         why = "the cells of the context differ from the ones the snapshot was taken over";
         return false;
     }
     c.tokens.resize(snap.held);
     rollbacks_++;
-    device_rollbacks_ += snap.device_id != 0 && snap.device_id == c.device_id;
+    device_rollbacks_ += on_device;
     return true;
 }
 

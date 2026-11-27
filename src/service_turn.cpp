@@ -257,7 +257,8 @@ Service::StartOutcome Service::start(Work & w) {
         const bool retains = cfg_.checkpoints_per_session > 0 && cfg_.checkpoint_budget > 0;
         if (had_context && cfg_.state_moves && w.held_before > 0 && (canonicalize || retains || r.pin)) {
             const auto t0 = Clock::now();
-            const std::shared_ptr<const Snapshot> snap = engine_.snapshot(s.ctx);
+            // kept in host RAM only when the session retains it; otherwise the engine may keep it on the device alone
+            const std::shared_ptr<const Snapshot> snap = engine_.snapshot(s.ctx, retains || r.pin);
             std::string why;
             bool ok = snap->held == w.held_before;
             if (!ok) {

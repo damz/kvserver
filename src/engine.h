@@ -88,7 +88,7 @@ struct Feed {
 // `held` tokens by loading this snapshot and dropping the cells from `held` on. A snapshot is only
 // good for a context that holds those cells: it is not a state that a new context can start from.
 struct Snapshot {
-    std::vector<uint8_t> data;   // host copy; what is written to disk
+    std::vector<uint8_t> data;   // host copy; what is written to disk. Empty when the snapshot lives on the device only
     size_t held = 0;             // tokens the context held when the snapshot was taken
     // not 0: the engine also keeps a copy on the device (the newest of its context), which loads faster.
     // Valid only while the engine says so; the host copy is always good.
@@ -168,7 +168,9 @@ public:
 
     // ---- snapshots: rollback in place ----
     // The snapshot of what the context holds now. Cheap and independent of the depth for this model.
-    virtual std::shared_ptr<const Snapshot> snapshot(ContextId ctx) = 0;
+    // `host` false: the caller only needs it until the context takes the next snapshot, so an engine that
+    // can keep a copy on the device leaves out the host copy (`data` is empty then, 2 ms instead of 100).
+    virtual std::shared_ptr<const Snapshot> snapshot(ContextId ctx, bool host = true) = 0;
     // Puts the context back to the point of the snapshot: loads it, then drops the cells from snap.held
     // on. Afterwards the context holds exactly snap.held tokens. It refuses (false, `why`) when the
     // context does not hold the cells [0, snap.held) of the snapshot, and then the context is unusable

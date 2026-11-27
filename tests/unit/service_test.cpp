@@ -2171,3 +2171,29 @@ KV_TEST(snapshot_device_copy_is_used_for_the_newest_only) {
     put_messages(f, id, first_turn);   // an older snapshot: the host copy
     KV_CHECK_EQ(f.engine->device_rollbacks(), before);
 }
+
+KV_TEST(snapshot_without_retention_stays_on_the_device) {
+    // --checkpoints 0 with the canonical state: the snapshot of a turn start is only loaded back, so the engine
+    // keeps no host copy of it
+    Fixture f([](Fixture & x) {
+        snapshots(true, 0)(x);
+        x.engine_config.snapshot_device = true;
+    });
+    const std::string id = f.put();
+    f.turn(id, "one");
+    f.turn(id, "two");
+    f.turn(id, "three");
+    KV_CHECK_EQ(f.engine->snapshots_taken(), uint64_t(2));
+    KV_CHECK_EQ(f.engine->device_rollbacks(), uint64_t(2));
+    KV_CHECK_EQ(f.get(id).at("checkpoints").size(), size_t(0));
+    // a cancelled prompt goes back through the same device copy
+    const Json before = f.get(id);
+    const TurnPtr pre = f.submit(id, {user(std::string(3000, 'q'))}, 8);
+    pre->cancel();
+    try {
+        Fixture::wait(pre);
+    } catch (const ApiError &) {
+    }
+    KV_CHECK_EQ(f.get(id).at("kv_tokens"), before.at("kv_tokens"));
+    KV_CHECK_EQ(f.tier(id), std::string("vram"));
+}

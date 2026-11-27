@@ -53,11 +53,13 @@ OUT=$ROOT/results/raw/kv-server
 DATA=/mnt/nvme/optimize/kv-server-data/stage2
 if [[ "$STAGE" == deep ]]; then
   DATA=/mnt/nvme/optimize/kv-server-data/deep   # kept from job to job; deep-reset removes it
+elif [[ "$STAGE" == deep-copy ]]; then
+  DATA=/mnt/nvme/optimize/kv-server-data/deep-p1   # a copy of the session of `deep`, for the measurements of a new build; never removed
 fi
 mkdir -p "$OUT"
 if [[ "$STAGE" == deep-reset ]]; then
   rm -rf /mnt/nvme/optimize/kv-server-data/deep
-elif [[ "$STAGE" != deep ]]; then
+elif [[ "$STAGE" != deep && "$STAGE" != deep-copy ]]; then
   rm -rf "$DATA"
 fi
 mkdir -p "$DATA"
@@ -208,7 +210,7 @@ case "$STAGE" in
     # park and restore (memory, disk) against a session that never moved, with the snapshot round trip as the canonical state: exact kernels
     H="--debug-feed on --debug-verify-state on --fused-visit off"
     KV_AB_CHARS=6000 KV_AB_TAG=park-1k KV_SERVER_FLAGS="$H" run kv-park-1k python3 tests/gpu_test.py ab
-    KV_AB_CHARS=75000 KV_AB_TAG=park-20k KV_SERVER_FLAGS="--fused-visit off" run kv-park-20k python3 tests/gpu_test.py ab
+    KV_AB_CHARS=75000 KV_AB_TAG=park-20k KV_SERVER_FLAGS="--debug-feed on --fused-visit off" run kv-park-20k python3 tests/gpu_test.py ab
     ;;
   overhead)
     # the start of a turn by depth (4k, 20k, 100k): KV_OVERHEAD_FLAGS selects the configuration (default: the defaults); model a4-q50
@@ -222,6 +224,12 @@ case "$STAGE" in
     KV_MODEL=/mnt/nvme/optimize/models/variants/Inkling-2-Mini-a1-q8.gguf KV_BENCH_TAG=deep \
       KV_DEEP_TARGET="${KV_DEEP_TARGET:-298000}" KV_DEEP_CAPACITIES="${KV_DEEP_CAPACITIES:-100000,200000,300000}" \
       KV_SERVER_FLAGS="--max-context-tokens 400000 --fused-visit off" run "kv-deep-$((n + 1))" timeout -s INT 590 python3 tests/gpu_agent_test.py deep
+    ;;
+  deep-copy)
+    # the measurements at 299,000 tokens of the session that `deep` filled, on a copy of its data directory (the original stays as it is)
+    KV_MODEL=/mnt/nvme/optimize/models/variants/Inkling-2-Mini-a1-q8.gguf KV_BENCH_TAG=deep-copy KV_DEEP_TARGET=298000 \
+      KV_DEEP_CAPACITIES="100000,200000,300000" KV_SERVER_FLAGS="--max-context-tokens 400000 --fused-visit off" \
+      run kv-deep-copy timeout -s INT 590 python3 tests/gpu_agent_test.py deep
     ;;
   deep-reset) ;;
   long-sizes)

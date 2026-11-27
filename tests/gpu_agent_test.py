@@ -393,6 +393,7 @@ def stage_overhead():
                 row["depth"], fill_s, [t["seat_ms"] for t in row["turns"]], [t["first_token_ms"] for t in row["turns"]], [t["wall_ms"] for t in row["turns"]],
                 [t["seat_ms"] for t in row["ephemeral"]], [t["wall_ms"] for t in row["ephemeral"]], row["put_back_one_turn_ms"], row["put_back_kv_tokens"]))
         out["stats"] = T.stats(c)
+        free(c, sid)   # the shutdown would write the state of 100,000 tokens to disk
         check_eq(s.stop(), 0, "exit code")
     finally:
         s.close()

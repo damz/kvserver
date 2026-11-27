@@ -62,7 +62,7 @@ public:
     bool context_holds(ContextId ctx, size_t n_tokens) override;
     size_t held(ContextId ctx) override;
     bool reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) override;
-    std::shared_ptr<const Snapshot> snapshot(ContextId ctx) override;
+    std::shared_ptr<const Snapshot> snapshot(ContextId ctx, bool host = true) override;
     bool rollback(ContextId ctx, const Snapshot & snap, std::string & why) override;
 
     void decode(std::span<const Feed> feeds) override;
@@ -96,6 +96,7 @@ private:
         std::vector<Token> tokens;
         bool logits = false;   // the last decode() of this context asked for them
         uint64_t device_id = 0;   // the snapshot whose "device copy" the context has
+        std::vector<uint8_t> device_data;
     };
     struct Sampler {
         GenParams params;
