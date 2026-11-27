@@ -27,7 +27,7 @@ JSON in and out, `Content-Type: application/json`, bodies up to 64 MiB (`--max-b
 
 Shapes a client may rely on (each is held by a test over HTTP):
 
-- `GET /sessions` answers `{"sessions": [ ... ]}` and nothing else in the object. Each element has
+- `GET /sessions` answers `{"sessions": [ ... ], "max_resident": N, "residents": K}` and nothing else in the object. Each element has
   exactly `id`, `etag`, `tier`, `busy`, `n_messages`, `n_tokens`, `kv_tokens`, `context_tokens`,
   `updated_at`, with the values `GET /sessions/{id}` gives. The order is the order of the ids.
 - `updated_at`, `created_at` and `history[].at` are RFC 3339 in UTC with milliseconds:
@@ -49,7 +49,7 @@ changes nothing and says which call to make:
 |---|---|---|
 | `not_resident` | the session's state is in `memory`, `disk` or `none` (`details[0].code` is the tier) | `PATCH {"tier": "vram"}`, then repeat |
 | `context_full` | prompt + `max_tokens` + 16 does not fit (`details[0].message` is the number of tokens needed) | `PATCH {"context_tokens": N}` with N at least that number, or lower `max_tokens`, or compact |
-| `vram_full` | no room for a context (a first turn, `PATCH vram`, a resize) | park or delete another session (`PATCH {"tier": "memory"}` or `"disk"`), then repeat |
+| `vram_full` | no room for a context (a first turn, `PATCH vram`, a fork in `vram`, a resize), or `--max-resident` sessions hold one already. `details` lists the residents (see "One resident session at a time") | wait for the slot, or park or delete a resident session (`PATCH {"tier": "memory"}` or `"disk"`), then repeat |
 | `memory_full`, `disk_full` | `PATCH memory` / `PATCH disk` beyond `--memory-budget-mb` / `--disk-budget-mb` | move or delete another session |
 | `session_busy` | `PATCH` while the session generates | wait (`Retry-After`), or cancel the turn |
 | `context_too_small` | `PATCH context_tokens` below what the session holds | |
@@ -59,6 +59,46 @@ Tiers: `vram` (a live context, ready to continue), `memory` (the serialized stat
 (the state in a file), `none` (no state: only `PATCH vram` helps, and it processes every token again).
 A session that never had a turn is in `vram` without a context; its first continuation creates the
 context (`vram_full` is possible there).
+
+## One resident session at a time
+
+VRAM holds one session. The server starts with `--max-resident 1`: at most one session has a live
+context (tier `vram` with `kv_tokens` held, or a context created for it). Any call that would create a
+context for a second session fails with 409 `vram_full` and `Retry-After: 1`. These calls are the first
+continuation of a session (ephemeral included), `PATCH {"tier": "vram"}`, `PUT .../messages` with a
+conversation on a session that has no context, and `POST .../fork` in `vram`. `PUT /sessions`, a
+fork or a `PATCH` to `memory` or `disk`, and `DELETE` use no VRAM and are always allowed.
+
+```
+409  Retry-After: 1
+{"error": {"code": "vram_full", "message": "at most 1 session(s) may hold a context in VRAM ...",
+  "details": [{"id": "6148f314...", "tier": "vram", "kv_tokens": 5209, "context_tokens": 312320,
+               "idle_seconds": 840.2, "busy": false}]}}
+```
+
+How a client treats it:
+
+- **Wait for the slot.** The holder is usually a session of the same client with a turn in progress
+  (`busy: true`) or about to start. Wait for `Retry-After` and repeat. Do not create a replacement
+  session, and do not abandon the one that was refused: it is intact, nothing was changed.
+- **Choose a holder to park.** `details` has what is needed: `PATCH {"tier": "memory"}` (fast to come
+  back) or `"disk"` on the one that is idle and not `busy`, then repeat. A busy resident cannot be
+  moved (409 `session_busy`).
+- **Replace a session** with `DELETE` of the old one, then a first call on the new one. `DELETE`
+  frees the context before it answers.
+- **Grow the resident** with `PATCH context_tokens`: the old context is freed before the new one is
+  created, so the peak is the larger of the two. A growth that does not fit alone is refused with the
+  session as it was.
+- An ephemeral turn or a continuation on a session in `memory`, `disk` or `none` is refused with
+  `not_resident` first: promote it (and wait for the slot) with `PATCH {"tier": "vram"}`.
+- `GET /stats` has `sessions.max_resident`, `sessions.residents` and `sessions.resident_sessions`
+  (ids). `GET /sessions` has `max_resident` and `residents`.
+
+**The server deletes empty sessions.** A session with no messages, no tokens and no state that no call
+touched for `--empty-session-ttl-seconds` (60 by default; never younger than 5 s) is deleted, with its
+context if it has one. This is a safety net for clients that leak sessions, and the one exception to
+"the server never deletes". A session that was emptied by `PUT messages` with `[]` is covered. Keep
+using `DELETE` for sessions that are finished.
 
 The server changes a tier on its own in exactly these cases, each recorded in `history`:
 
@@ -311,7 +351,9 @@ they would be without the fork. `context_tokens` is optional (default: the paren
 turn on the fork (`POST /sessions/9b2c.../continuation`), then `DELETE` it.
 
 Errors: 428 / 412 (etag), 409 `not_resident` (the parent must be in `vram`), 409 `vram_full` (no room
-for the second context; nothing was created), 409 `session_busy`, 409 `context_too_small`.
+for the second context, or `--max-resident` reached; nothing was created), 409 `session_busy`, 409 `context_too_small`.
+With the default `--max-resident 1` a fork in `vram` is always refused (the parent is the resident):
+use `"commit": false` for a side request, or a parked fork (`"tier": "memory"`).
 
 With `--fused-visit off` and `--canonical-state on` the fork answers a message exactly as the parent
 would (tested on the model, with the reply of the parent to the same message afterwards).
@@ -431,13 +473,15 @@ For agents that compact at 200,000 tokens and stop at 300,000. Start the server 
 
 ## Concurrency, queue, capacity signals
 
-- Up to `--max-active` (4) turns are evaluated at once, the others wait in arrival order within
-  their priority. A turn whose prompt is long is processed in chunks between the tokens of the
+- Up to `--max-active` (1 by default) turns are evaluated at once, the others wait in arrival order
+  within their priority. With `--batching off` a higher value is time slicing between sessions, not
+  more throughput. A turn whose prompt is long is processed in chunks between the tokens of the
   others, so no stream stalls for a whole prompt.
 - 429 `queue_full` (more than `--max-queue` waiting) and 503 `overloaded` (waited longer than
   `--queue-timeout`) and 503 `shutting_down` carry `Retry-After` in seconds, and so do 409 `vram_full`, `memory_full`, `disk_full` and `session_busy` (1 second: another client's call, or the end of the turn, lifts them). These, and the 409s
   of the table above after the stated move, are the retryable errors.
-- `GET /stats`: `turns.active`, `turns.queued`, `limits`, `sessions.by_tier`,
+- `GET /stats`: `turns.active`, `turns.queued`, `limits`, `sessions.by_tier`, `sessions.residents`,
+  `sessions.resident_sessions`,
   `memory.vram_free_bytes`, `memory.vram_contexts_bytes`, `memory.ram_states_bytes`,
   `memory.disk_states_bytes`, `tokens.cache_hit_rate`, `throughput`, `states_lost`.
 - A reply at temperature 0 does not depend on what else runs or where the state was parked when the
@@ -453,7 +497,8 @@ For agents that compact at 200,000 tokens and stop at 300,000. Start the server 
 | agent created | `PUT /sessions` with a `context_tokens` sized for the agent (resizing later costs a state copy) |
 | every model call | `POST .../continuation` with the new messages only (the user message, or the tool results) and the etag of the previous response |
 | waiting for a tool or a person, seconds to minutes | nothing |
-| VRAM is needed for another agent (`vram_full`) | `PATCH {"tier": "memory"}` on the least recently used idle sessions (the client knows which), then repeat |
+| VRAM is needed for another agent (`vram_full`) | wait for `Retry-After` while the holder is `busy`; else `PATCH {"tier": "memory"}` on an idle resident from `details`, then repeat |
+| a session is replaced | `DELETE` the old one first, then create the new one |
 | idle for long | `PATCH {"tier": "disk"}` |
 | resuming a parked agent | `PATCH {"tier": "vram"}`, then the continuation |
 | `context_full` | compact, or `PATCH {"context_tokens": N}` |

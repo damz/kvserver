@@ -2,10 +2,16 @@
 // continuation. Independent of HTTP: every failure is an ApiError.
 //
 // The KV lifecycle is manual. A state changes its tier, a context its capacity and a session its
-// existence only by an explicit call (PATCH, DELETE), with two documented exceptions: the write of
-// every state to disk at a graceful shutdown, and the loss of a state that cannot be kept (a damaged
-// state file, a turn cancelled while its prompt was processed without --canonical-state). Nothing is
+// existence only by an explicit call (PATCH, DELETE), with three documented exceptions: the write of
+// every state to disk at a graceful shutdown, the loss of a state that cannot be kept (a damaged
+// state file, a turn cancelled while its prompt was processed without --canonical-state), and the
+// deletion of an empty session that nothing touched for --empty-session-ttl-seconds. Nothing is
 // evicted, promoted or grown on behalf of a request: a request that needs it fails and says what to do.
+//
+// Resident sessions: at most --max-resident sessions hold a context in VRAM (a live Session::ctx).
+// Every operation that would create one more context for a session that has none (a first turn, a
+// promotion, PUT messages on a session without context, a fork in vram) is refused with 409 vram_full,
+// whose details list the residents. A session in memory, on disk or without a state holds no VRAM.
 // Every transition is recorded in the session's history.
 //
 // Threads. One engine thread (EngineThread) makes every call into the engine and every change to a
@@ -29,6 +35,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "engine.h"
@@ -49,6 +56,13 @@ struct ServiceConfig {
     // back in place: 164 MiB at every depth. The tier never changes.
     bool canonical_state = true;
     Limits limits;
+    // Sessions that hold a context in VRAM at once; the operation that would make one more resident is
+    // refused with 409 vram_full. 0: no limit. kv-server defaults to 1 (--max-resident).
+    size_t max_resident = 0;
+    // The one exception to the manual lifecycle besides the shutdown write: a session with no messages,
+    // no tokens and no state that nothing has touched for this long is deleted. 0: never.
+    double empty_session_ttl_s = 0;
+    double empty_session_min_age_s = 5.0;   // a session untouched for less than this is never deleted
     size_t max_active = 4;                // turns that are evaluated at once; the others wait
     size_t max_queue = 64;                // turns that may wait; beyond: 429 queue_full
     double queue_timeout_s = 120.0;       // a turn that waited this long fails with 503 overloaded
@@ -186,6 +200,9 @@ public:
 
     // Queues a turn. Throws 429 queue_full or 503 shutting_down. Everything else is reported by the turn.
     TurnPtr submit(TurnRequest request);
+    // Deletes the sessions that are empty (no messages, no tokens, no state), idle for the configured
+    // time and not in use. Returns their ids. Called by the sweeper thread; public for the tests.
+    std::vector<std::string> sweep_empty_sessions();
     Json stats();   // GET /stats
     Json prefix_cache_status();                     // GET /prefix-cache
     size_t prefix_cache_clear();                    // DELETE /prefix-cache: the number of entries removed
@@ -199,6 +216,7 @@ private:
         std::vector<uint8_t> blob;   // serialized state in host RAM: tier memory
         bool on_disk = false;        // state.bin corresponds to `data`: tier disk
         bool busy = false;           // a turn is running on it: not moved, not resized, not deleted
+        std::chrono::steady_clock::time_point last_used = std::chrono::steady_clock::now();   // last call that changed or used it
         // A serialized state of the first `held` tokens of data.tokens. Lost at a restart.
         struct Checkpoint {
             size_t held = 0;
@@ -274,7 +292,14 @@ private:
     [[noreturn]] static void not_found(const std::string & id);
     [[noreturn]] static void precondition_required();
     [[noreturn]] static void precondition_failed(bool disagree);
-    [[noreturn]] static void vram_full();
+    // 409 vram_full: the engine has no room (`limit` false) or --max-resident is reached (`limit` true).
+    // The details list the resident sessions.
+    [[noreturn]] void vram_full(bool limit);
+    Json residents_json() const;
+    size_t resident_count() const;
+    // Throws vram_full when one more resident session would exceed --max-resident. Call it before
+    // creating a context for a session that has none.
+    void require_resident_slot();
     [[noreturn]] static void session_busy(const std::string & id);
 
     Json resource(const Session & s) const;
@@ -295,6 +320,7 @@ private:
                       const std::optional<StateRef> & record, std::string & why);
     std::string promote(Session & s);                       // PATCH vram; returns how the state got there
     void resize(Session & s, uint32_t context_tokens);      // PATCH context_tokens
+    bool refill_context(Session & s, ContextId ctx, const std::vector<uint8_t> & state);
     void check_precondition(const Session & s, const std::optional<std::string> & etag, const std::optional<std::vector<ETag>> & if_match) const;
     [[noreturn]] static void not_resident(Tier tier);
 
@@ -362,6 +388,15 @@ private:
 
     std::unique_ptr<PrefixCache> prefix_;
     std::map<std::string, std::vector<Token>> boundary_probe_;   // by prompt key: the prompt of the options with a probe message
+
+    // The sweeper of empty sessions: wakes up on a period and hands the sweep to the engine thread.
+    void sweeper_loop();
+    void stop_sweeper();
+    void erase_session(const SessionPtr & s);   // engine thread: registry, context, files
+    std::thread sweeper_;
+    std::mutex sweeper_mutex_;
+    std::condition_variable sweeper_cv_;
+    bool sweeper_stop_ = false;
 
     EngineThread thread_;   // last: it runs round(), which uses everything above
 };

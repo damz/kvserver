@@ -384,6 +384,7 @@ ContextId FakeEngine::create_context(uint32_t n_ctx) {
     const ContextId id = next_id_++;
     contexts_[id].n_ctx = n_ctx;
     used_ += bytes;
+    peak_used_ = std::max(peak_used_, used_);
     return id;
 }
 

@@ -53,7 +53,10 @@ struct Options {
     bool fake_corrupt_states = false;
     bool fake_channels = false;
     int fake_step_us = 0;
-    int max_active = 4;
+    int max_active = 1;
+    int max_resident = 1;
+    int empty_session_ttl_s = 60;
+    int empty_session_min_age_ms = 5000;
     int max_queue = 64;
     int queue_timeout_s = 120;
     int prefill_chunk = 0;
@@ -105,7 +108,13 @@ void usage(std::ostream & out) {
            "                             context and more sessions, large = faster prompt processing. The ceiling: a\n"
            "                             context larger than 11,184,810 / N tokens (174,762 for 64) gets about\n"
            "                             2^26 / (6 x its capacity), a multiple of 8\n"
-           "  --max-active N             turns that are evaluated at once, 1..64 (default 4); the others wait\n"
+           "  --max-active N             turns that are evaluated at once, 1..64 (default 1); the others wait. With\n"
+           "                             --batching off more than 1 is time slicing, not more throughput\n"
+           "  --max-resident N           sessions that hold a context in VRAM at once (default 1; 0: no limit). A call that\n"
+           "                             would make one more resident is refused with 409 vram_full and lists the residents\n"
+           "  --empty-session-ttl-seconds N  delete a session with no messages and no state that nothing touched for N\n"
+           "                             seconds (default 60; 0: never). A safety net for clients that leak sessions\n"
+           "  --empty-session-min-age-ms N  an untouched session younger than this is never deleted (default 5000)\n"
            "  --checkpoints N            snapshots (164 MiB each) of the last N turn starts kept in host RAM per session\n"
            "                             (default 8; 0: none are kept), plus the compaction point, the pinned ones, and older\n"
            "                             turn starts thinned to one per power-of-two distance from the head\n"
@@ -206,6 +215,12 @@ Options parse_options(int argc, char ** argv) {
             o.canonical_given = o.canonical_state;
         } else if (arg == "--max-active") {
             o.max_active = int(parse_int(value(), arg, 1, 64));
+        } else if (arg == "--max-resident") {
+            o.max_resident = int(parse_int(value(), arg, 0, 1024));
+        } else if (arg == "--empty-session-ttl-seconds") {
+            o.empty_session_ttl_s = int(parse_int(value(), arg, 0, 31536000));
+        } else if (arg == "--empty-session-min-age-ms") {
+            o.empty_session_min_age_ms = int(parse_int(value(), arg, 0, 86400000));
         } else if (arg == "--max-queue") {
             o.max_queue = int(parse_int(value(), arg, 0, 100000));
         } else if (arg == "--queue-timeout") {
@@ -357,6 +372,9 @@ int run(const Options & o) {
     cfg.canonical_state = o.batching ? o.canonical_given.value_or(false) : o.canonical_state;
     cfg.limits.max_context_tokens = std::min(o.max_context_tokens, engine->max_context_tokens());
     cfg.max_active = size_t(o.max_active);
+    cfg.max_resident = size_t(o.max_resident);
+    cfg.empty_session_ttl_s = double(o.empty_session_ttl_s);
+    cfg.empty_session_min_age_s = double(o.empty_session_min_age_ms) / 1000.0;
     cfg.max_queue = size_t(o.max_queue);
     cfg.queue_timeout_s = double(o.queue_timeout_s);
     cfg.prefill_chunk = uint32_t(o.prefill_chunk);
@@ -412,7 +430,7 @@ int run(const Options & o) {
 
     log_line("engine " + engine->tag() + ", " + std::to_string(service.session_count()) + " session(s) loaded, state moves " +
              (cfg.state_moves ? "on" : "off") + ", canonical state " + (cfg.canonical_state ? "on" : "off") + ", max active " + std::to_string(cfg.max_active) +
-             ", max context " + std::to_string(cfg.limits.max_context_tokens) + " tokens");
+             ", max resident " + std::to_string(cfg.max_resident) + ", empty session ttl " + std::to_string(o.empty_session_ttl_s) + " s, max context " + std::to_string(cfg.limits.max_context_tokens) + " tokens");
     if (!o.pid_file.empty()) {
         const std::string pid = std::to_string(getpid()) + "\n";
         write_file_atomic(o.pid_file, std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(pid.data()), pid.size()));

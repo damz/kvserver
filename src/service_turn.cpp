@@ -231,7 +231,9 @@ Service::StartOutcome Service::start(Work & w) {
 
     // The context of a session that never held anything is created by its first turn.
     const bool had_context = s.ctx != 0;
+    s.last_used = Clock::now();
     if (!had_context) {
+        require_resident_slot();
         const std::unique_lock lk(s.mutex);
         s.ctx = create_context(s.data.context_tokens);   // 409 vram_full, nothing changed
         w.created_context = true;
@@ -444,6 +446,7 @@ void Service::abandon(Work & w) {
         }
     }
     s.busy = false;
+    s.last_used = Clock::now();
 }
 
 void Service::fail(const WorkPtr & w, std::exception_ptr error) {
@@ -583,6 +586,7 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
             etag = next_data.etag;
             s.data = std::move(next_data);
             s.busy = false;
+            s.last_used = Clock::now();
         }
 
         const double total_ms = ms_between(w.queued_at, now);

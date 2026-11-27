@@ -133,6 +133,10 @@ public:
     // seconds a client should wait before it retries (the Retry-After header); 0: no hint
     ApiError & retry_after(int seconds) { retry_after_ = seconds; return *this; }
     int retry_after() const { return retry_after_; }
+    // Replaces `details` by these objects (an array of JSON objects): for a refusal whose details are
+    // records, not issues of the request.
+    ApiError & records(Json objects) { records_ = std::move(objects); return *this; }
+    const Json & records() const { return records_; }
 
 private:
     int status_;
@@ -140,6 +144,7 @@ private:
     std::string message_;
     std::vector<Issue> details_;
     int retry_after_ = 0;
+    Json records_ = Json::array();
 };
 
 }   // namespace kv

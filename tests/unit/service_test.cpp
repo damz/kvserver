@@ -526,14 +526,19 @@ KV_TEST(service_capacity_is_explicit) {
     KV_CHECK_EQ(s.at("tier"), Json("memory"));
     KV_CHECK_EQ(s.at("context_tokens"), Json(8192));
 
-    // a live session needs room for both contexts: refused with nothing changed when there is none
+    // the old context is freed before the new one is created: a context that fits alone is enough
     Fixture g([](Fixture & x) { x.engine_config.vram_bytes = size_t(1400) << 20; });
     const std::string gid = g.put(8192);
     g.turn(gid, "one");
+    KV_CHECK_EQ(g.resize(gid, 8448).at("context_tokens"), Json(8448));
+    g.resize(gid, 8192);
+    // one that does not fit alone is refused with nothing changed, and the old context is back
     const Json g_before = g.get(gid);
-    expect_error(409, "vram_full", [&] { g.resize(gid, 8448); });
+    expect_error(409, "vram_full", [&] { g.resize(gid, 9728); });
     KV_CHECK_EQ(g.get(gid), g_before);
+    KV_CHECK_EQ(g.engine->live_contexts(), size_t(1));
     KV_CHECK_EQ(g.engine->context_capacity(g.engine->live_ids().at(0)), 8192u);
+    KV_CHECK(g.engine->context_holds(g.engine->live_ids().at(0), size_t(g_before.at("kv_tokens").get<int>())));
 
     // with --state-moves off the new context is rebuilt from the tokens: the same record
     Fixture h([](Fixture & x) { x.config.state_moves = false; });
@@ -2196,4 +2201,279 @@ KV_TEST(snapshot_without_retention_stays_on_the_device) {
     }
     KV_CHECK_EQ(f.get(id).at("kv_tokens"), before.at("kv_tokens"));
     KV_CHECK_EQ(f.tier(id), std::string("vram"));
+}
+
+// ---- --max-resident and the empty-session sweep -------------------------------------------------------
+
+namespace {
+
+std::function<void(Fixture &)> residents(size_t limit) {
+    return [limit](Fixture & x) { x.config.max_resident = limit; };
+}
+
+std::vector<std::string> resident_ids(Fixture & f) {
+    std::vector<std::string> ids;
+    const Json stats = f.service->stats();
+    for (const Json & id : stats.at("sessions").at("resident_sessions")) {
+        ids.push_back(text_of(id));
+    }
+    return ids;
+}
+
+}   // namespace
+
+KV_TEST(resident_second_session_is_refused_and_the_body_lists_the_resident) {
+    Fixture f(residents(1));
+    const std::string a = f.put();
+    const std::string b = f.put();
+    f.turn(a, "a");
+    const Json before_a = f.get(a);
+    const Json before_b = f.get(b);
+    const ApiError e = expect_error(409, "vram_full", [&] { f.turn(b, "b"); });
+    KV_CHECK(e.retry_after() > 0);
+    const Json body = e.to_json().at("error").at("details");
+    KV_CHECK_EQ(body.size(), size_t(1));
+    KV_CHECK_EQ(body.at(0).at("id"), Json(a));
+    KV_CHECK_EQ(body.at(0).at("tier"), Json("vram"));
+    KV_CHECK_EQ(body.at(0).at("kv_tokens"), before_a.at("kv_tokens"));
+    KV_CHECK_EQ(body.at(0).at("context_tokens"), Json(8192));
+    KV_CHECK_EQ(body.at(0).at("busy"), Json(false));
+    KV_CHECK(body.at(0).at("idle_seconds").is_number());
+    KV_CHECK_EQ(f.get(a), before_a);
+    KV_CHECK_EQ(f.get(b), before_b);
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
+}
+
+KV_TEST(resident_promotion_of_a_second_session_is_refused_until_the_first_is_parked) {
+    Fixture f(residents(1));
+    const std::string a = f.put();
+    const std::string b = f.put();
+    f.turn(a, "a");
+    f.patch(a, Tier::memory);
+    f.turn(b, "b");
+    const Json parked = f.get(a);
+    const ApiError e = expect_error(409, "vram_full", [&] { f.patch(a, Tier::vram); });
+    KV_CHECK_EQ(e.to_json().at("error").at("details").at(0).at("id"), Json(b));
+    KV_CHECK_EQ(f.get(a), parked);
+    f.patch(b, Tier::disk);
+    KV_CHECK_EQ(f.patch(a, Tier::vram).at("tier"), Json("vram"));
+    KV_CHECK_EQ(f.turn(a, "a2").at("diagnostics").at("cached_tokens"), parked.at("kv_tokens"));
+    KV_CHECK_EQ(resident_ids(f), std::vector<std::string>{a});
+    // b comes back only after a is parked
+    expect_error(409, "vram_full", [&] { f.patch(b, Tier::vram); });
+    f.patch(a, Tier::memory);
+    KV_CHECK_EQ(f.patch(b, Tier::vram).at("tier"), Json("vram"));
+}
+
+KV_TEST(resident_two_sessions_fit_and_a_third_is_refused) {
+    Fixture f(residents(2));
+    const std::string a = f.put();
+    const std::string b = f.put();
+    const std::string c = f.put();
+    f.turn(a, "a");
+    f.turn(b, "b");
+    const ApiError e = expect_error(409, "vram_full", [&] { f.turn(c, "c"); });
+    KV_CHECK_EQ(e.to_json().at("error").at("details").size(), size_t(2));
+    f.patch(a, Tier::memory);
+    KV_CHECK_EQ(f.turn(c, "c").at("tier"), Json("vram"));
+    KV_CHECK_EQ(f.service->stats().at("sessions").at("residents"), Json(2));
+    KV_CHECK_EQ(f.service->stats().at("sessions").at("max_resident"), Json(2));
+}
+
+KV_TEST(resident_zero_means_no_limit) {
+    Fixture f(residents(0));
+    const std::string a = f.put();
+    const std::string b = f.put();
+    f.turn(a, "a");
+    f.turn(b, "b");
+    KV_CHECK_EQ(f.list().at("residents"), Json(2));
+    KV_CHECK_EQ(f.list().at("max_resident"), Json(0));
+}
+
+KV_TEST(resident_create_and_parked_sessions_use_no_slot) {
+    Fixture f(residents(1));
+    const std::string a = f.put();
+    f.turn(a, "a");
+    // a create allocates no context: allowed while a session is resident, and it is not counted
+    const std::string b = f.put();
+    KV_CHECK_EQ(f.list().at("residents"), Json(1));
+    KV_CHECK_EQ(f.tier(b), std::string("vram"));
+    // a parked copy of the resident session takes no slot; a live copy does
+    const Json parked_copy = f.service->fork(a, ForkRequest{f.etag(a), std::nullopt, Tier::memory}, std::nullopt);
+    KV_CHECK_EQ(parked_copy.at("tier"), Json("memory"));
+    const ApiError e = expect_error(409, "vram_full", [&] { f.service->fork(a, ForkRequest{f.etag(a), std::nullopt, std::nullopt}, std::nullopt); });
+    KV_CHECK_EQ(e.to_json().at("error").at("details").at(0).at("id"), Json(a));
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
+    KV_CHECK_EQ(f.list().at("sessions").size(), size_t(3));
+}
+
+KV_TEST(resident_fork_in_vram_works_with_room_for_two) {
+    Fixture f(residents(2));
+    const std::string a = f.put();
+    f.turn(a, "a");
+    const Json child = f.service->fork(a, ForkRequest{f.etag(a), std::nullopt, std::nullopt}, std::nullopt);
+    KV_CHECK_EQ(child.at("tier"), Json("vram"));
+    expect_error(409, "vram_full", [&] { f.service->fork(a, ForkRequest{f.etag(a), std::nullopt, std::nullopt}, std::nullopt); });
+}
+
+KV_TEST(resident_an_ephemeral_turn_on_a_parked_session_needs_residency_first) {
+    Fixture f(residents(1));
+    const std::string a = f.put();
+    const std::string b = f.put();
+    f.turn(a, "a");
+    f.patch(a, Tier::memory);
+    f.turn(b, "b");
+    const TurnPtr t = f.submit(a, {user("probe")}, 8, [](TurnRequest & r) { r.commit = false; });
+    try {
+        Fixture::wait(t);
+        kvtest::fail(__FILE__, __LINE__, "expected not_resident");
+    } catch (const ApiError & e) {
+        KV_CHECK_EQ(e.code(), std::string("not_resident"));
+    }
+    // a resident session takes an ephemeral turn without a new context
+    const TurnPtr ok = f.submit(b, {user("probe")}, 8, [](TurnRequest & r) { r.commit = false; });
+    Fixture::wait(ok);
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
+}
+
+KV_TEST(resident_a_session_without_context_takes_the_slot_with_its_first_call) {
+    Fixture f(residents(1));
+    const std::string a = f.put();
+    const std::string b = f.put();
+    f.turn(a, "a");
+    // PUT messages on a session that holds no context makes it resident, so it is refused too
+    expect_error(409, "vram_full", [&] { put_messages(f, b, {user("x")}); });
+    f.del(a);
+    put_messages(f, b, {user("x")});
+    KV_CHECK_EQ(resident_ids(f), std::vector<std::string>{b});
+}
+
+KV_TEST(resident_growth_of_the_only_resident_frees_the_old_context_first) {
+    // 16384 tokens: 256 MiB + 2 GiB. 24000 tokens: 256 MiB + 2.93 GiB. Both at once: 5.4 GiB, more than the 4 GiB.
+    Fixture f(residents(1));
+    const std::string a = f.put(16384);
+    f.turn(a, "a");
+    const size_t old_bytes = f.engine->used_bytes();
+    f.engine->reset_peak();
+    const Json grown = f.resize(a, 24000);
+    KV_CHECK_EQ(grown.at("context_tokens"), Json(24000));
+    KV_CHECK_EQ(grown.at("tier"), Json("vram"));
+    const size_t new_bytes = f.engine->used_bytes();
+    KV_CHECK(new_bytes > old_bytes);
+    KV_CHECK_EQ(f.engine->peak_used_bytes(), new_bytes);
+    KV_CHECK(f.engine->peak_used_bytes() < old_bytes + new_bytes);
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
+    KV_CHECK_EQ(f.turn(a, "b").at("diagnostics").at("cached_tokens"), grown.at("kv_tokens"));
+}
+
+KV_TEST(resident_growth_that_does_not_fit_changes_nothing) {
+    Fixture f(residents(1));
+    const std::string a = f.put(16384);
+    f.turn(a, "a");
+    const Json before = f.get(a);
+    const size_t bytes = f.engine->used_bytes();
+    expect_error(409, "vram_full", [&] { f.resize(a, 60000); });   // 8 GiB: never fits
+    const Json after = f.get(a);
+    KV_CHECK_EQ(after.at("context_tokens"), before.at("context_tokens"));
+    KV_CHECK_EQ(after.at("tier"), Json("vram"));
+    KV_CHECK_EQ(after.at("kv_tokens"), before.at("kv_tokens"));
+    KV_CHECK_EQ(after.at("etag"), before.at("etag"));
+    KV_CHECK_EQ(f.engine->used_bytes(), bytes);
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
+    KV_CHECK_EQ(f.turn(a, "b").at("diagnostics").at("cached_tokens"), before.at("kv_tokens"));
+}
+
+KV_TEST(resident_a_replacement_session_takes_the_slot_of_the_deleted_one) {
+    Fixture f(residents(1));
+    const std::string a = f.put(16384);
+    f.turn(a, "a");
+    f.engine->reset_peak();
+    f.del(a);
+    const std::string b = f.put(16384);
+    KV_CHECK_EQ(f.turn(b, "b").at("tier"), Json("vram"));
+    KV_CHECK_EQ(f.engine->peak_used_bytes(), f.engine->used_bytes());
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(1));
+}
+
+KV_TEST(resident_a_busy_session_keeps_its_slot_and_is_reported_busy) {
+    Fixture f([](Fixture & x) {
+        x.config.max_resident = 1;
+        x.engine_config.step_us = 2000;
+    });
+    const std::string a = f.put();
+    const std::string b = f.put();
+    const TurnPtr t = f.submit(a, {user(std::string(400, 'z'))}, 2000);
+    t->wait_started();
+    const ApiError e = expect_error(409, "vram_full", [&] { f.patch(b, Tier::vram); f.turn(b, "b"); });
+    KV_CHECK_EQ(e.to_json().at("error").at("details").at(0).at("busy"), Json(true));
+    t->cancel();
+    try {
+        Fixture::wait(t);
+    } catch (const ApiError &) {
+    }
+}
+
+KV_TEST(sweep_deletes_an_empty_session_after_its_ttl) {
+    Fixture f([](Fixture & x) {
+        x.config.empty_session_ttl_s = 0.05;
+        x.config.empty_session_min_age_s = 0.0;
+    });
+    const std::string empty = f.put();
+    const std::string used = f.put();
+    f.turn(used, "hello");
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    f.service->sweep_empty_sessions();
+    expect_error(404, "session_not_found", [&] { f.get(empty); });
+    KV_CHECK_EQ(f.tier(used), std::string("vram"));
+    KV_CHECK(!fs::exists(f.dir / "sessions" / empty));
+}
+
+KV_TEST(sweep_leaves_a_session_younger_than_the_minimum_age) {
+    Fixture f([](Fixture & x) { x.config.empty_session_ttl_s = 0.01; });   // minimum age: the default 5 s
+    const std::string id = f.put();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    KV_CHECK(f.service->sweep_empty_sessions().empty());
+    KV_CHECK_EQ(f.tier(id), std::string("vram"));
+}
+
+KV_TEST(sweep_is_off_with_a_ttl_of_zero) {
+    Fixture f([](Fixture & x) { x.config.empty_session_min_age_s = 0.0; });
+    const std::string id = f.put();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    KV_CHECK(f.service->sweep_empty_sessions().empty());
+    KV_CHECK_EQ(f.tier(id), std::string("vram"));
+}
+
+KV_TEST(sweep_frees_the_slot_of_a_resident_session_that_was_emptied) {
+    Fixture f([](Fixture & x) {
+        x.config.max_resident = 1;
+        x.config.empty_session_ttl_s = 0.05;
+        x.config.empty_session_min_age_s = 0.0;
+    });
+    const std::string a = f.put();
+    f.turn(a, "a");
+    put_messages(f, a, {});   // no messages, no tokens, a context that is still held
+    KV_CHECK_EQ(resident_ids(f), std::vector<std::string>{a});
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    f.service->sweep_empty_sessions();
+    KV_CHECK_EQ(resident_ids(f).size(), size_t(0));
+    KV_CHECK_EQ(f.engine->live_contexts(), size_t(0));
+    const std::string b = f.put();
+    KV_CHECK_EQ(f.turn(b, "b").at("tier"), Json("vram"));
+}
+
+KV_TEST(sweep_leaves_a_session_with_a_parked_state_or_messages) {
+    Fixture f([](Fixture & x) {
+        x.config.empty_session_ttl_s = 0.05;
+        x.config.empty_session_min_age_s = 0.0;
+    });
+    const std::string parked = f.put();
+    f.turn(parked, "p");
+    f.patch(parked, Tier::disk);
+    const std::string stored = f.put();
+    put_messages(f, stored, {user("kept")});
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    f.service->sweep_empty_sessions();
+    KV_CHECK_EQ(f.tier(parked), std::string("disk"));
+    KV_CHECK_EQ(f.get(stored).at("n_messages"), Json(1));
 }

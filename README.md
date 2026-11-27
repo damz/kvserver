@@ -64,7 +64,10 @@ messages` and in a fork), data and logs under `/mnt/nvme/optimize/kv-server-data
 | `--model FILE` | | the GGUF model, required with `--engine llama` |
 | `--data DIR` | `/mnt/nvme/optimize/kv-server-data` | sessions live in `DIR/sessions/<id>/` |
 | `--host H` `--port N` | `127.0.0.1:8080` | listen address; a port in use makes the server exit 1 |
-| `--max-active N` | `4` | turns that are evaluated at once; the others wait |
+| `--max-active N` | `1` | turns that are evaluated at once, 1 to 64; the others wait. With `--batching off` (one context per session, evaluated in turn) more than 1 is time slicing between sessions, not more throughput |
+| `--max-resident N` | `1` | sessions that hold a context in VRAM at once; `0`: no limit. An operation that would make one more resident is refused with 409 `vram_full` (see "Resident sessions") |
+| `--empty-session-ttl-seconds N` | `60` | a session with no messages, no tokens and no state that nothing touched for N seconds is deleted by the server; `0`: never |
+| `--empty-session-min-age-ms N` | `5000` | an untouched session younger than this is never deleted, whatever the ttl |
 | `--max-queue N` | `64` | turns that may wait; beyond: 429 `queue_full` |
 | `--max-body-mb N` | `64` | the largest request body; beyond: 413 `payload_too_large` |
 | `--checkpoints N` | `8` (`0` with `--batching on`) | the snapshots of the last N turn starts a session keeps in host RAM, besides the compaction point, the pinned ones and the thinned older ones (see "Checkpoints"); `0`: none are kept |
@@ -196,7 +199,7 @@ A request that would need one of these fails with a 409 that changes nothing and
 |---|---|---|
 | continuation, session in `memory`, `disk` or `none` | load or rebuild the state | 409 `not_resident`; `details[0]` is `{"field": "tier", "code": "<tier>"}` |
 | continuation that needs more context than the session has | grow the context | 409 `context_full`; `details[0]` is `{"field": "context_tokens", "code": "needed_tokens", "message": "<N>"}` |
-| a first turn, `PATCH vram`, or a resize, with no VRAM left | evict another session | 409 `vram_full` |
+| a first turn, `PATCH vram`, a fork in `vram` or a resize, with no VRAM left, or with `--max-resident` sessions resident already | evict another session | 409 `vram_full`; `details` lists the residents |
 | `PATCH memory` / `PATCH disk` beyond a budget | demote or drop another state | 409 `memory_full` / `disk_full` |
 
 | tier | what exists | how it gets there |
@@ -215,12 +218,48 @@ A request that would need one of these fails with a 409 that changes nothing and
   the state covers), and the positions the context reports afterwards. Any mismatch discards it.
   The history entry says which happened: `detail` is `state loaded` or `rebuilt from the tokens`.
   A rebuild is one blocking call: other turns wait for it.
-* **`PATCH context_tokens`** on a parked session changes the record. On a session in `vram` it creates
-  the new context, copies the state into it and frees the old one; both exist for a moment, and when
-  the new one does not fit the answer is `vram_full` with nothing changed (park the session, resize
-  it, bring it back). 409 `context_too_small` below what the session holds.
+* **`PATCH context_tokens`** on a parked session changes the record. On a session in `vram` it saves
+  the state to host RAM, frees the old context, creates the new one and loads the state into it. The
+  old context never coexists with the new one: the peak VRAM is the larger of the two, not their sum.
+  When the new one does not fit, the old capacity is created again and refilled from the same state, and
+  the answer is `vram_full` and the session keeps its record, its tier and its capacity (its context
+  is a restored state, as after any move). 409 `context_too_small` below what the session holds.
 * **A copy on disk outlives a move to `vram`** until the tokens change: a crash right after still finds
   the state. The next continuation removes it, as it belongs to an earlier turn.
+
+### Resident sessions
+
+At most `--max-resident` sessions (default 1) hold a context in VRAM. A session is resident when its
+tier is `vram` and it has a live context; a session in `memory`, `disk` or `none`, and a new session
+that has not been fed yet, hold none. These operations need a context for a session that has none, and
+are refused with 409 `vram_full` and `Retry-After: 1` when the limit is reached:
+
+| operation | counts as a new resident |
+|---|---|
+| first continuation of a session, ephemeral turn included | yes |
+| `PATCH {"tier": "vram"}` | yes |
+| `PUT .../messages` on a session without a context, with a non-empty conversation | yes |
+| `POST .../fork` in `vram` (the parent stays resident, so the limit must be 2 or more) | yes |
+| `PATCH context_tokens`, `PUT .../messages` or a continuation on the resident session | no, same session |
+| `PUT /sessions` (create), `fork` to `memory` or `disk`, any `PATCH` to `memory` or `disk`, `DELETE` | no: no VRAM is used |
+
+A create is always allowed: it allocates nothing, so it can run while another session is resident. Its
+first call that needs a context is refused until a slot is free. An ephemeral turn on a parked session
+is refused with `not_resident` first (promotion is the client's call). `details` of the refusal is the
+list of the resident sessions, each `{"id", "tier", "kv_tokens", "context_tokens", "idle_seconds",
+"busy"}`, so the client can choose which one to park or delete. The same list is attached when the
+engine itself has no room. `GET /stats` has `sessions.max_resident`, `sessions.residents` and
+`sessions.resident_sessions` (ids), `GET /sessions` has `max_resident` and `residents`.
+
+The limit is checked on the engine thread, before the context is created, so no two requests can both
+take the last slot. A session with a turn in progress keeps its slot until the turn ends.
+
+**Empty sessions.** An exception to the manual lifecycle, a safety net for clients that leak: a
+session with no messages, no tokens and no state, that no call has touched (create, `PATCH`, `PUT
+messages`, a turn) for `--empty-session-ttl-seconds` (and at least `--empty-session-min-age-ms`), is
+deleted by the server, resident context included. The log line starts with `info:` and names the id, the
+idle time and whether it was resident. A session that was emptied by `PUT messages` with `[]` and still
+holds a context is covered. A session with a parked state or any message is never deleted.
 
 The server moves a state on its own in three cases. Each is a history entry:
 
@@ -526,7 +565,8 @@ The fork has the parent's etag, its own id, an empty usage and no snapshots. `co
 optional (default: the parent's). 201 with `Location`.
 
 It is for a side request: fork, run the turn on the fork (a summary of the conversation), delete the
-fork. 409 `vram_full` when the second context does not fit (nothing was created), 409 `not_resident`
+fork. 409 `vram_full` when the second context does not fit or `--max-resident` is reached (nothing was
+created; the default of 1 refuses every fork in `vram`: use `"commit": false`, or a fork to `memory`), 409 `not_resident`
 when the parent is not in `vram`, 409 `session_busy`, 409 `context_too_small`, 428 / 412 on the etag.
 
 `POST /sessions/{id}/fork` with `"tier": "memory"` or `"disk"` makes a parked copy and takes no VRAM: the
@@ -653,12 +693,17 @@ million:
   made for the capacity, and the library splits a chunk larger than the micro-batch of the context.
   Two contexts of the same capacity compute the same; after a growth the prompts of the session are
   processed in the micro-batch of the new capacity.
-* **Growth.** `PATCH context_tokens` on a session in `vram` holds the old and the new context for a
-  moment: its peak is the sum of the two contexts, and the state goes through host RAM once. With
-  the q8 model a growth to 200,000 or more never fits live (100,000 to 200,000: 3.0 + 5.2 GiB and
-  the reserve against 8.5 free): 409 `vram_full`, nothing changes. Then: `PATCH memory`, `PATCH context_tokens` (the record only),
-  `PATCH vram`: one context at a time, the peak is the new context. At 93,700 tokens that is 9.9 s +
-  0.03 s + 10.2 s, at 185,000 tokens 19.4 s + 0.05 s + 22.9 s (serialize, SHA-256, load).
+* **Growth.** `PATCH context_tokens` on a session in `vram` saves the state to host RAM, frees the old
+  context, creates the new one and loads the state into it. The peak VRAM is the larger of the two
+  contexts, not their sum (the fake engine test `resident_growth_of_the_only_resident_frees_the_old_context_first`
+  asserts it: 16,384 to 24,000 tokens peaks at the new context, 3,256 MiB, where both at once would be
+  5,560 MiB). With the q8 model the growth of a session from 100,000 to 200,000 tokens needs 5.2 GiB
+  of the 8.5 GiB free, where the old order needed 3.0 + 5.2 GiB. A growth whose new context does not fit
+  alone (with the q8 model: 400,000 tokens) is refused with 409 `vram_full`, and the old capacity is created
+  again from the saved state. The earlier measurements of the two-step way (`PATCH memory`, `PATCH
+  context_tokens` on the record, `PATCH vram`: at 93,700 tokens 9.9 s + 0.03 s + 10.2 s, at 185,000
+  tokens 19.4 s + 0.05 s + 22.9 s, with the SHA-256 of the parked state) are what a client pays when it
+  wants the state on disk too. The one-call growth was not timed on the GPU.
 * **Measured at depth** (`tests/run-gpu.sh deep`: one session filled through the API in four GPU
   jobs, parked on disk between them). 299,254 tokens in a context of 300,000 on the q8 model: prompt
   processing falls from 533 tok/s (first 23,000 tokens, micro-batch 64) to 164 tok/s (at 293,000,

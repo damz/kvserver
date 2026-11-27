@@ -28,6 +28,9 @@
 #                              with --state-moves off; then one clean prompt-processing measurement at 64 and 256
 #   tests/run-gpu.sh ephemeral the A/B test of an ephemeral turn and of a cancelled one (tests/gpu_test.py, stage
 #                              ephemeral), with --fused-visit off and with the default kernels
+#   tests/run-gpu.sh resident  --max-resident 1 on the model: the second session is refused and listed, park, promote,
+#                              identical replies after the move, growth of the only resident, a replacement session
+#                              (one short job; kv-resident.mon.csv has the VRAM over time, so the peak of the growth)
 #   tests/run-gpu.sh deep      one job of the fill of a session to 300,000 tokens through the API (gpu_agent_test.py
 #                              deep): run it until it reports the measurements at the target; deep-reset starts over
 #
@@ -206,6 +209,11 @@ case "$STAGE" in
   rollback-20k)
     KV_AB_CHARS=75000 KV_AB_TAG=20k KV_SERVER_FLAGS="--fused-visit off" run kv-rollback-20k python3 tests/gpu_test.py rollback
     ;;
+  resident)
+    # --max-resident 1: the second session is refused, a park frees the slot, a promoted session replies like one that never moved
+    # (exact kernels), the only resident grows, a replacement takes the slot. Two sessions of 8192 tokens and about ten short turns.
+    KV_SERVER_FLAGS="--fused-visit off" run kv-resident python3 tests/gpu_test.py resident
+    ;;
   park)
     # park and restore (memory, disk) against a session that never moved, with the snapshot round trip as the canonical state: exact kernels
     H="--debug-feed on --debug-verify-state on --fused-visit off"
@@ -264,5 +272,5 @@ case "$STAGE" in
     run kv-main  python3 tests/gpu_test.py main
     run kv-sweep python3 tests/gpu_test.py sweep
     ;;
-  *) echo "usage: tests/run-gpu.sh [smoke|park|rollback|rollback-20k|overhead|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|v2h|v2i|v2j|edit|editcost|editcost60|long-sizes|long-deep|all]" >&2; exit 2 ;;
+  *) echo "usage: tests/run-gpu.sh [smoke|park|resident|rollback|rollback-20k|overhead|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|v2h|v2i|v2j|edit|editcost|editcost60|long-sizes|long-deep|all]" >&2; exit 2 ;;
 esac

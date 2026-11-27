@@ -73,6 +73,9 @@ public:
     // exposed for tests
     size_t live_contexts() const { return contexts_.size(); }
     size_t live_samplers() const { return samplers_.size(); }
+    size_t used_bytes() const { return used_; }          // emulated VRAM in use now
+    size_t peak_used_bytes() const { return peak_used_; } // the most it was in use since the start or reset_peak()
+    void reset_peak() { peak_used_ = used_; }
     std::vector<ContextId> live_ids() const;   // ascending
     uint64_t evaluations() const { return evaluations_; }   // decode() calls so far
     uint64_t snapshots_taken() const { return snapshots_taken_; }
@@ -114,6 +117,7 @@ private:
     std::map<ContextId, Ctx> contexts_;
     std::map<SamplerId, Sampler> samplers_;
     size_t used_ = 0;
+    size_t peak_used_ = 0;
     ContextId next_id_ = 1;
     SamplerId next_sampler_ = 1;
     uint64_t evaluations_ = 0;

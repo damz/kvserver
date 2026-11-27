@@ -43,6 +43,9 @@ Json ApiError::to_json() const {
     for (const Issue & issue : details_) {
         details.push_back(issue.to_json());
     }
+    for (const Json & record : records_) {
+        details.push_back(record);
+    }
     return Json{{"error", Json{{"code", code_}, {"message", message_}, {"details", details}}}};
 }
 

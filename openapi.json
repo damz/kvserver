@@ -3,7 +3,7 @@
   "info": {
     "title": "kv-server API",
     "version": "2.0.0",
-    "description": "Sessions with an explicit KV cache tier (disk / memory / vram) and hash-checked continuations.\n\nThe etag of a session is a pure function of its message history: the lowercase hex SHA-256 of the stream `\"kvstore-etag-v1\" || u64_be(len) || canonical(message) ...`, where canonical is compact JSON with keys sorted bytewise. Tool calls and tool results are members of messages, so the etag covers them. The same history always has the same etag, whatever the session id.\n\nA continuation must carry the session's current etag, in the body (`etag`) or in the `If-Match` header (strong comparison). A mismatch is a 412 that changes nothing.\n\nThe KV lifecycle is manual. A continuation never moves a state between tiers, never grows a context and never evicts another session: a session that is not in `vram` answers 409 `not_resident`, a context that is too small 409 `context_full`, a full VRAM 409 `vram_full`. The client changes tiers and capacities with `PATCH`. The server moves a state on its own in two cases only: every state is written to disk at a graceful shutdown, and a state that cannot be kept is lost (tier `none`). Every transition is in the `history` of the session."
+    "description": "Sessions with an explicit KV cache tier (disk / memory / vram) and hash-checked continuations.\n\nThe etag of a session is a pure function of its message history: the lowercase hex SHA-256 of the stream `\"kvstore-etag-v1\" || u64_be(len) || canonical(message) ...`, where canonical is compact JSON with keys sorted bytewise. Tool calls and tool results are members of messages, so the etag covers them. The same history always has the same etag, whatever the session id.\n\nA continuation must carry the session's current etag, in the body (`etag`) or in the `If-Match` header (strong comparison). A mismatch is a 412 that changes nothing.\n\nThe KV lifecycle is manual. A continuation never moves a state between tiers, never grows a context and never evicts another session: a session that is not in `vram` answers 409 `not_resident`, a context that is too small 409 `context_full`, a full VRAM, or `--max-resident` sessions that already hold a context (default 1), 409 `vram_full` (the details list the resident sessions). The client changes tiers and capacities with `PATCH`. The server moves a state on its own in two cases only: every state is written to disk at a graceful shutdown, and a state that cannot be kept is lost (tier `none`). The one deletion it makes on its own is that of a session with no messages, no tokens and no state that nothing touched for `--empty-session-ttl-seconds` (default 60). Every transition is in the `history` of the session."
   },
   "servers": [
     {
@@ -120,7 +120,7 @@
       "patch": {
         "operationId": "patchSession",
         "summary": "Move the session's state to another tier, or change the capacity of its context",
-        "description": "`tier`: `vram` is a live context holding the state (a parked state is loaded, or the tokens are processed again when no valid state exists); `memory` is the serialized state in host RAM, no GPU context; `disk` is the serialized state in state.bin, nothing large in RAM. A session without tokens has no state: the request is a no-op and the tier stays `vram`. A PATCH to the current tier is a no-op.\n\n`context_tokens`: a parked session only changes its record. A session in `vram` gets a new context that receives a copy of its state; both contexts exist for a moment.\n\nNothing is evicted to make room. Errors that change nothing: 409 `vram_full` (no room for the context), 409 `memory_full` and 409 `disk_full` (the budgets `--memory-budget-mb`, `--disk-budget-mb`), 409 `context_too_small` (the session holds more tokens), 409 `context_fixed` (`--batching on`: larger than a slot), 409 `session_busy` (a generation is in progress). 409 `state_lost`: the state file does not match its record; the session is now in tier `none`.",
+        "description": "`tier`: `vram` is a live context holding the state (a parked state is loaded, or the tokens are processed again when no valid state exists); `memory` is the serialized state in host RAM, no GPU context; `disk` is the serialized state in state.bin, nothing large in RAM. A session without tokens has no state: the request is a no-op and the tier stays `vram`. A PATCH to the current tier is a no-op.\n\n`context_tokens`: a parked session only changes its record. A session in `vram` has its state saved to host RAM, its old context freed, a new context created and the state loaded into it: the peak VRAM is the larger of the two contexts. When the new one does not fit, the old capacity is created again and the request fails with 409 `vram_full`.\n\nNothing is evicted to make room. `tier` `vram` for a second session is refused when `--max-resident` sessions hold a context already. Errors that change nothing: 409 `vram_full` (no room for the context, or the limit of resident sessions; the details list the residents), 409 `memory_full` and 409 `disk_full` (the budgets `--memory-budget-mb`, `--disk-budget-mb`), 409 `context_too_small` (the session holds more tokens), 409 `context_fixed` (`--batching on`: larger than a slot), 409 `session_busy` (a generation is in progress). 409 `state_lost`: the state file does not match its record; the session is now in tier `none`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -157,7 +157,7 @@
       "post": {
         "operationId": "continuation",
         "summary": "Append messages and generate the assistant's reply",
-        "description": "Checks the precondition, appends the messages, renders the conversation with the model's chat template, processes only the tokens the KV state does not cover yet, generates, appends the reply and updates the etag.\n\nThe session must be in tier `vram` (409 `not_resident`, the detail names the tier) and the request must fit its context (409 `context_full`, the detail gives the tokens needed). Neither is repaired by the server. A session without tokens gets its context here (409 `vram_full` when it does not fit). A second continuation for a session that is generating waits for the first one; its etag is stale by then (412).\n\nWith `stream: true` the response is `text/event-stream`. Events, each `event: <name>` and `data: <json>`: `start` {session, state_source, prompt_tokens, cached_tokens, tier, context_tokens}, sent when the preconditions hold and before the prompt is processed; `delta` {reasoning_content} or {content}; `tool_call` {index, id, name}; `tool_call_delta` {index, arguments}: the next fragment of the JSON arguments; `tool_call_done` {index, id, name, arguments, valid}; `done`: the body of the response without stream; `error`: an error object. A refusal before the turn starts is an ordinary error response, not a stream.\n\nClosing the connection cancels the generation within one token, streamed or not. When at least one token was generated, the messages of the request and the partial reply are committed, the etag advances and `stop_reason` is `cancelled`: read the session to get its etag and its last message. When no token was generated, nothing is committed and the etag is unchanged.\n\nQueue: at most `--max-active` turns are evaluated at once, the others wait. 429 `queue_full` and 503 `overloaded` / `shutting_down` carry `Retry-After`.",
+        "description": "Checks the precondition, appends the messages, renders the conversation with the model's chat template, processes only the tokens the KV state does not cover yet, generates, appends the reply and updates the etag.\n\nThe session must be in tier `vram` (409 `not_resident`, the detail names the tier) and the request must fit its context (409 `context_full`, the detail gives the tokens needed). Neither is repaired by the server. A session without a context gets one here (409 `vram_full` when it does not fit or when `--max-resident` sessions hold one already; the details list them). A second continuation for a session that is generating waits for the first one; its etag is stale by then (412).\n\nWith `stream: true` the response is `text/event-stream`. Events, each `event: <name>` and `data: <json>`: `start` {session, state_source, prompt_tokens, cached_tokens, tier, context_tokens}, sent when the preconditions hold and before the prompt is processed; `delta` {reasoning_content} or {content}; `tool_call` {index, id, name}; `tool_call_delta` {index, arguments}: the next fragment of the JSON arguments; `tool_call_done` {index, id, name, arguments, valid}; `done`: the body of the response without stream; `error`: an error object. A refusal before the turn starts is an ordinary error response, not a stream.\n\nClosing the connection cancels the generation within one token, streamed or not. When at least one token was generated, the messages of the request and the partial reply are committed, the etag advances and `stop_reason` is `cancelled`: read the session to get its etag and its last message. When no token was generated, nothing is committed and the etag is unchanged.\n\nQueue: at most `--max-active` turns are evaluated at once, the others wait. 429 `queue_full` and 503 `overloaded` / `shutting_down` carry `Retry-After`.",
         "parameters": [
           {
             "name": "If-Match",
@@ -357,7 +357,7 @@
       "post": {
         "operationId": "forkSession",
         "summary": "A new session with a copy of the messages and of the KV state",
-        "description": "Creates a session that holds the messages, the tokens and the options of this one, with a context of its own in `vram` that holds a copy of the KV state (the state is serialized from the parent's context and loaded into the new one; the parent's context is only read). The fork has the same etag as the parent, its own id, an empty usage and no checkpoints. The parent is not changed. Use it for a side request (a summary of the conversation): run the turn on the fork, then delete the fork.\n\n428 / 412 on the etag, 409 `session_busy`, 409 `not_resident` (the parent is not in `vram`), 409 `vram_full` (no room for the second context), 409 `context_too_small` (`context_tokens` below what the conversation needs).",
+        "description": "Creates a session that holds the messages, the tokens and the options of this one, with a context of its own in `vram` that holds a copy of the KV state (the state is serialized from the parent's context and loaded into the new one; the parent's context is only read). The fork has the same etag as the parent, its own id, an empty usage and no checkpoints. The parent is not changed. Use it for a side request (a summary of the conversation): run the turn on the fork, then delete the fork.\n\n428 / 412 on the etag, 409 `session_busy`, 409 `not_resident` (the parent is not in `vram`), 409 `vram_full` (no room for the second context, or `--max-resident` would be exceeded: the parent is resident, so a fork in `vram` needs a limit of 2 or more; a fork to `memory` or `disk` takes no slot), 409 `context_too_small` (`context_tokens` below what the conversation needs).",
         "requestBody": {
           "required": false,
           "content": {
@@ -749,7 +749,9 @@
       "SessionList": {
         "type": "object",
         "required": [
-          "sessions"
+          "sessions",
+          "max_resident",
+          "residents"
         ],
         "properties": {
           "sessions": {
@@ -757,6 +759,16 @@
             "items": {
               "$ref": "#/components/schemas/SessionSummary"
             }
+          },
+          "max_resident": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "`--max-resident`: the sessions that may hold a context in VRAM at once. 0: no limit."
+          },
+          "residents": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The sessions that hold a context now."
           }
         },
         "additionalProperties": false
@@ -1355,6 +1367,46 @@
         },
         "additionalProperties": false
       },
+      "ResidentSession": {
+        "type": "object",
+        "description": "One element of `details` of a 409 `vram_full`: a session that holds a context in VRAM. The client chooses which one to park (`PATCH` tier `memory` or `disk`) or delete. A `busy` session cannot be moved: wait for `Retry-After`.",
+        "required": [
+          "id",
+          "tier",
+          "kv_tokens",
+          "context_tokens",
+          "idle_seconds",
+          "busy"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "vram"
+            ]
+          },
+          "kv_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "context_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "idle_seconds": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Seconds since the last call that changed or used the session."
+          },
+          "busy": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
       "ErrorDetail": {
         "type": "object",
         "required": [
@@ -1399,7 +1451,14 @@
               "details": {
                 "type": "array",
                 "items": {
-                  "$ref": "#/components/schemas/ErrorDetail"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorDetail"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ResidentSession"
+                    }
+                  ]
                 }
               }
             },
@@ -1499,7 +1558,7 @@
           },
           "sessions": {
             "type": "object",
-            "description": "`total`, `busy`, `by_tier` {vram, memory, disk, none}"
+            "description": "`total`, `busy`, `by_tier` {vram, memory, disk, none}, `max_resident` (0: no limit), `residents` (sessions that hold a context), `resident_sessions` (their ids)"
           },
           "turns": {
             "type": "object",
@@ -1507,7 +1566,7 @@
           },
           "limits": {
             "type": "object",
-            "description": "`max_active`, `max_queue`, `memory_budget_bytes`, `disk_budget_bytes`, `max_context_tokens`, `batching`, `canonical_state` `checkpoint_budget_bytes`."
+            "description": "`max_active`, `max_resident`, `empty_session_ttl_seconds`, `max_queue`, `memory_budget_bytes`, `disk_budget_bytes`, `max_context_tokens`, `batching`, `canonical_state` `checkpoint_budget_bytes`."
           },
           "state_source": {
             "type": "object",

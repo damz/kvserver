@@ -207,6 +207,17 @@ class Server:
         return os.path.join(self.data, "sessions", *parts)
 
 
+def legacy_limits(flags):
+    """The scenarios written before --max-resident assume any number of live sessions, four turns at once
+    and no sweep of empty sessions. The server's defaults are 1, 1 and 60 s: a scenario gets the old limits
+    for each of these flags that it does not set itself."""
+    out = []
+    for flag, value in (("--max-resident", "0"), ("--max-active", "4"), ("--empty-session-ttl-seconds", "0")):
+        if flag not in flags:
+            out += [flag, value]
+    return out
+
+
 def session_dir(server, sid):
     return server.file(sid)
 
@@ -399,7 +410,8 @@ def scenario_basic(c):
     check_eq([(e["event"], e["from"], e["to"]) for e in s["history"]], [("created", "none", "vram")], "the history begins with the creation")
     # the shape of the list, and of the times
     listing = c.call("GET", "/sessions")
-    check_eq((listing.status, list(listing.json.keys())), (200, ["sessions"]), "GET /sessions is an object with one member, sessions")
+    check_eq((listing.status, sorted(listing.json.keys())), (200, ["max_resident", "residents", "sessions"]),
+             "GET /sessions is an object with the members sessions, max_resident and residents")
     mine = [x for x in listing.json["sessions"] if x["id"] == sid]
     check_eq(len(mine), 1, "the new session is listed once")
     check_eq(sorted(mine[0].keys()), ["busy", "context_tokens", "etag", "id", "kv_tokens", "n_messages", "n_tokens", "tier", "updated_at"],
@@ -991,6 +1003,99 @@ def scenario_vram_full(c):
     st = c.call("GET", "/stats").json
     check_eq(st["sessions"]["by_tier"], {"vram": 3, "memory": 0, "disk": 1, "none": 0}, "GET /stats: sessions per tier")
     check(st["memory"]["vram_contexts_bytes"] > 0 and st["memory"]["disk_states_bytes"] > 0, "GET /stats: memory in use")
+
+
+RESIDENT_FIELDS = ["busy", "context_tokens", "id", "idle_seconds", "kv_tokens", "tier"]
+
+
+def residents_of(c):
+    return c.call("GET", "/stats").json["sessions"]["resident_sessions"]
+
+
+def scenario_resident(c, c2):
+    print("resident: --max-resident bounds the sessions that hold a context in VRAM")
+    a, b = (c.put_session().json["id"] for _ in range(2))
+    ra = c.turn(a, "a")
+    check_eq(ra.status, 200, "the first session is served")
+    st = c.call("GET", "/stats").json
+    check_eq((st["sessions"]["max_resident"], st["sessions"]["residents"], st["sessions"]["resident_sessions"], st["limits"]["max_resident"]),
+             (1, 1, [a], 1), "GET /stats: one resident")
+    listing = c.call("GET", "/sessions").json
+    check_eq((listing["max_resident"], listing["residents"]), (1, 1), "GET /sessions: the limit and the count")
+    before = {x: c.get(x).json for x in (a, b)}
+    # a create allocates nothing, so it is allowed while a session is resident; the first turn is refused
+    check_eq(c.put_session().status, 201, "a create is allowed while a session is resident")
+    e = is_error(c.turn(b, "b"), 409, "vram_full")
+    check_eq(len(e["details"]), 1, "the refusal lists one resident")
+    d = e["details"][0]
+    check_eq(sorted(d.keys()), RESIDENT_FIELDS, "the fields of a resident")
+    check_eq((d["id"], d["tier"], d["kv_tokens"], d["context_tokens"], d["busy"]), (a, "vram", before[a]["kv_tokens"], 8192, False), "the resident")
+    check(isinstance(d["idle_seconds"], (int, float)) and d["idle_seconds"] >= 0, "idle_seconds is a number")
+    for x in (a, b):
+        check_eq(c.get(x).json, before[x], "vram_full changed nothing (%s)" % x)
+    # promotion and fork in vram are refused the same way; a fork to memory takes no slot
+    check_eq(c.patch(a, "memory").json["tier"], "memory", "the client parks a")
+    check_eq(c.turn(b, "b").status, 200, "b has the slot")
+    parked = c.get(a).json
+    e = is_error(c.patch(a, "vram"), 409, "vram_full")
+    check_eq([x["id"] for x in e["details"]], [b], "the promotion of a second session lists b")
+    check_eq(c.get(a).json, parked, "a refused promotion changed nothing")
+    etag_b = c.get(b).json["etag"]
+    is_error(c.call("POST", "/sessions/%s/fork" % b, {"etag": etag_b}), 409, "vram_full")
+    r = c.call("POST", "/sessions/%s/fork" % b, {"etag": etag_b, "tier": "memory"})
+    check_eq((r.status, r.json["tier"]), (201, "memory"), "a parked fork is allowed")
+    # an ephemeral turn on a parked session needs residency first
+    is_error(c.cont(a, [user("side")], parked["etag"], 8, commit=False), 409, "not_resident")
+    check_eq(c.cont(b, [user("side")], etag_b, 8, commit=False).status, 200, "an ephemeral turn on the resident session is served")
+    # park b, bring a back: the moved state continues where it stopped
+    check_eq(c.patch(b, "disk").json["tier"], "disk", "b is parked")
+    check_eq(c.patch(a, "vram").json["tier"], "vram", "a is promoted")
+    r2 = c.turn(a, "a2")
+    check_eq((r2.status, r2.json["usage"]["cached_tokens"]), (200, parked["kv_tokens"]), "a continues from its moved state")
+    check_eq(r2.json["etag"], etag_of([user("a"), ra.json["message"], user("a2"), r2.json["message"]]), "etag of a")
+    check_eq(residents_of(c), [a], "one resident")
+    # growth of the only resident, and a replacement session
+    check_eq(c.resize(a, 16384).json["context_tokens"], 16384, "the only resident grows")
+    check_eq(residents_of(c), [a], "still one resident")
+    check_eq(c.call("DELETE", "/sessions/" + a).status, 204, "the old session is deleted")
+    check_eq(residents_of(c), [], "no resident")
+    n = c.put_session(16384).json["id"]
+    check_eq(c.turn(n, "replacement").status, 200, "the replacement session is served")
+    check_eq(residents_of(c), [n], "the replacement is the resident")
+
+    # two slots
+    x, y, z = (c2.put_session().json["id"] for _ in range(3))
+    c2.turn(x, "x")
+    c2.turn(y, "y")
+    e = is_error(c2.turn(z, "z"), 409, "vram_full")
+    check_eq(sorted(d["id"] for d in e["details"]), sorted([x, y]), "two residents are listed")
+    c2.patch(x, "memory")
+    check_eq(c2.turn(z, "z").status, 200, "a slot is free after a park")
+    check_eq(c2.call("GET", "/stats").json["sessions"]["residents"], 2, "two residents")
+
+
+def scenario_empty_sessions(c):
+    print("empty sessions: a session with no messages and no state is deleted after the ttl")
+    idle = c.put_session().json["id"]
+    used = c.put_session().json["id"]
+    c.turn(used, "hello")
+    time.sleep(0.5)
+    check_eq(c.get(idle).status, 200, "a session younger than the minimum age is left alone")
+    deadline = time.time() + 20
+    while time.time() < deadline and c.get(idle).status == 200:
+        time.sleep(0.2)
+    is_error(c.get(idle), 404, "session_not_found")
+    check_eq(c.get(used).status, 200, "a session with a conversation is kept")
+    # an emptied session that still holds a context frees its slot
+    emptied = c.put_session().json["id"]
+    c.turn(emptied, "x")
+    r = c.call("PUT", "/sessions/%s/messages" % emptied, {"etag": c.get(emptied).json["etag"], "messages": []})
+    check_eq(r.status, 200, "PUT messages empties the session: " + r.describe())
+    deadline = time.time() + 20
+    while time.time() < deadline and c.get(emptied).status == 200:
+        time.sleep(0.2)
+    is_error(c.get(emptied), 404, "session_not_found")
+    check(emptied not in residents_of(c), "the emptied session no longer holds a context")
 
 
 def scenario_moves_off(c):
@@ -1675,6 +1780,7 @@ def main():
         index[0] += 1
         # the scenarios written for plain contexts: a session in vram keeps its context
         extra = [] if any("canonical-state" in f for f in flags) else ["--canonical-state", "off", "--checkpoints", "0"]
+        extra += legacy_limits(flags)
         s = Server(name, PORT + index[0], *extra, *flags).start()
         servers.append(s)
         return ServerClient(s)
@@ -1735,6 +1841,10 @@ def main():
         scenario_restart(start("restart"))
     if wants("vram"):
         scenario_vram_full(start("vram"))
+    if wants("resident"):
+        scenario_resident(start("resident1", "--max-resident", "1"), start("resident2", "--max-resident", "2"))
+    if wants("empty"):
+        scenario_empty_sessions(start("empty", "--empty-session-ttl-seconds", "1", "--empty-session-min-age-ms", "700"))
     if wants("moves"):
         scenario_moves_off(start("moves", "--state-moves", "off"))
     if wants("corrupt"):

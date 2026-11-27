@@ -65,6 +65,7 @@ def server():
         flags = ["--model", MODEL] + flags
     else:
         flags += ["--fake-vram-mib", "1000000"]
+    flags += T.legacy_limits(flags)
     s = T.Server("agent", PORT, *flags, engine="fake" if FAKE else "llama").start()
     c = T.Client(s.port)
     c.server = s
@@ -703,6 +704,7 @@ def stage_deep():
     id_file = os.path.join(DATA, "deep-session.txt")
     resumed = os.path.exists(id_file)
     flags = list(FLAGS) + (["--fake-vram-mib", "1000000"] if FAKE else ["--model", MODEL])
+    flags += T.legacy_limits(flags)
     s = T.Server("deep", PORT, *flags, data=data, fresh=not resumed, engine="fake" if FAKE else "llama").start()
     c = T.Client(s.port)
     c.timeout = 3600

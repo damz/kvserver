@@ -366,7 +366,9 @@ Json Service::replace_messages(const std::string & id, const ReplaceMessagesRequ
                            {Issue{"context_tokens", "needed_tokens", std::to_string(need)}});
         }
         // A session that never held anything gets its context here, like at its first continuation.
+        s.last_used = std::chrono::steady_clock::now();
         if (!s.ctx && !tokens.empty()) {
+            require_resident_slot();
             s.ctx = create_context(old.context_tokens);   // 409 vram_full, nothing changed
         }
 
@@ -507,6 +509,7 @@ Json Service::fork(const std::string & id, const ForkRequest & request, const st
         } else if (parent->ctx) {
             // the copy: the state of the parent's context, serialized and loaded into a context of the fork.
             // Serializing reads the parent's context and changes nothing in it.
+            require_resident_slot();
             const ContextId fresh = create_context(context_tokens);   // 409 vram_full, nothing changed
             CtxGuard guard{engine_, fresh};
             bool copied = false;

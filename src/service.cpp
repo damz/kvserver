@@ -31,7 +31,7 @@ Service::Service(Engine & engine, Store & store, ServiceConfig config)
       }()),
       thread_([this] { return round(); }) {}
 
-Service::~Service() = default;
+Service::~Service() { stop_sweeper(); }
 
 // ---- lifecycle --------------------------------------------------------------------------------
 
@@ -118,15 +118,20 @@ void Service::open() {
         const std::scoped_lock reg(registry_mutex_);
         sessions_[id] = std::move(s);
     }
+    if (cfg_.empty_session_ttl_s > 0) {
+        sweeper_ = std::thread([this] { sweeper_loop(); });
+    }
 }
 
 void Service::begin_shutdown() {
+    stop_sweeper();
     stop_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(int64_t(cfg_.shutdown_grace_s * 1000.0));
     stopping_.store(true);
     thread_.wake();
 }
 
 void Service::shutdown() {
+    stop_sweeper();
     stopping_.store(true);
     // every turn ends: a waiting one is refused, a running one is cancelled and commits what it has
     std::vector<TurnPtr> turns = thread_.run([this] {
@@ -211,11 +216,51 @@ void Service::precondition_failed(bool disagree) {
                          "messages and its etag.");
 }
 
-void Service::vram_full() {
+size_t Service::resident_count() const {
+    size_t n = 0;
+    const std::scoped_lock reg(registry_mutex_);
+    for (const auto & [id, s] : sessions_) {
+        n += s->ctx != 0;
+    }
+    return n;
+}
+
+// Engine thread (the only writer of `ctx`): the sessions that hold a context, with what a client needs
+// to choose which one to park or delete.
+Json Service::residents_json() const {
+    const auto now = std::chrono::steady_clock::now();
+    Json out = Json::array();
+    const std::scoped_lock reg(registry_mutex_);
+    for (const auto & [id, s] : sessions_) {
+        if (!s->ctx) {
+            continue;
+        }
+        const double idle = std::chrono::duration<double>(now - s->last_used).count();
+        out.push_back(Json{{"id", id},
+                            {"tier", name(s->tier())},
+                            {"kv_tokens", s->data.held},
+                            {"context_tokens", s->data.context_tokens},
+                            {"idle_seconds", std::round(idle * 10.0) / 10.0},
+                            {"busy", s->busy}});
+    }
+    return out;
+}
+
+void Service::vram_full(bool limit) {
+    const std::string how = limit
+        ? "at most " + std::to_string(cfg_.max_resident) + " session(s) may hold a context in VRAM (--max-resident), and the sessions in details do. "
+        : "not enough VRAM for the context. ";
     throw ApiError(409, "vram_full",
-                   "not enough VRAM for the context. Nothing is evicted on behalf of a request: move another session out of vram "
-                   "(PATCH tier memory or disk), or delete one, and try again.")
+                   how + "Nothing is evicted on behalf of a request: move a resident session out of vram (PATCH tier memory or disk), "
+                         "or delete one, and try again. A session that is busy frees its slot when its turn ends.")
+        .records(residents_json())
         .retry_after(kCapacityRetrySeconds);
+}
+
+void Service::require_resident_slot() {
+    if (cfg_.max_resident > 0 && resident_count() >= cfg_.max_resident) {
+        vram_full(true);
+    }
 }
 
 void Service::session_busy(const std::string & id) {
@@ -341,11 +386,13 @@ Json Service::list_sessions() {
         }
     }
     Json out = Json::array();
+    size_t residents = 0;
     for (const SessionPtr & s : all) {
         const std::shared_lock lk(s->mutex);
+        residents += s->ctx != 0;
         out.push_back(summary(*s));
     }
-    return Json{{"sessions", out}};
+    return Json{{"sessions", out}, {"max_resident", cfg_.max_resident}, {"residents", residents}};
 }
 
 Json Service::get_session(const std::string & id) {
@@ -357,6 +404,85 @@ Json Service::get_session(const std::string & id) {
     return resource(*s);
 }
 
+void Service::erase_session(const SessionPtr & s) {
+    const std::string id = s->data.id;
+    {
+        const std::scoped_lock reg(registry_mutex_);
+        sessions_.erase(id);
+    }
+    {
+        const std::unique_lock lk(s->mutex);
+        discard_context(*s);
+        s->blob.clear();
+        s->blob.shrink_to_fit();
+    }
+    store_.remove_session(id);
+}
+
+std::vector<std::string> Service::sweep_empty_sessions() {
+    return thread_.run([&] {
+        std::vector<std::string> removed;
+        if (cfg_.empty_session_ttl_s <= 0) {
+            return removed;
+        }
+        const double threshold = std::max(cfg_.empty_session_ttl_s, cfg_.empty_session_min_age_s);
+        const auto now = std::chrono::steady_clock::now();
+        std::vector<SessionPtr> candidates;
+        {
+            const std::scoped_lock reg(registry_mutex_);
+            for (const auto & [id, s] : sessions_) {
+                const bool empty = s->data.messages.empty() && s->data.tokens.empty() && !s->data.state && !s->on_disk && s->blob.empty();
+                if (empty && !s->busy && std::chrono::duration<double>(now - s->last_used).count() >= threshold) {
+                    candidates.push_back(s);
+                }
+            }
+        }
+        for (const SessionPtr & s : candidates) {
+            const bool wanted = std::any_of(waiting_.begin(), waiting_.end(), [&](const WorkPtr & w) { return w->turn->request().session == s->data.id; });
+            if (wanted) {
+                continue;
+            }
+            const double idle = std::chrono::duration<double>(now - s->last_used).count();
+            const bool resident = s->ctx != 0;
+            erase_session(s);
+            log_line("info: session " + s->data.id + " event=expired reason=empty idle_seconds=" + std::to_string(int(idle)) + " context_tokens=" +
+                     std::to_string(s->data.context_tokens) + " resident=" + (resident ? "yes" : "no") +
+                     " (no messages and no state for --empty-session-ttl-seconds)");
+            removed.push_back(s->data.id);
+        }
+        return removed;
+    });
+}
+
+void Service::sweeper_loop() {
+    const double period_s = std::clamp(cfg_.empty_session_ttl_s / 4.0, 0.05, 5.0);
+    std::unique_lock lk(sweeper_mutex_);
+    while (!sweeper_stop_) {
+        sweeper_cv_.wait_for(lk, std::chrono::duration<double>(period_s), [this] { return sweeper_stop_; });
+        if (sweeper_stop_) {
+            break;
+        }
+        lk.unlock();
+        try {
+            sweep_empty_sessions();
+        } catch (const std::exception & e) {
+            log_line(std::string("sweep of empty sessions failed: ") + e.what());
+        }
+        lk.lock();
+    }
+}
+
+void Service::stop_sweeper() {
+    {
+        const std::scoped_lock lk(sweeper_mutex_);
+        sweeper_stop_ = true;
+    }
+    sweeper_cv_.notify_all();
+    if (sweeper_.joinable()) {
+        sweeper_.join();
+    }
+}
+
 void Service::delete_session(const std::string & id) {
     for (;;) {
         // a turn of the session is cancelled first; the session is deleted when it has ended
@@ -366,17 +492,7 @@ void Service::delete_session(const std::string & id) {
                 not_found(id);
             }
             if (!s->busy) {
-                {
-                    const std::scoped_lock reg(registry_mutex_);
-                    sessions_.erase(id);
-                }
-                {
-                    const std::unique_lock lk(s->mutex);
-                    discard_context(*s);
-                    s->blob.clear();
-                    s->blob.shrink_to_fit();
-                }
-                store_.remove_session(id);
+                erase_session(s);
                 log_line("session " + id + " event=deleted");
                 return nullptr;
             }
@@ -442,7 +558,7 @@ ContextId Service::create_context(uint32_t n_ctx) {
             throw;
         }
     }
-    vram_full();
+    vram_full(false);
 }
 
 void Service::discard_context(Session & s) {
@@ -522,6 +638,7 @@ bool Service::restore_into(ContextId ctx, const std::vector<uint8_t> & state, si
 // vram: a live context that holds the session's tokens. A parked state is loaded when there is one
 // and moves are allowed, otherwise the tokens are prefetched again. Returns which of the two.
 std::string Service::promote(Session & s) {
+    require_resident_slot();
     const ContextId ctx = create_context(s.data.context_tokens);
     CtxGuard guard{engine_, ctx};
     bool restored = false;
@@ -551,9 +668,33 @@ std::string Service::promote(Session & s) {
     return restored ? "state loaded" : "rebuilt from the tokens";
 }
 
+// Fills a new context with what the record says the session holds: the saved state when there is one
+// and states may move, else the tokens processed again. Returns false when the state did not validate
+// and the tokens were used.
+bool Service::refill_context(Session & s, ContextId ctx, const std::vector<uint8_t> & state) {
+    if (s.data.held == 0) {
+        return true;
+    }
+    if (cfg_.state_moves && !state.empty()) {
+        std::string why;
+        if (restore_into(ctx, state, s.data.held, std::nullopt, why)) {
+            return true;
+        }
+        log_line("session " + s.data.id + ": the state copied into the new context does not validate (" + why +
+                 "); the tokens are prefetched again");
+        engine_.clear(ctx);
+    }
+    const std::vector<Token> covered(s.data.tokens.begin(), s.data.tokens.begin() + std::ptrdiff_t(s.data.held));
+    engine_.prefill(ctx, covered);
+    forget_all_checkpoints(s);
+    return false;
+}
+
 // The capacity of the session's context. A parked session only changes its record. A live one gets a
-// new context that receives a copy of its state: both contexts exist for a moment, and when the new
-// one does not fit the request fails with nothing changed (park the session, resize it, bring it back).
+// new context that receives its state. The old context is freed before the new one is created, so the
+// peak is the larger of the two, not their sum (one resident session may use nearly all the VRAM). The
+// state waits in host RAM meanwhile. When the new context does not fit, the old capacity is created
+// again and filled from the same state, and the request fails with the session as it was.
 void Service::resize(Session & s, uint32_t context_tokens) {
     if (context_tokens < s.data.tokens.size() + engine_.closing_headroom()) {
         throw ApiError(409, "context_too_small",
@@ -566,25 +707,32 @@ void Service::resize(Session & s, uint32_t context_tokens) {
                            " tokens (--slot-context-tokens); it cannot be larger");
     }
     if (s.ctx && engine_.context_capacity(s.ctx) != engine_.capacity_for(context_tokens)) {
-        const ContextId fresh = create_context(context_tokens);
-        CtxGuard guard{engine_, fresh};
-        bool copied = false;
-        if (cfg_.state_moves && s.data.held > 0) {
-            std::string why;
-            const std::vector<uint8_t> state = engine_.save_state(s.ctx);
-            copied = restore_into(fresh, state, s.data.held, std::nullopt, why);
-            if (!copied) {
-                log_line("session " + s.data.id + ": the state copied into the new context does not validate (" + why +
-                         "); the tokens are prefetched again");
-                engine_.clear(fresh);
-            }
-        }
-        if (!copied && s.data.held > 0) {
-            const std::vector<Token> covered(s.data.tokens.begin(), s.data.tokens.begin() + std::ptrdiff_t(s.data.held));
-            engine_.prefill(fresh, covered);
-            forget_all_checkpoints(s);
-        }
+        const std::vector<uint8_t> state = cfg_.state_moves && s.data.held > 0 ? engine_.save_state(s.ctx) : std::vector<uint8_t>{};
+        const uint32_t old_context_tokens = s.data.context_tokens;
         discard_context(s);
+        ContextId fresh = 0;
+        try {
+            fresh = create_context(context_tokens);
+        } catch (...) {
+            const std::exception_ptr refusal = std::current_exception();
+            try {
+                const ContextId back = create_context(old_context_tokens);
+                CtxGuard guard{engine_, back};
+                refill_context(s, back, state);
+                s.ctx = back;
+                guard.keep = true;
+            } catch (const std::exception & e) {
+                // the old capacity did not come back either: the state is kept in RAM, the session is parked
+                log_line("session " + s.data.id + ": the old context could not be created again (" + e.what() + "); the state is parked in memory");
+                if (!state.empty()) {
+                    s.blob = state;
+                    s.data.state = describe_state(state);
+                }
+            }
+            std::rethrow_exception(refusal);
+        }
+        CtxGuard guard{engine_, fresh};
+        refill_context(s, fresh, state);
         s.ctx = fresh;
         guard.keep = true;
     }
@@ -601,6 +749,7 @@ Json Service::patch_session(const std::string & id, const PatchSessionRequest & 
             session_busy(id);
         }
         const std::unique_lock lk(s->mutex);
+        s->last_used = std::chrono::steady_clock::now();
         if (request.context_tokens && *request.context_tokens != s->data.context_tokens) {
             const Tier before = s->tier();
             const uint32_t old = s->data.context_tokens;
@@ -695,9 +844,13 @@ Json Service::stats() {
         std::map<std::string, size_t> tiers{{"vram", 0}, {"memory", 0}, {"disk", 0}, {"none", 0}};
         uint64_t vram = 0;
         size_t busy = 0;
+        Json resident_ids = Json::array();
         {
             const std::scoped_lock reg(registry_mutex_);
             for (const auto & [id, s] : sessions_) {
+                if (s->ctx) {
+                    resident_ids.push_back(id);
+                }
                 tiers[name(s->tier())]++;
                 vram += s->ctx ? engine_.context_bytes(s->ctx) : 0;
                 busy += s->busy;
@@ -708,10 +861,12 @@ Json Service::stats() {
         const auto rate = [](double n, double seconds) { return seconds > 0 ? std::round(n / seconds * 10.0) / 10.0 : 0.0; };
         return Json{
             {"model", model_tag_},
-            {"sessions", Json{{"total", session_count()}, {"busy", busy}, {"by_tier", tiers}}},
+            {"sessions", Json{{"total", session_count()}, {"busy", busy}, {"by_tier", tiers}, {"max_resident", cfg_.max_resident},
+                               {"residents", resident_ids.size()}, {"resident_sessions", resident_ids}}},
             {"turns", Json{{"active", active_.size()}, {"queued", waiting_.size()}, {"completed", c.turns}, {"failed", c.failed},
                             {"cancelled", c.cancelled}, {"queue_rejections", c.queue_rejections}, {"queue_timeouts", c.queue_timeouts}}},
-            {"limits", Json{{"max_active", cfg_.max_active}, {"max_queue", cfg_.max_queue}, {"memory_budget_bytes", cfg_.memory_budget},
+            {"limits", Json{{"max_active", cfg_.max_active}, {"max_resident", cfg_.max_resident},
+                             {"empty_session_ttl_seconds", cfg_.empty_session_ttl_s}, {"max_queue", cfg_.max_queue}, {"memory_budget_bytes", cfg_.memory_budget},
                              {"disk_budget_bytes", cfg_.disk_budget}, {"checkpoint_budget_bytes", cfg_.checkpoint_budget}, {"checkpoints_per_session", cfg_.checkpoints_per_session},
                              {"max_context_tokens", cfg_.limits.max_context_tokens},
                              {"batching", engine_.batches()}, {"canonical_state", cfg_.canonical_state}}},

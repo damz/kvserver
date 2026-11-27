@@ -87,6 +87,7 @@ def start(name, *flags):
     engine = "fake" if FAKE else "llama"
     extra = [] if FAKE else ["--model", MODEL, "--debug-logits", LOGITS]
     extra += SERVER_FLAGS
+    extra += T.legacy_limits(extra + list(flags))
     s = T.Server(name, PORT + 1 + len(servers), *extra, *flags, data=os.path.join(DATA, name), engine=engine)
     s.start()
     servers.append(s)
@@ -812,6 +813,57 @@ def stage_sweep(ubatch):
     return rec
 
 
+def stage_resident(c, server, out):
+    """--max-resident 1 on the model: the second session is refused and listed, a park frees the slot, a
+    promoted session continues exactly like one that never moved, the only resident grows, a replacement
+    session takes the slot of the deleted one. Short: two sessions of 8192 tokens and a handful of turns."""
+    print("resident: one session in VRAM at a time")
+    first_q, second_q, third_q = T.user("Name three prime numbers."), T.user("Now their sum."), T.user("Spell that sum in English.")
+    log_start = log_mark(server)
+    stats = c.call("GET", "/stats").json
+    T.check_eq((stats["limits"]["max_resident"], stats["limits"]["max_active"]), (1, 1), "the server runs with --max-resident 1 and --max-active 1")
+    a, b = c.put_session(8192).json["id"], c.put_session(8192).json["id"]
+    reply_a1 = turn(c, a, first_q, 32, "r-a1")
+    T.check_eq(c.call("GET", "/stats").json["sessions"]["resident_sessions"], [a], "a is the one resident")
+    before = {x: c.get(x).json for x in (a, b)}
+    e = T.is_error(c.cont(b, [first_q], before[b]["etag"], 8), 409, "vram_full")
+    T.check_eq([d["id"] for d in e["details"]], [a], "the refusal lists a")
+    T.check_eq((e["details"][0]["tier"], e["details"][0]["busy"], e["details"][0]["context_tokens"]), ("vram", False, 8192), "what the refusal says of a")
+    for x in (a, b):
+        T.check_eq(c.get(x).json, before[x], "the refusal changed nothing (%s)" % x[:8])
+    patch(c, a, "memory", "r: a vram -> memory")
+    turn(c, b, first_q, 32, "r-b1")
+    parked = c.get(a).json
+    e = T.is_error(c.patch(a, "vram"), 409, "vram_full")
+    T.check_eq([d["id"] for d in e["details"]], [b], "the promotion of a lists b")
+    T.check_eq(c.get(a).json, parked, "the refused promotion changed nothing")
+    patch(c, b, "disk", "r: b vram -> disk")
+    patch(c, a, "vram", "r: a memory -> vram")
+    reply_a2 = turn(c, a, second_q, 32, "r-a2")
+    T.check_eq(c.call("GET", "/stats").json["sessions"]["resident_sessions"], [a], "a is the one resident again")
+    # the reference: the same conversation in a session that never moved
+    patch(c, a, "disk", "r: a vram -> disk")
+    ref = c.put_session(8192).json["id"]
+    reply_ref1 = turn(c, ref, first_q, 32, "r-ref1")
+    reply_ref2 = turn(c, ref, second_q, 32, "r-ref2")
+    T.check_eq(said(reply_a1), said(reply_ref1), "turn 1: the same reply in every session")
+    T.check_eq(said(reply_a2), said(reply_ref2), "turn 2: bit-identical after the move through memory")
+    T.check_eq(c.get(a).json["etag"], c.get(ref).json["etag"], "the same conversation, the same etag")
+    # growth of the only resident: the old context is freed before the new one is created
+    g = c.resize(ref, 12288)
+    T.check_eq((g.status, g.json["context_tokens"], g.json["tier"]), (200, 12288, "vram"), "the only resident grows: " + g.describe())
+    turn(c, ref, third_q, 32, "r-ref3")
+    T.check_eq(c.call("GET", "/stats").json["sessions"]["resident_sessions"], [ref], "still one resident after the growth")
+    # a replacement session: delete the old one, create a new one
+    T.check_eq(c.call("DELETE", "/sessions/" + ref).status, 204, "the old session is deleted")
+    T.check_eq(c.call("GET", "/stats").json["sessions"]["residents"], 0, "no resident")
+    fresh = c.put_session(8192).json["id"]
+    turn(c, fresh, first_q, 32, "r-new1")
+    T.check_eq(c.call("GET", "/stats").json["sessions"]["resident_sessions"], [fresh], "the replacement is the one resident")
+    out["resident"] = {"sessions": [a, b, ref, fresh], "texts_a": [said(reply_a1), said(reply_a2)], "texts_ref": [said(reply_ref1), said(reply_ref2)],
+                       "log": [line for line in log_after(server, log_start).splitlines() if "context" in line or "vram" in line][:60]}
+
+
 # ---- main -----------------------------------------------------------------------------------------------------------
 def main():
     what = sys.argv[1] if len(sys.argv) > 1 else "all"
@@ -891,6 +943,10 @@ def main():
         tag = os.environ.get("KV_CHANNELS_TAG", "channels")
         c, server = start("channels-" + tag)
         stage_channels(c, tag)
+        T.check_eq(server.stop(), 0, "exit code after SIGTERM")
+    if what == "resident":
+        c, server = start("resident", "--max-resident", "1", "--max-active", "1", "--empty-session-ttl-seconds", "60")
+        stage_resident(c, server, out)
         T.check_eq(server.stop(), 0, "exit code after SIGTERM")
     if what == "speed":
         tag = os.environ.get("KV_SPEED_TAG", "speed")
