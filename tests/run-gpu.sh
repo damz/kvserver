@@ -204,6 +204,12 @@ case "$STAGE" in
   rollback-20k)
     KV_AB_CHARS=75000 KV_AB_TAG=20k KV_SERVER_FLAGS="--fused-visit off" run kv-rollback-20k python3 tests/gpu_test.py rollback
     ;;
+  park)
+    # park and restore (memory, disk) against a session that never moved, with the snapshot round trip as the canonical state: exact kernels
+    H="--debug-feed on --debug-verify-state on --fused-visit off"
+    KV_AB_CHARS=6000 KV_AB_TAG=park-1k KV_SERVER_FLAGS="$H" run kv-park-1k python3 tests/gpu_test.py ab
+    KV_AB_CHARS=75000 KV_AB_TAG=park-20k KV_SERVER_FLAGS="--fused-visit off" run kv-park-20k python3 tests/gpu_test.py ab
+    ;;
   overhead)
     # the start of a turn by depth (4k, 20k, 100k): KV_OVERHEAD_FLAGS selects the configuration (default: the defaults); model a4-q50
     KV_MODEL=/mnt/nvme/optimize/models/variants/Inkling-2-Mini-a4-q50.gguf KV_BENCH_TAG="${KV_OVERHEAD_TAG:-after}" \
@@ -250,5 +256,5 @@ case "$STAGE" in
     run kv-main  python3 tests/gpu_test.py main
     run kv-sweep python3 tests/gpu_test.py sweep
     ;;
-  *) echo "usage: tests/run-gpu.sh [smoke|rollback|rollback-20k|overhead|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|v2h|v2i|v2j|edit|editcost|editcost60|long-sizes|long-deep|all]" >&2; exit 2 ;;
+  *) echo "usage: tests/run-gpu.sh [smoke|park|rollback|rollback-20k|overhead|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|v2h|v2i|v2j|edit|editcost|editcost60|long-sizes|long-deep|all]" >&2; exit 2 ;;
 esac

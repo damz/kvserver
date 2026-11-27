@@ -761,8 +761,9 @@ bool LlamaEngine::rollback(ContextId ctx, const Snapshot & snap, std::string & w
         why = "llama.cpp read " + std::to_string(read) + " of " + std::to_string(source.size()) + " snapshot bytes";
         return false;
     }
-    llama_memory_t mem = llama_get_memory(c.ll);
-    if (held(ctx) > snap.held && !llama_memory_seq_rm(mem, c.seq, llama_pos(snap.held), -1)) {
+    // always: after the load the recurrent cell sits at snap.held - 1, so the position of the sequence says
+    // snap.held while full-attention cells from snap.held on may still be there
+    if (!llama_memory_seq_rm(llama_get_memory(c.ll), c.seq, llama_pos(snap.held), -1)) {
         why = "the library refused to drop the cells from position " + std::to_string(snap.held);
         return false;
     }
