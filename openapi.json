@@ -802,12 +802,15 @@
           },
           "checkpoints": {
             "type": "array",
-            "description": "The serialized states of earlier points of the session's token stream that the server holds in host RAM, ascending. PUT messages goes back to the largest one inside the token prefix that the old and the new conversation share. Lost at a restart.",
+            "description": "The snapshots of earlier points of the session's token stream, ascending: the sliding-window cells and the recurrent state (164 MiB for Inkling at every depth). A live session goes back to one by loading it and dropping the later full-attention cells: PUT messages, a cancelled turn and an ephemeral turn use them. Kept: the starts of the last `--checkpoints` turns, the compaction point, the pinned ones (`checkpoint: true` on a turn), and older turn starts thinned to one per power-of-two distance from the head. They survive a move to memory or disk and a graceful restart (written next to the state); a crash loses the ones that were only in RAM.",
             "items": {
               "type": "object",
               "required": [
                 "kv_tokens",
-                "bytes"
+                "bytes",
+                "pinned",
+                "compaction",
+                "stored"
               ],
               "additionalProperties": false,
               "properties": {
@@ -819,6 +822,23 @@
                 "bytes": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "pinned": {
+                  "type": "boolean",
+                  "description": "The client pinned it (`checkpoint: true`): it is the last to be given up"
+                },
+                "compaction": {
+                  "type": "boolean",
+                  "description": "The boundary after the system messages that open the conversation"
+                },
+                "stored": {
+                  "type": "string",
+                  "enum": [
+                    "ram",
+                    "ram+disk",
+                    "disk"
+                  ],
+                  "description": "Where the snapshot is: host RAM, host RAM and a file in the session directory, or the file only (read when a rollback needs it)"
                 }
               }
             }
@@ -984,7 +1004,12 @@
           "commit": {
             "type": "boolean",
             "default": true,
-            "description": "false: an ephemeral turn. The messages of the request are appended for this turn only, the reply is generated and returned (streamed as usual), and then the session is rolled back to what it was before the request: its messages, its etag, its tokens, and its KV state, which is loaded from the state the turn serialized at its start (the same round trip `--canonical-state on` makes for every turn; an ephemeral turn makes it whatever that flag says). Nothing is stored, the usage of the session does not change, and what a later turn computes does not depend on this one. While it runs the session is busy. A cancellation rolls back in the same way. For side requests on a long conversation (a summary before a compaction): unlike a fork it needs no second context. 400 `ephemeral_not_supported` on a server with `--state-moves off`."
+            "description": "false: an ephemeral turn. The messages of the request are appended for this turn only, the reply is generated and returned (streamed as usual), and then the session is rolled back to what it was before the request: its messages, its etag, its tokens, and its KV state, which goes back to the snapshot of the start of the turn (the snapshot that `--canonical-state on` loads back for every turn; an ephemeral turn takes it whatever that flag says: 164 MiB, 2 to 100 ms, independent of the depth). A turn whose prompt does not extend the stored tokens (other tools or thinking effort) also keeps a full state for the end. Nothing is stored, the usage of the session does not change, and what a later turn computes does not depend on this one. While it runs the session is busy. A cancellation rolls back in the same way. For side requests on a long conversation (a summary before a compaction): unlike a fork it needs no second context. 400 `ephemeral_not_supported` on a server with `--state-moves off`."
+          },
+          "checkpoint": {
+            "type": "boolean",
+            "default": false,
+            "description": "true: the snapshot of the start of this turn is pinned. It is kept until the session is deleted (or the snapshot budget is spent by pinned snapshots alone), so a later PUT messages can go back to exactly this boundary. Ignored for the first turn of a session (nothing to snapshot) and for a turn that rewinds the context. Not for ephemeral turns."
           }
         },
         "additionalProperties": false
@@ -1001,7 +1026,7 @@
         "properties": {
           "seat": {
             "type": "number",
-            "description": "Milliseconds until the turn had its context (cumulative): the wait, the round trip of the state"
+            "description": "Milliseconds until the turn had its context (cumulative): the wait, the snapshot and its load back"
           },
           "prefill": {
             "type": "number",
@@ -1018,6 +1043,10 @@
           "queue": {
             "type": "number",
             "description": "Milliseconds the turn waited for a place or for its session"
+          },
+          "snapshot": {
+            "type": "number",
+            "description": "Milliseconds of the snapshot of the start of the turn and of its load back in place (0 when the turn took none). Independent of the depth of the session."
           }
         },
         "additionalProperties": false
@@ -1031,7 +1060,8 @@
           "stop_reason",
           "timings_ms",
           "malformed_tool_calls",
-          "unparsed"
+          "unparsed",
+          "dropped_tool_calls"
         ],
         "properties": {
           "state_source": {
@@ -1064,11 +1094,40 @@
             "items": {
               "type": "integer"
             },
-            "description": "Indexes of the tool calls whose arguments are not a JSON object. They are returned as the model wrote them."
+            "description": "Indexes (in the reply as the model wrote it) of the tool calls whose arguments are not a JSON object, for example a reply cut by `max_tokens` inside a call. They are not part of the stored message: see `dropped_tool_calls`."
           },
           "unparsed": {
             "type": "boolean",
             "description": "The model's parser could not read the output: `content` is its text without the model's markers"
+          },
+          "dropped_tool_calls": {
+            "type": "array",
+            "description": "The calls of `malformed_tool_calls` as the model wrote them. The chat template cannot render them, so the stored message does not hold them. Do not execute them.",
+            "items": {
+              "type": "object",
+              "required": [
+                "index",
+                "id",
+                "name",
+                "arguments"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "arguments": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "additionalProperties": false

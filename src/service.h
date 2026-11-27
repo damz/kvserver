@@ -34,6 +34,7 @@
 #include "engine.h"
 #include "engine_thread.h"
 #include "headers.h"
+#include "prompt_order.h"
 #include "store.h"
 #include "validate.h"
 
@@ -43,7 +44,8 @@ struct ServiceConfig {
     bool state_moves = true;              // --state-moves on|off
     // --canonical-state (on by default): every turn continues from a restored state, so what a turn
     // computes does not depend on where the state was before (a live context and a restored one differ
-    // in the numerics above the sliding window). Costs one state copy per turn. The tier never changes.
+    // in the numerics above the sliding window). The state is the snapshot of the turn's start, loaded
+    // back in place: 164 MiB at every depth. The tier never changes.
     bool canonical_state = true;
     Limits limits;
     size_t max_active = 4;                // turns that are evaluated at once; the others wait
@@ -53,10 +55,11 @@ struct ServiceConfig {
     uint64_t memory_budget = 0;           // bytes of serialized states in RAM; beyond: 409 memory_full. 0: no limit
     uint64_t disk_budget = 0;             // bytes of state files; beyond: 409 disk_full. 0: no limit
     double shutdown_grace_s = 10.0;       // turns in flight get this long after a stop signal
-    // Checkpoints: serialized states of earlier points of a session's token stream, kept in host RAM so
-    // that a conversation whose end changes (PUT messages) continues from the nearest one instead of
-    // from nothing. A recurrent state cannot be cut back any other way.
-    size_t checkpoints_per_session = 3;                 // 0: none are kept
+    // Checkpoints: snapshots (the sliding-window cells and the recurrent state) of earlier points of a
+    // session's token stream, kept in host RAM. A live context goes back to one by loading it and
+    // dropping the later full-attention cells; a conversation whose end changes (PUT messages), a
+    // cancelled turn and an ephemeral turn use it. See snapshot_policy.h for what is kept.
+    size_t checkpoints_per_session = 8;                 // the newest turn starts kept besides the thinned older ones; 0: none are kept
     uint64_t checkpoint_budget = uint64_t(16) << 30;    // bytes of all checkpoints; the oldest go first
     uint32_t checkpoint_interval = 0;                   // tokens between two checkpoints while a prompt is processed; 0: none of these
     uint32_t checkpoint_session_share = 50;             // percent of the budget that the checkpoints of one session may hold
@@ -75,6 +78,9 @@ struct TurnRequest {
     // false: the turn is ephemeral. Its messages and its reply are not stored, and when it ends the
     // context holds the state of its start again: the session is what it was before the request.
     bool commit = true;
+    // true: the snapshot of the start of this turn is pinned. It is kept until the session is deleted
+    // or the budget is exhausted by pinned snapshots alone.
+    bool pin = false;
 };
 
 // One generation, from the request to the committed reply. Created by Service::submit().
@@ -189,8 +195,13 @@ private:
         // A serialized state of the first `held` tokens of data.tokens. Lost at a restart.
         struct Checkpoint {
             size_t held = 0;
-            std::shared_ptr<const std::vector<uint8_t>> state;
+            std::shared_ptr<const Snapshot> snapshot;   // null: only on disk, read when it is needed
+            uint64_t bytes = 0;
             uint64_t made = 0;       // order of creation, over all sessions
+            bool pinned = false;
+            bool compaction = false; // the boundary after the opening system messages
+            bool on_disk = false;    // snapshots/<held>.bin holds it
+            std::string sha256;      // of the file, when on_disk
         };
         std::vector<Checkpoint> checkpoints;   // ascending by `held`
         Tier tier() const {
@@ -221,12 +232,17 @@ private:
         bool has_pending = false;
         bool stop_hit = false;
         std::string end;               // not empty: the turn is over, for this reason
-        std::shared_ptr<const std::vector<uint8_t>> pre_state;   // the state the turn started from, when the turn serialized it
+        std::shared_ptr<const Snapshot> pre_snapshot;            // the snapshot of the turn's start: where an ended turn goes back to
+        std::shared_ptr<const std::vector<uint8_t>> pre_state;   // a full state: only for an ephemeral turn that rewinds the context
+        size_t compaction_mark = 0;    // the boundary after the opening system messages, when a mark takes it
+        bool rewound = false;          // start() cut the context back to a snapshot below what the record holds
+        double t_snapshot = 0;         // ms: snapshot and canonical load at the start
         std::vector<size_t> marks;     // positions in prompt.tokens where a checkpoint is taken while the prompt is processed
         std::vector<Session::Checkpoint> fresh;   // the checkpoints taken at the marks: they join the session when the turn commits
         size_t reused = 0;             // tokens of the prompt that the context covered when the turn began to feed it
         size_t common = SIZE_MAX;      // prefix_mismatch: how many tokens the prompt shares with the stored stream
         bool fed = false;              // the context no longer holds what the record says
+        uint32_t skipped = 0;          // rounds in which another prompt took the chunk (prompt_order.h)
         bool created_context = false;  // the session had no context before this turn
         StateSource source = StateSource::reused;
         size_t held_before = 0;
@@ -266,7 +282,18 @@ private:
     [[noreturn]] static void not_resident(Tier tier);
 
     // Checkpoints, on the engine thread.
-    void add_checkpoint(Session & s, size_t held, std::shared_ptr<const std::vector<uint8_t>> state);
+    void add_checkpoint(Session & s, size_t held, std::shared_ptr<const Snapshot> snapshot, bool pinned = false, bool compaction = false);
+    void thin_checkpoints(Session & s, size_t head);           // the policy of snapshot_policy.h
+    std::vector<int> checkpoint_classes(const Session & s, size_t head) const;
+    void enforce_checkpoint_budget(Session & s);
+    void drop_checkpoint(Session & s, size_t index);           // also its file
+    void forget_all_checkpoints(Session & s);
+    // The snapshot of a checkpoint, read from disk when it is not in RAM. nullptr (and the checkpoint is
+    // dropped) when the file is gone or does not match.
+    std::shared_ptr<const Snapshot> checkpoint_snapshot(Session & s, size_t index);
+    void write_checkpoints(Session & s);                       // the ones not on disk yet
+    void sync_snapshot_refs(Session & s, SessionData & data) const;
+    uint64_t checkpoint_disk_bytes() const;
     void forget_checkpoints_after(Session & s, size_t held);   // those of more than `held` tokens
     uint64_t checkpoint_bytes() const;
     // Loads into the session's context the largest checkpoint of at most `at_most` tokens, or empties

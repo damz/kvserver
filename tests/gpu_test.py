@@ -356,6 +356,72 @@ def stage_ephemeral(c, server, chars, tag):
     return result
 
 
+def stage_rollback(c, server, chars, tag):
+    """Rollback in place. A has two turns: the reference. B has turn 1, then a different second turn (the session
+    moves on), then PUT messages back to the end of turn 1 (the snapshot of the start of turn 2 is the boundary),
+    then A's second turn. C has turn 1, then a committed turn that is cancelled while its long prompt is
+    processed (the context goes back to the snapshot of the start), then A's second turn. The second turn of
+    B and of C must be A's: the same tokens evaluated, the same first-token logits bit for bit, the same reply
+    and etag. The snapshot is loaded back at the start of every turn (--canonical-state on), so the turn that
+    follows a rollback starts from the very same bytes."""
+    print("rollback %s: first prompt %d characters; server flags %s" % (tag, chars, " ".join(SERVER_FLAGS) or "(defaults)"))
+    for name in os.listdir(LOGITS):
+        os.remove(os.path.join(LOGITS, name))
+    capacity = int(chars / 3.0) + 24576   # room for the long prompt that C cancels
+    ids = {name: c.put_session(capacity).json["id"] for name in "ABC"}
+    first = T.user(passage[:chars])
+    t1 = {name: turn(c, ids[name], first, 16, "rb-%s-%s1" % (tag, name)) for name in "ABC"}
+    for name in "BC":
+        T.check_eq(t1[name], t1["A"], "rollback %s: turn 1 of %s is A's" % (tag, name))
+    after1 = {name: c.get(ids[name]).json for name in "ABC"}
+    second = T.user("In one sentence: what is the passage about?")
+    result = {"tag": tag, "chars": chars, "server_flags": list(SERVER_FLAGS), "kv_tokens": after1["A"]["kv_tokens"]}
+
+    # A: the reference second turn
+    t2 = {"A": turn(c, ids["A"], second, 48, "rb-%s-A2" % tag)}
+
+    # B: another second turn, then back to the end of turn 1 by PUT messages, then A's turn
+    other = turn(c, ids["B"], T.user("List three names that appear in the passage."), 48, "rb-%s-Bx" % tag)
+    T.check(other is not None, "rollback %s: B's other turn answered" % tag)
+    t0 = time.time()
+    r = c.call("PUT", "/sessions/%s/messages" % ids["B"], {"etag": c.get(ids["B"]).json["etag"], "messages": after1["B"]["messages"]})
+    put_ms = (time.time() - t0) * 1000
+    T.check_eq(r.status, 200, "rollback %s: PUT messages: %s" % (tag, r.describe()[:200]))
+    T.check_eq((r.json["etag"], r.json["kv_tokens"]), (after1["A"]["etag"], after1["A"]["kv_tokens"]),
+               "rollback %s: B is back at the boundary: the etag of A's turn 1 and all its tokens in the context" % tag)
+    result["put_ms"] = round(put_ms, 1)
+    calls["next"] = next_call()
+    t2["B"] = turn(c, ids["B"], second, 48, "rb-%s-B2" % tag)
+
+    # C: a committed turn cancelled while its prompt is processed
+    stats_before = T.stats(c)["states_lost"]
+    before_c = c.get(ids["C"]).json
+    status, _, ev = T.stream(c, ids["C"], [T.user(passage[1000:1000 + (60000 if not FAKE else 3000)])], before_c["etag"], 8, close_after=1)
+    T.check_eq((status, ev[0][0]), (200, "start"), "rollback %s: the cancelled turn started" % tag)
+    deadline = time.time() + 120
+    while time.time() < deadline and T.stats(c)["turns"]["active"] > 0:
+        time.sleep(0.1)
+    after_c = c.get(ids["C"]).json
+    T.check_eq((after_c["etag"], after_c["kv_tokens"], after_c["tier"], after_c["busy"]), (before_c["etag"], before_c["kv_tokens"], "vram", False),
+               "rollback %s: C is as it was after the cancelled prompt" % tag)
+    T.check_eq(T.stats(c)["states_lost"], stats_before, "rollback %s: the cancel lost no state" % tag)
+    calls["next"] = next_call()
+    t2["C"] = turn(c, ids["C"], second, 48, "rb-%s-C2" % tag)
+
+    for name in "BC":
+        res = compare_logits(call_of["rb-%s-A2" % tag], call_of["rb-%s-%s2" % (tag, name)], "rollback %s: turn 2, A against %s" % (tag, name))
+        T.check(FAKE or (res is not None and res["max_abs"] == 0.0), "rollback %s: the first-token logits of %s are A's, bit for bit" % (tag, name))
+        T.check_eq(t2[name], t2["A"], "rollback %s: the reply of %s is A's" % (tag, name))
+        T.check_eq(c.get(ids[name]).json["etag"], c.get(ids["A"]).json["etag"], "rollback %s: the etag of %s is A's" % (tag, name))
+        result[name] = {"logits": res, "text_identical": t2[name] == t2["A"]}
+        if res:
+            print("    %s against A: first-token logits max |d| %.4g, %d values differ; reply %s" %
+                  (name, res["max_abs"], res["n_diff"], "IDENTICAL" if t2[name] == t2["A"] else "DIFFERENT"))
+    print("    PUT messages back to the boundary: %.0f ms" % put_ms)
+    ab.append(result)
+    return result
+
+
 def stage_channels(c, tag):
     """One real turn: the model's own parser splits what it wrote into the answer and its thinking."""
     print("channels: one real turn on the model; server flags %s" % (" ".join(SERVER_FLAGS) or "(defaults)"))
@@ -675,6 +741,11 @@ def main():
         c, server = start("ephemeral-" + tag)
         stage_ephemeral(c, server, int(os.environ.get("KV_AB_CHARS", "6000")), tag)
         T.check_eq(server.stop(), 0, "exit code after SIGTERM")
+    if what == "rollback":
+        tag = os.environ.get("KV_AB_TAG", "rollback")
+        c, server = start("rollback-" + tag)
+        stage_rollback(c, server, int(os.environ.get("KV_AB_CHARS", "6000")), tag)
+        T.check_eq(server.stop(), 0, "exit code after SIGTERM")
     if what == "channels":
         tag = os.environ.get("KV_CHANNELS_TAG", "channels")
         c, server = start("channels-" + tag)
@@ -694,7 +765,7 @@ def main():
     out["checks"] = T.checks
     out["failures"] = list(T.failures)
     # one file per configuration: ab, speed and channels carry their tag
-    tagged = {"ab": os.environ.get("KV_AB_TAG", "ab"), "ephemeral": os.environ.get("KV_AB_TAG", "ephemeral"),"speed": os.environ.get("KV_SPEED_TAG", "speed"),
+    tagged = {"ab": os.environ.get("KV_AB_TAG", "ab"), "ephemeral": os.environ.get("KV_AB_TAG", "ephemeral"), "rollback": os.environ.get("KV_AB_TAG", "rollback"), "speed": os.environ.get("KV_SPEED_TAG", "speed"),
               "channels": os.environ.get("KV_CHANNELS_TAG", "channels")}
     path = os.path.join(RESULTS, "stage2-%s%s%s.json" % (what, "-" + tagged[what] if what in tagged else "", "-fake" if FAKE else ""))
     with open(path, "w") as f:

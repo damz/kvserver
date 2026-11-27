@@ -872,7 +872,7 @@ def scenario_tiers(c):
     check_eq(r.json["state"], {"bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}, "state matches state.bin")
     meta = json.load(open(c.server.file(sid, "meta.json")))
     check_eq(sorted(meta.keys()), ["context_tokens", "created_at", "engine", "etag", "hash_state", "held_tokens", "history", "id", "last_stop_reason",
-                                   "messages", "options", "prompt_key", "state", "tier", "tokens", "turn_ends", "updated_at", "usage", "version"], "meta.json members")
+                                   "messages", "options", "prompt_key", "snapshots", "state", "tier", "tokens", "turn_ends", "updated_at", "usage", "version"], "meta.json members")
     check_eq(meta["tier"], "disk", "meta.json tier")
     check_eq(meta["etag"], etag, "meta.json etag")
     check_eq(meta["messages"], record["messages"], "meta.json keeps the messages as received")
@@ -1184,14 +1184,17 @@ def scenario_tools(c):
     check_eq(r4.status, 200, "the turn after two results")
     check(r4.json["diagnostics"]["cached_tokens"] > 0 and not r4.json["diagnostics"]["prefix_mismatch"], "both calls are cached")
 
-    # a malformed call is reported, never dropped
+    # a malformed call is reported and dropped from the message; the session goes on
     bad = c.put_session().json["id"]
     status, _, ev = stream(c, bad, [user("BADCALL get_weather")], EMPTY_ETAG, 200, tools=tools)
     _, _, calls, done = assemble(ev)
     check_eq(len(calls), 1, "the malformed call is in the stream")
     check_eq(calls[0]["done"]["valid"], False, "tool_call_done says it is not valid")
     check_eq(done["diagnostics"]["malformed_tool_calls"], [0], "diagnostics.malformed_tool_calls names it")
-    check_eq(done["message"]["tool_calls"][0]["function"]["arguments"], calls[0]["arguments"], "its arguments are kept as the model wrote them")
+    check("tool_calls" not in done["message"], "a malformed call is not part of the stored message")
+    check_eq(done["diagnostics"]["dropped_tool_calls"][0]["arguments"], calls[0]["arguments"], "dropped_tool_calls keeps the arguments as the model wrote them")
+    again = c.cont(bad, [user("try again")], done["etag"], 200, tools=tools)
+    check_eq(again.status, 200, "the session still answers after a cut call")
     # tool_choice and parallel_tool_calls
     one = c.put_session().json["id"]
     r5 = c.cont(one, [user('CALL add {"x": 1} ; CALL add {"x": 2}')], EMPTY_ETAG, 200, tools=tools, parallel_tool_calls=False)
@@ -1357,6 +1360,49 @@ def scenario_concurrent_turns(c):
     st = wait_idle(c)
     check(st["throughput"]["evaluations"] > before, "evaluations are counted")
     check_eq(st["sessions"]["busy"], 0, "no session is busy afterwards")
+
+
+def scenario_snapshots(c):
+    print("snapshots: every turn start, pinning, rollback by PUT messages, park, restart")
+    sid = c.put_session().json["id"]
+    c.turn(sid, "one")
+    kv = [c.get(sid).json["kv_tokens"]]
+    pinned = c.cont(sid, [user("two")], c.get(sid).json["etag"], 8, checkpoint=True)
+    check_eq(pinned.status, 200, "a turn with checkpoint: true: " + pinned.describe())
+    kv.append(c.get(sid).json["kv_tokens"])
+    for i in range(4):
+        c.turn(sid, "later %d" % i)
+        kv.append(c.get(sid).json["kv_tokens"])
+    s = c.get(sid).json
+    check_eq([(k["kv_tokens"], k["pinned"]) for k in s["checkpoints"]], [(kv[0], True)] + [(k, False) for k in kv[-3:-1]],
+             "the pinned snapshot and the two newest turn starts are kept")
+    check(all(k["bytes"] > 4096 and k["stored"] == "ram" for k in s["checkpoints"]), "a snapshot is in RAM and has its size")
+    check(stats(c)["memory"]["checkpoints_bytes"] >= 3 * 4096, "GET /stats counts them")
+    is_error(c.cont(sid, [user("x")], s["etag"], 8, checkpoint="yes"), 422, "validation_failed")
+    # an ephemeral turn adds none and drops none
+    side = c.cont(sid, [user("summarize")], s["etag"], 8, commit=False)
+    check_eq(side.status, 200, "ephemeral turn")
+    after = c.get(sid).json
+    check_eq(after["checkpoints"], s["checkpoints"], "an ephemeral turn leaves the snapshots as they were")
+    # PUT messages to the pinned boundary: exact
+    r = c.call("PUT", "/sessions/%s/messages" % sid, {"etag": s["etag"], "messages": s["messages"][:2]})
+    check_eq((r.status, r.json["kv_tokens"]), (200, kv[0]), "PUT messages goes back to the pinned boundary")
+    check_eq([k["kv_tokens"] for k in r.json["checkpoints"]], [kv[0]], "the snapshots after it are gone")
+    # park and restart: the snapshots go with the session
+    c.turn(sid, "again")
+    c.turn(sid, "and again")
+    s = c.get(sid).json
+    c.patch(sid, "disk")
+    check(all(k["stored"] == "ram+disk" for k in c.get(sid).json["checkpoints"]), "on disk the snapshots are written too")
+    check_eq(c.server.stop(), 0, "exit code after SIGTERM")
+    c.server.start()
+    g = c.get(sid).json
+    check_eq([(k["kv_tokens"], k["pinned"]) for k in g["checkpoints"]], [(k["kv_tokens"], k["pinned"]) for k in s["checkpoints"]],
+             "the snapshots are back after a restart")
+    check(all(k["stored"] == "disk" for k in g["checkpoints"]), "on disk only, until a rollback needs one")
+    c.patch(sid, "vram")
+    r = c.call("PUT", "/sessions/%s/messages" % sid, {"etag": g["etag"], "messages": g["messages"][:2]})
+    check_eq((r.status, r.json["kv_tokens"]), (200, kv[0]), "PUT messages after the restart goes back to the pinned boundary from its file")
 
 
 def scenario_rewrite(c):
@@ -1567,7 +1613,7 @@ def main():
     def start(name, *flags):
         index[0] += 1
         # the scenarios written for plain contexts: a session in vram keeps its context
-        extra = [] if any("canonical-state" in f for f in flags) else ["--canonical-state", "off"]
+        extra = [] if any("canonical-state" in f for f in flags) else ["--canonical-state", "off", "--checkpoints", "0"]
         s = Server(name, PORT + index[0], *extra, *flags).start()
         servers.append(s)
         return ServerClient(s)
@@ -1635,6 +1681,8 @@ def main():
     if wants("cancel"):
         scenario_cancel(start("cancel", "--fake-step-us", "2000", "--canonical-state", "on", *roomy), True)
         scenario_cancel(start("cancel-plain", "--fake-step-us", "2000", *roomy), False)
+    if wants("snapshots"):
+        scenario_snapshots(start("snapshots", "--canonical-state", "on", "--checkpoints", "2", "--fake-snapshot-kib", "4", *roomy))
     if wants("rewrite") or wants("fork"):
         scenario_rewrite(start("rewrite", "--canonical-state", "on", *roomy))
     if wants("turns"):

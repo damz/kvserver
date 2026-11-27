@@ -32,6 +32,10 @@ struct LlamaEngineConfig {
     // Loads the vocabulary and the chat template only: no weights, no GPU, no context. For the offline
     // tests of rendering and parsing (kv-offline-tests).
     bool vocab_only = false;
+    // A snapshot also keeps a copy of its tensors on the device (2 ms instead of 100 ms to take, 2 ms
+    // instead of 37 ms to load). The library keeps one per sequence: only the newest snapshot of a
+    // context loads from the device, the others from host RAM.
+    bool snapshot_device = true;
     std::string debug_logits_dir;   // test hook: the first logits row of every generation call goes there
     bool debug_feed = false;        // test hook: one log line per evaluation (tokens, positions, state size)
     bool verify_state = false;      // test hook: every loaded state is read back and compared with what was set

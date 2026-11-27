@@ -35,7 +35,7 @@ Shapes a client may rely on (each is held by a test over HTTP):
   `Retry-After: 1`, nothing changed. `DELETE /sessions/{id}` and `DELETE .../continuation` are the
   two calls that act on a busy session.
 - `GET /sessions/{id}` also has `last_stop_reason` (`stop`, `length`, `tool_calls`, `cancelled`, or
-  `null`) and `checkpoints` (`[{"kv_tokens", "bytes"}]`).
+  `null`) and `checkpoints` (the snapshots of earlier turn starts: `[{"kv_tokens", "bytes", "pinned", "compaction", "stored"}]`).
 
 ## The rule: the server never manages the KV state for you
 
@@ -63,9 +63,9 @@ The server changes a tier on its own in exactly these cases, each recorded in `h
 - graceful shutdown (`SIGTERM`): every state is written to disk; after the restart every session is
   in `disk` and nothing returns to VRAM until the client asks (`event: shutdown`);
 - a crash: states that were in VRAM or RAM are gone, the sessions are in `none` (`event: startup`);
-- a turn cancelled while its prompt was being processed, on a server started with
-  `--canonical-state off`: the context cannot be rolled back and is released (`event: state_lost`).
-  With the default (`on`) the context is restored and nothing changes.
+- a turn cancelled while its prompt was being processed, on a server started with `--checkpoints 0
+  --canonical-state off`: the context cannot be rolled back and is released (`event: state_lost`). With
+  the defaults the context goes back to the snapshot of the start of the turn and nothing changes.
 
 `history` (in `GET /sessions/{id}`) is the last 32 transitions:
 `{"at", "event": created|moved|resized|shutdown|startup|engine_changed|state_lost, "from", "to", "kv_tokens", "context_tokens", "detail"}`.
@@ -190,8 +190,11 @@ turn at no cost. `usage.reasoning_tokens` reports the count. The thinking that w
 with `budget_tokens: 0`, 24 of 56 with `24`, the same answer in all.
 
 A call whose arguments are not a JSON object (a reply cut by `max_tokens`, or a model error) is
-returned as the model wrote it, never dropped: its index is in `diagnostics.malformed_tool_calls`, and
-`tool_call_done.valid` is false. Do not execute it. `diagnostics.unparsed: true` means the model's
+not part of the stored message (the chat template cannot render it, and a session whose history held
+one would answer 500 to every later turn): its index is in `diagnostics.malformed_tool_calls`, what the
+model wrote is in `diagnostics.dropped_tool_calls` (`index`, `id`, `name`, `arguments`), and the stream
+closes it with `tool_call_done.valid: false`. The session goes on; the next turn is processed from the
+snapshot before the cut reply. Do not execute it. `diagnostics.unparsed: true` means the model's
 output could not be read by its parser at all; `content` is then its raw text.
 
 **Stop strings** apply to the answer text only, not to thinking and not to tool calls. The answer ends
@@ -245,25 +248,37 @@ the session's last turn are used). Nothing is generated.
 The server renders the new conversation, keeps the **longest common token prefix** with the stored
 tokens as far as it has a state for it, and replaces the stored messages:
 
-- A KV state of this model cannot be cut back (its recurrent part has no rollback). The server
-  therefore keeps **checkpoints**, serialized states of earlier points, in host RAM, and loads the
-  largest one that lies inside the common prefix. `kv_tokens` of the answer is what the context holds
-  now; it is at most the common prefix, and it is 0 when no checkpoint lies inside it.
+- Only part of the state is not append-only: the sliding-window cells and the recurrent state. The
+  server keeps **snapshots** of it (164 MiB at every depth) for earlier turn starts, in host RAM. It
+  loads the largest one that lies inside the common prefix and drops the full-attention cells after it,
+  in place: 2 to 40 ms at any depth, no second context. `kv_tokens` of the answer is what the context
+  holds now; it is at most the common prefix, and it is 0 when no snapshot lies inside it.
 - The rest, `n_tokens - kv_tokens`, is processed **lazily, by the next continuation**, at the speed of
   prompt processing (about 500 tok/s), in chunks between the turns of other sessions. It shows there
-  as `usage.prompt_tokens - usage.cached_tokens`. The PUT itself costs a state load at most.
+  as `usage.prompt_tokens - usage.cached_tokens`. The PUT itself costs a snapshot load (under 0.1 s).
 - As far as old and new conversation have the same messages, the stored tokens are kept as they are,
   so a reply the model generated keeps the ids it sampled.
 
-Checkpoints exist at: the start of every turn (free: the round trip of `--canonical-state on` makes
-them), the end of the system messages that open a conversation (one serialization, once), and every
-`--checkpoint-interval` tokens of a prompt when that flag is set. A session keeps 3 (`--checkpoints`:
-the lowest and the newest), all sessions 16 GiB (`--checkpoint-budget-mb`); one costs 164 MiB plus 32
-KiB per token of host RAM. They are lost at a restart. A session lists its own in `checkpoints`.
+Snapshots exist at: the start of every turn, the end of the system messages that open a conversation,
+every `--checkpoint-interval` tokens of a prompt when that flag is set, and the start of a turn that
+the client pinned with `"checkpoint": true`. A session keeps the last 8 turn starts (`--checkpoints`),
+the compaction point, the pinned ones, and older turn starts thinned to one per power-of-two distance
+from the head (14 at 300,000 tokens, 2.3 GiB); all sessions together 16 GiB
+(`--checkpoint-budget-mb`). A session lists its own in `checkpoints`. They survive `PATCH memory`,
+`PATCH disk` and a graceful restart (written next to the state); a crash loses the ones that were only
+in RAM.
+
+A boundary that has its snapshot is reached **exactly**: the next reply is the one the session would
+have given at that point. A boundary whose snapshot was thinned out is reached through the nearest
+earlier snapshot, and the gap is processed again as prompt. That replay is deterministic but not
+identical to the original decode of those tokens (other kernels). Pin (`"checkpoint": true`) the turns
+that you must be able to come back to exactly.
 
 | the change | `kv_tokens` after the PUT | cost at the next continuation |
 |---|---|---|
-| the last turn dropped: replay after a cancelled turn | the state of the start of that turn | the new messages only |
+| the last turn dropped: replay after a cancelled turn | the snapshot of the start of that turn (exact) | the new messages only |
+| an earlier turn start that is kept (the last 8, pinned, power-of-two spaced) | its snapshot (exact) | the new messages only |
+| a point whose snapshot was thinned out | the nearest earlier snapshot | the gap, as prompt (not identical to the original decode) |
 | compaction, system messages unchanged | the state after the system messages | everything after them |
 | a system prompt changed near its end | 0 (with `--checkpoint-interval N`: the last multiple of N before the change) | the conversation from there |
 | another tool list, another `thinking.effort` | 0 | the whole conversation |
@@ -314,8 +329,8 @@ POST /sessions/6148f314.../continuation
 An ephemeral turn: the messages are appended for this turn only, the reply is generated and returned,
 and then the session is rolled back to its state before the request. The etag does not change, the
 history does not grow, the usage of the session does not change. The KV state (cells, recurrent
-state, sliding-window cells) is loaded from the state the turn serialized at its start, the same
-round trip every turn makes under `--canonical-state on`: a normal continuation afterwards computes
+state, sliding-window cells) goes back to the snapshot of the turn's start (164 MiB, 2 to 100 ms at
+any depth; the snapshot every turn loads back under `--canonical-state on`): a normal continuation afterwards computes
 exactly what it would have computed without the ephemeral turn (A/B tests on the fake engine and on
 the model: a fresh session against a session after an ephemeral turn).
 
@@ -358,15 +373,15 @@ For agents that compact at 200,000 tokens and stop at 300,000. Start the server 
   185,000, 200 at 207,000, 164 at 293,000 (the micro-batch of a context shrinks with its capacity:
   64, 48, 32). Processing 292,800 tokens took 1,130 s in all: a replay of a conversation of 300,000
   tokens takes about 20 minutes. Give requests a client timeout of an hour.
-- **Every turn pays a state round trip** under `--canonical-state on`: 2.3 s at 94,000 tokens, 5.0 s
-  at 185,000, 8.0 s at 293,000. It is what makes a reply independent of where the state was parked.
+- **Every turn takes a snapshot** under `--canonical-state on` and loads it back in place: about 0.14 s
+  at any depth (it was a full state round trip of 2.3 s at 94,000 tokens, 5.0 s at 185,000, 8.0 s at
+  293,000). It is what makes a reply independent of where the state was parked.
 - **Request bodies.** About 4 bytes of JSON per token: 1.2 MB for 300,000 tokens, far below the
   64 MiB limit.
-- **Checkpoints.** A session keeps at most `--checkpoint-session-share` (50 %) of
-  `--checkpoint-budget-mb` (16 GiB): no checkpoint of a state above about 257,000 tokens. The
-  checkpoint after the opening system messages is small and stays. So a compaction is cheap
-  (`PUT [system, summary]` loads that checkpoint and processes the summary only), and dropping the last
-  turn of a long session by `PUT messages` processes the whole conversation again.
+- **Snapshots.** 164 MiB each at every depth, so a session of 300,000 tokens has its last 8 turn starts
+  and the thinned older ones (2.3 GiB), and dropping the last turn of a long session by `PUT messages`
+  is a 40 ms rollback, not a replay. The snapshot after the opening system messages stays: a compaction
+  is cheap (`PUT [system, summary]` loads it and processes the summary only).
 - **Compaction, the whole sequence.** `POST .../continuation` with `"commit": false` and the request
   for a summary; `PUT /sessions/{id}/messages` with `[system, summary]`; continue. No second context
   at any point.

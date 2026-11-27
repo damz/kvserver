@@ -819,9 +819,13 @@ KV_TEST(service_canonical_state) {
     {
         const Json before = f.get(id);
         const std::vector<ContextId> contexts = f.engine->live_ids();
-        f.engine->break_reload();
+        f.engine->break_rollback();
         expect_error(500, "canonical_state_failed", [&] { f.turn(id, "four"); });
-        KV_CHECK_EQ(f.get(id), before);
+        // the snapshots were taken over cells that the rebuilt context did not compute: they are gone
+        Json after = f.get(id);
+        KV_CHECK_EQ(after.at("checkpoints").size(), size_t(0));
+        after["checkpoints"] = before.at("checkpoints");
+        KV_CHECK_EQ(after, before);
         KV_CHECK_EQ(f.engine->live_ids(), contexts);
         KV_CHECK(f.engine->context_holds(contexts.at(0), size_t(before.at("kv_tokens").get<int>())));
         // the retry works, with the reply of the reference
@@ -853,7 +857,8 @@ KV_TEST(service_fallback_when_the_reply_is_not_found) {
     const Json r = f.turn(id, "three");
     KV_CHECK_EQ(r.at("diagnostics").at("prefix_mismatch"), Json(true));
     KV_CHECK_EQ(r.at("diagnostics").at("state_source"), Json("reprefilled"));
-    KV_CHECK_EQ(r.at("diagnostics").at("cached_tokens"), Json(0));
+    // the snapshot of the start of the second turn lies inside the common prefix: that much is kept
+    KV_CHECK_EQ(r.at("diagnostics").at("cached_tokens"), before.at("checkpoints").back().at("kv_tokens"));
     KV_CHECK_EQ(f.tier(id), std::string("vram"));
     // afterwards the session is consistent again: the next turn is cached
     const int held_before = f.get(id).at("kv_tokens");
@@ -1061,7 +1066,10 @@ KV_TEST(turns_cancellation_leaves_the_session_consistent) {
 
     // Without --canonical-state a context that was fed part of a prompt cannot be taken back: the state
     // is lost, the session says so, and the client rebuilds it.
-    Fixture g([](Fixture & x) { x.engine_config.step_us = 300; });
+    Fixture g([](Fixture & x) {
+        x.engine_config.step_us = 300;
+        x.config.checkpoints_per_session = 0;   // no snapshot of the start: nothing to go back to
+    });
     const std::string gid = g.put(16384);
     g.turn(gid, "first");
     const Json g_before = g.get(gid);
@@ -1189,8 +1197,21 @@ KV_TEST(turns_tool_calls) {
     const std::string bad = f.put();
     const Json broken = Fixture::wait(f.submit(bad, {user("BADCALL lookup")}, 200, with_tools));
     KV_CHECK_EQ(broken.at("diagnostics").at("malformed_tool_calls"), Json::array({0}));
-    KV_CHECK_EQ(broken.at("message").at("tool_calls").at(0).at("function").at("name"), Json("lookup"));
-    KV_CHECK(Json::parse(text_of(broken.at("message").at("tool_calls").at(0).at("function").at("arguments")), nullptr, false).is_discarded());
+    // the call is not part of the message (the template cannot render it), and the diagnostics have it
+    KV_CHECK(!broken.at("message").contains("tool_calls"));
+    const Json dropped = broken.at("diagnostics").at("dropped_tool_calls").at(0);
+    KV_CHECK_EQ(dropped.at("name"), Json("lookup"));
+    KV_CHECK(Json::parse(text_of(dropped.at("arguments")), nullptr, false).is_discarded());
+    // the session still works: the next turn does not answer 500
+    const Json after_broken = Fixture::wait(f.submit(bad, {user("try again")}, 20, with_tools));
+    KV_CHECK_EQ(after_broken.at("tier"), Json("vram"));
+    KV_CHECK_EQ(f.get(bad).at("n_messages"), Json(4));
+    // a reply cut by max_tokens inside a call, and one cancelled inside a call
+    const std::string cut = f.put();
+    const Json cut_reply = Fixture::wait(f.submit(cut, {user("CALL lookup {\"q\": \"a long argument that does not fit\"}")}, 6, with_tools));
+    KV_CHECK_EQ(cut_reply.at("diagnostics").at("stop_reason"), Json("length"));
+    KV_CHECK(!cut_reply.at("message").contains("tool_calls"));
+    KV_CHECK_EQ(Fixture::wait(f.submit(cut, {user("continue")}, 20, with_tools)).at("tier"), Json("vram"));
 
     // the tools are part of the prompt: other tools on a later turn mean that everything is processed again
     const Json changed = Fixture::wait(f.submit(id, {user("and now")}, 20, [](TurnRequest & r) {
@@ -1545,8 +1566,11 @@ KV_TEST(rewrite_with_other_tools_and_its_refusals) {
 }
 
 KV_TEST(rewrite_without_checkpoints_processes_again) {
-    // plain contexts take no checkpoint at the start of a turn: only the one after the system message
-    Fixture f(roomy(false));
+    // with --checkpoints 0 no turn leaves a snapshot: only the one after the system message
+    Fixture f([](Fixture & x) {
+        roomy(false)(x);
+        x.config.checkpoints_per_session = 0;
+    });
     const std::string id = f.put();
     f.turn(id, "one");
     const Json s1 = f.get(id);
@@ -1575,7 +1599,8 @@ KV_TEST(rewrite_without_checkpoints_processes_again) {
     Fixture h([](Fixture & x) {
         x.engine_config.vram_bytes = size_t(64) << 30;
         x.config.canonical_state = true;
-        x.config.checkpoint_budget = 700;   // bytes: the fake states of these sessions are 100 to 400 bytes
+        x.config.checkpoint_budget = 700;   // bytes
+        x.engine_config.snapshot_pad_bytes = 100;   // a fake snapshot is 140 bytes: five fit
     });
     const std::string a = h.put();
     const std::string b = h.put();
@@ -1781,15 +1806,16 @@ KV_TEST(long_contexts_and_the_share_of_one_session) {
         x.engine_config.max_context_tokens = 1000000;
         x.config.limits.max_context_tokens = 1000000;
         x.config.canonical_state = true;
-        x.config.checkpoint_budget = uint64_t(4) << 20;   // 4 MiB; a state of the fake engine is 4 bytes per token
+        x.config.checkpoint_budget = uint64_t(4) << 20;   // 4 MiB
         x.config.checkpoint_session_share = 50;
+        x.engine_config.snapshot_pad_bytes = size_t(1200) << 10;   // a snapshot is 1.2 MiB at every depth
     });
     const std::string id = f.put(1000000);
     const Json first = f.cont(id, {user(std::string(300000, 'h'))}, empty_etag(), 16);
     KV_CHECK(first.at("usage").at("prompt_tokens").get<int>() > 300000);
     const Json second = f.turn(id, "and more");
     KV_CHECK(second.at("diagnostics").at("cached_tokens").get<int>() > 300000);
-    // the state of the start of that turn is 1.2 MiB: inside the share of 2 MiB, so it is kept
+    // the snapshot of the start of that turn is 1.2 MiB: inside the share of 2 MiB, so it is kept
     KV_CHECK_EQ(f.get(id).at("checkpoints").size(), size_t(1));
     f.turn(id, "a third turn");
     // two of them are 2.4 MiB: over the share, the older one went
@@ -1800,12 +1826,11 @@ KV_TEST(long_contexts_and_the_share_of_one_session) {
     // growth to a larger context, a move to memory and back
     KV_CHECK_EQ(f.patch(id, Tier::memory).at("tier"), Json("memory"));
     KV_CHECK_EQ(f.patch(id, Tier::vram).at("tier"), Json("vram"));
-    // a conversation of 600,000 tokens: its state (2.4 MiB) is larger than the share, so no checkpoint of that
-    // size is taken; the one of 300,000 tokens from the start of the long turn stays
+    // a conversation of 600,000 tokens: a snapshot costs the same at any depth, and the share still holds one
     f.turn(id, std::string(300000, 'j'));
     f.turn(id, "after the long one");
     KV_CHECK_EQ(f.get(id).at("checkpoints").size(), size_t(1));
-    KV_CHECK(f.get(id).at("checkpoints").at(0).at("kv_tokens").get<int>() < 400000);
+    KV_CHECK(f.get(id).at("checkpoints").at(0).at("kv_tokens").get<int>() > 600000);
     KV_CHECK(f.get(id).at("n_tokens").get<int>() > 600000);
     // an ephemeral turn rolls back at that size as well
     const Json before = f.get(id);
@@ -1854,4 +1879,295 @@ KV_TEST(a_prompt_in_a_large_context_is_evaluated_in_smaller_chunks) {
     // the same prompt: 64 tokens per evaluation in a context of 8,192, 24 in a context of 400,000
     KV_CHECK_EQ(large - small, chunks(large_prompt, 24) - chunks(small_prompt, 64));
     KV_CHECK(large > 2 * small);
+}
+
+// ---- snapshots: rollback in place -----------------------------------------------------------------------
+
+namespace {
+
+std::function<void(Fixture &)> snapshots(bool canonical, size_t recent = 8) {
+    return [canonical, recent](Fixture & x) {
+        x.engine_config.vram_bytes = size_t(64) << 30;
+        x.config.canonical_state = canonical;
+        x.config.checkpoints_per_session = recent;
+    };
+}
+
+std::vector<size_t> kept_at(const Json & session) {
+    std::vector<size_t> out;
+    for (const Json & c : session.at("checkpoints")) {
+        out.push_back(c.at("kv_tokens").get<size_t>());
+    }
+    return out;
+}
+
+}   // namespace
+
+KV_TEST(snapshot_every_turn_start_is_kept_without_the_canonical_round_trip) {
+    Fixture f(snapshots(false));
+    const std::string id = f.put();
+    f.turn(id, "one");
+    const Json s1 = f.get(id);
+    f.turn(id, "two");
+    const Json s2 = f.get(id);
+    f.turn(id, "three");
+    KV_CHECK_EQ(kept_at(f.get(id)), std::vector<size_t>({s1.at("kv_tokens").get<size_t>(), s2.at("kv_tokens").get<size_t>()}));
+    KV_CHECK_EQ(f.engine->snapshots_taken(), uint64_t(2));   // none for the first turn: nothing to take
+    KV_CHECK_EQ(f.engine->full_reloads(), uint64_t(0));
+    KV_CHECK_EQ(f.get(id).at("checkpoints").at(0).at("stored"), Json("ram"));
+    // with --canonical-state off the snapshot is only kept; with it on the snapshot is loaded back in place
+    KV_CHECK_EQ(f.engine->rollbacks(), uint64_t(0));
+    Fixture g(snapshots(true));
+    const std::string gid = g.put();
+    g.turn(gid, "one");
+    g.turn(gid, "two");
+    g.turn(gid, "three");
+    KV_CHECK_EQ(g.engine->rollbacks(), uint64_t(2));
+    KV_CHECK_EQ(g.engine->full_reloads(), uint64_t(0));   // no full state round trip any more
+}
+
+KV_TEST(snapshot_retention_thins_old_turns) {
+    Fixture f(snapshots(false, 3));
+    const std::string id = f.put();
+    for (int i = 0; i < 12; i++) {
+        f.turn(id, "question number " + std::to_string(i));
+    }
+    const std::vector<size_t> kept = kept_at(f.get(id));
+    KV_CHECK_EQ(kept.size(), size_t(3));   // the head is far below 2^13 tokens: no spaced ones
+    KV_CHECK(kept.back() < f.get(id).at("kv_tokens").get<size_t>());
+    // zero: nothing is retained
+    Fixture z(snapshots(false, 0));
+    const std::string zid = z.put();
+    z.turn(zid, "one");
+    z.turn(zid, "two");
+    KV_CHECK_EQ(z.get(zid).at("checkpoints").size(), size_t(0));
+    KV_CHECK_EQ(z.engine->snapshots_taken(), uint64_t(0));
+}
+
+KV_TEST(snapshot_pinned_turn_start_outlives_the_recent_ones) {
+    Fixture f(snapshots(false, 2));
+    const std::string id = f.put();
+    f.turn(id, "one");
+    const size_t pinned_at = f.get(id).at("kv_tokens").get<size_t>();
+    Fixture::wait(f.submit(id, {user("two")}, 8, [](TurnRequest & r) { r.pin = true; }));
+    for (int i = 0; i < 6; i++) {
+        f.turn(id, "later " + std::to_string(i));
+    }
+    const Json s = f.get(id);
+    KV_CHECK_EQ(s.at("checkpoints").size(), size_t(3));
+    KV_CHECK_EQ(s.at("checkpoints").at(0).at("kv_tokens").get<size_t>(), pinned_at);
+    KV_CHECK_EQ(s.at("checkpoints").at(0).at("pinned"), Json(true));
+    // a pinned snapshot is also what a rewrite goes back to
+    Json messages = Json::array();
+    for (const Json & m : s.at("messages")) {
+        messages.push_back(m);
+    }
+    const std::vector<Json> first_turn(messages.begin(), messages.begin() + 2);
+    const Json back = f.service->replace_messages(id, replace_request(first_turn, text_of(s.at("etag"))), std::nullopt);
+    KV_CHECK_EQ(back.at("kv_tokens").get<size_t>(), pinned_at);
+    KV_CHECK_EQ(back.at("checkpoints").size(), size_t(1));
+}
+
+KV_TEST(snapshot_cancelled_turn_goes_back_in_place_without_canonical_state) {
+    Fixture f([](Fixture & x) {
+        x.engine_config.step_us = 300;
+        x.engine_config.vram_bytes = size_t(64) << 30;
+        x.config.canonical_state = false;
+    });
+    const std::string id = f.put(16384);
+    f.turn(id, "first");
+    const Json before = f.get(id);
+    const Json evaluations = f.service->stats().at("throughput").at("evaluations");
+    const TurnPtr pre = f.submit(id, {user(std::string(12000, 'q'))}, 8);
+    pre->wait_started();
+    while (f.service->stats().at("throughput").at("evaluations") == evaluations) {
+        std::this_thread::yield();
+    }
+    pre->cancel();
+    expect_error(499, "cancelled", [&] { Fixture::wait(pre); });
+    // the context went back to the snapshot of the start of the cancelled turn
+    KV_CHECK_EQ(f.tier(id), std::string("vram"));
+    KV_CHECK_EQ(f.service->stats().at("states_lost"), Json(0));
+    KV_CHECK_EQ(f.get(id).at("kv_tokens"), before.at("kv_tokens"));
+    KV_CHECK_EQ(f.get(id).at("etag"), before.at("etag"));
+    KV_CHECK_EQ(f.engine->full_reloads(), uint64_t(0));
+    KV_CHECK_EQ(f.turn(id, "short").at("diagnostics").at("cached_tokens"), before.at("kv_tokens"));
+}
+
+KV_TEST(snapshot_ephemeral_turn_rolls_back_without_a_full_state) {
+    Fixture f(snapshots(true));
+    const std::string id = f.put();
+    f.turn(id, "one");
+    f.turn(id, "two");
+    const Json before = f.get(id);
+    const uint64_t rollbacks = f.engine->rollbacks();
+    const Json side = Fixture::wait(f.submit(id, {user("summarize")}, 20, ephemeral));
+    KV_CHECK_EQ(side.at("etag"), before.at("etag"));
+    KV_CHECK_EQ(f.get(id), before);
+    KV_CHECK_EQ(f.engine->rollbacks(), rollbacks + 2);   // the canonical load, and the end of the turn
+    KV_CHECK_EQ(f.engine->full_reloads(), uint64_t(0));
+}
+
+KV_TEST(snapshot_ephemeral_turn_with_another_prompt_gives_the_cells_back) {
+    // other tools: the whole conversation is rendered again, the context goes back to a snapshot, and the
+    // turn ends with a full state load: the session is what it was
+    Fixture f(snapshots(true));
+    const std::string id = f.put();
+    f.turn(id, "one");
+    f.turn(id, "two");
+    const Json before = f.get(id);
+    const auto other_tools = [](TurnRequest & r) {
+        r.commit = false;
+        r.options.tools = Json::parse(R"([{"name":"other"}])");
+    };
+    Fixture::wait(f.submit(id, {user("summarize")}, 20, other_tools));
+    KV_CHECK_EQ(f.get(id).at("kv_tokens"), before.at("kv_tokens"));
+    KV_CHECK_EQ(f.get(id).at("etag"), before.at("etag"));
+    KV_CHECK(f.engine->context_holds(f.engine->live_ids().at(0), before.at("kv_tokens").get<size_t>()));
+    KV_CHECK_EQ(f.engine->full_reloads(), uint64_t(1));
+    KV_CHECK_EQ(f.turn(id, "three").at("diagnostics").at("prefix_mismatch"), Json(false));
+}
+
+KV_TEST(snapshot_put_messages_rolls_back_to_a_boundary_and_replays_a_gap) {
+    Fixture f(snapshots(true, 8));
+    const std::string id = f.put();
+    f.turn(id, "one");
+    const Json s1 = f.get(id);
+    f.turn(id, "two");
+    const Json s2 = f.get(id);
+    f.turn(id, "three");
+    // to a snapshot boundary: exact, nothing to replay
+    const Json back = put_messages(f, id, messages_of(s1));
+    KV_CHECK_EQ(back.at("kv_tokens"), s1.at("kv_tokens"));
+    KV_CHECK_EQ(f.engine->full_reloads(), uint64_t(0));
+    // a position inside a turn: the nearest earlier snapshot, the gap is processed by the next turn
+    const Json again = f.turn(id, "two");
+    KV_CHECK_EQ(again.at("diagnostics").at("cached_tokens"), s1.at("kv_tokens"));
+    KV_CHECK_EQ(again.at("etag"), s2.at("etag"));
+    // the snapshot of a boundary after the common prefix is gone
+    const Json now = f.get(id);
+    for (const Json & c : now.at("checkpoints")) {
+        KV_CHECK(c.at("kv_tokens").get<size_t>() <= now.at("kv_tokens").get<size_t>());
+    }
+}
+
+KV_TEST(snapshot_replaying_a_thinned_boundary_matches_the_original_reply) {
+    // a boundary whose snapshot was thinned out: the context goes to the nearest earlier snapshot and the
+    // gap is processed again; the fake model is exact, so the reply is the original one
+    Fixture f(snapshots(true, 1));
+    const std::string id = f.put();
+    f.turn(id, "one");
+    f.turn(id, "two");
+    const Json s2 = f.get(id);
+    const Json three = f.turn(id, "three");
+    f.turn(id, "four");
+    const Json back = put_messages(f, id, messages_of(s2));
+    KV_CHECK(back.at("kv_tokens").get<size_t>() < s2.at("kv_tokens").get<size_t>());   // only the newest snapshot was kept
+    const Json replay = f.turn(id, "three");
+    KV_CHECK_EQ(replay.at("message"), three.at("message"));
+}
+
+KV_TEST(snapshot_files_survive_a_restart_and_a_park) {
+    Fixture f(snapshots(true, 4));
+    const std::string id = f.put();
+    f.turn(id, "one");
+    f.turn(id, "two");
+    const Json s2 = f.get(id);
+    f.turn(id, "three");
+    const Json s3 = f.get(id);
+    const std::vector<size_t> kept = kept_at(s3);
+    KV_CHECK_EQ(kept.size(), size_t(2));
+    // a session in memory keeps its snapshots in RAM
+    f.patch(id, Tier::memory);
+    KV_CHECK_EQ(kept_at(f.get(id)), kept);
+    f.patch(id, Tier::vram);
+    KV_CHECK_EQ(kept_at(f.get(id)), kept);
+    // to disk: the snapshots are written next to the state
+    f.patch(id, Tier::disk);
+    KV_CHECK_EQ(f.get(id).at("checkpoints").at(0).at("stored"), Json("ram+disk"));
+    KV_CHECK(fs::exists(f.session_file(id, "snapshots") / (std::to_string(kept.at(0)) + ".bin")));
+    f.restart();
+    const Json restarted = f.get(id);
+    KV_CHECK_EQ(kept_at(restarted), kept);
+    KV_CHECK_EQ(restarted.at("checkpoints").at(0).at("stored"), Json("disk"));
+    f.patch(id, Tier::vram);
+    // the rollback reads the file
+    const Json back = put_messages(f, id, messages_of(s2));
+    KV_CHECK_EQ(back.at("kv_tokens"), s2.at("kv_tokens"));
+    KV_CHECK_EQ(f.engine->full_reloads(), uint64_t(0));
+}
+
+KV_TEST(snapshot_file_that_does_not_match_is_dropped) {
+    Fixture f(snapshots(true, 4));
+    const std::string id = f.put();
+    f.turn(id, "one");
+    const Json s1 = f.get(id);
+    f.turn(id, "two");
+    f.patch(id, Tier::disk);
+    const fs::path file = f.session_file(id, "snapshots") / (std::to_string(s1.at("kv_tokens").get<size_t>()) + ".bin");
+    std::vector<uint8_t> damaged = read_file(file);
+    damaged.at(10) ^= 0xff;
+    write_file_atomic(file, damaged);
+    f.restart();
+    f.patch(id, Tier::vram);
+    const Json s2 = f.get(id);
+    const Json back = put_messages(f, id, messages_of(s1));
+    // the damaged snapshot is dropped: the context is emptied and the next turn processes everything
+    KV_CHECK_EQ(back.at("kv_tokens"), Json(0));
+}
+
+KV_TEST(snapshot_budget_gives_up_the_least_valuable_first) {
+    Fixture f([](Fixture & x) {
+        x.engine_config.vram_bytes = size_t(64) << 30;
+        x.engine_config.snapshot_pad_bytes = 1000;
+        x.config.canonical_state = false;
+        x.config.checkpoint_budget = 3200;   // three snapshots of 1,040 bytes fit
+        x.config.checkpoint_session_share = 100;
+    });
+    const std::string id = f.put();
+    f.turn(id, "one");
+    Fixture::wait(f.submit(id, {user("two")}, 8, [](TurnRequest & r) { r.pin = true; }));
+    for (int i = 0; i < 5; i++) {
+        f.turn(id, "more " + std::to_string(i));
+    }
+    const Json s = f.get(id);
+    KV_CHECK_EQ(s.at("checkpoints").size(), size_t(3));
+    KV_CHECK_EQ(s.at("checkpoints").at(0).at("pinned"), Json(true));
+    KV_CHECK(f.service->stats().at("memory").at("checkpoints_bytes").get<uint64_t>() <= 3200);
+}
+
+KV_TEST(snapshot_that_does_not_load_drops_the_state_and_the_session_recovers) {
+    Fixture f(snapshots(true));
+    const std::string id = f.put();
+    f.turn(id, "one");
+    f.turn(id, "two");
+    const Json s2 = f.get(id);
+    f.turn(id, "three");
+    f.engine->break_rollback();
+    // the rewrite meets a snapshot that does not load: it is dropped, the next one down is tried
+    const Json back = put_messages(f, id, messages_of(s2));
+    KV_CHECK(back.at("kv_tokens").get<size_t>() < s2.at("kv_tokens").get<size_t>());
+    KV_CHECK_EQ(f.tier(id), std::string("vram"));
+    const Json next = f.turn(id, "four");
+    KV_CHECK_EQ(next.at("diagnostics").at("cached_tokens"), back.at("kv_tokens"));
+    KV_CHECK_EQ(next.at("tier"), Json("vram"));
+}
+
+KV_TEST(snapshot_device_copy_is_used_for_the_newest_only) {
+    Fixture f([](Fixture & x) {
+        snapshots(true)(x);
+        x.engine_config.snapshot_device = true;
+    });
+    const std::string id = f.put();
+    f.turn(id, "one");
+    f.turn(id, "two");
+    f.turn(id, "three");
+    KV_CHECK_EQ(f.engine->rollbacks(), uint64_t(2));
+    KV_CHECK_EQ(f.engine->device_rollbacks(), uint64_t(2));   // the canonical loads read the snapshot just taken
+    const uint64_t before = f.engine->device_rollbacks();
+    const Json s = f.get(id);
+    const std::vector<Json> messages = messages_of(s);
+    const std::vector<Json> first_turn(messages.begin(), messages.begin() + 2);
+    put_messages(f, id, first_turn);   // an older snapshot: the host copy
+    KV_CHECK_EQ(f.engine->device_rollbacks(), before);
 }

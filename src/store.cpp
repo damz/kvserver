@@ -11,6 +11,7 @@ namespace {
 
 constexpr const char * kMetaFile = "meta.json";
 constexpr const char * kStateFile = "state.bin";
+constexpr const char * kSnapshotDir = "snapshots";
 
 std::span<const uint8_t> as_bytes(const std::string & text) {
     return std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(text.data()), text.size());
@@ -19,6 +20,10 @@ std::span<const uint8_t> as_bytes(const std::string & text) {
 }   // namespace
 
 Json StateRef::to_json() const { return Json{{"bytes", bytes}, {"sha256", sha256}}; }
+
+Json SnapshotRef::to_json() const {
+    return Json{{"held", held}, {"bytes", bytes}, {"sha256", sha256}, {"pinned", pinned}, {"compaction", compaction}};
+}
 
 Json Usage::to_json() const {
     return Json{{"prompt_tokens", prompt_tokens},
@@ -47,6 +52,10 @@ Json SessionData::to_json() const {
     for (const TurnEnd & end : turn_ends) {
         ends.push_back(Json::array({end.n_messages, end.n_tokens}));
     }
+    Json snaps = Json::array();
+    for (const SnapshotRef & ref : snapshots) {
+        snaps.push_back(ref.to_json());
+    }
     return Json{{"version", kVersion},
                  {"id", id},
                  {"created_at", created_at},
@@ -65,6 +74,7 @@ Json SessionData::to_json() const {
                  {"options", options},
                  {"turn_ends", ends},
                  {"last_stop_reason", last_stop_reason},
+                 {"snapshots", snaps},
                  {"history", history}};
 }
 
@@ -244,6 +254,27 @@ std::optional<SessionData> Store::read_meta(const std::string & id, std::string 
         if (const Json * f = field(j, "last_stop_reason"); ok && f) {
             ok = v.get_string(*f, "last_stop_reason", d.last_stop_reason);
         }
+        if (const Json * f = field(j, "snapshots"); ok && f) {
+            ok = v.is_array(*f, "snapshots");
+            for (size_t i = 0; ok && i < f->size(); i++) {
+                const Json & e = (*f)[i];
+                const std::string path = "snapshots[" + std::to_string(i) + "]";
+                SnapshotRef ref;
+                int64_t held_at = 0, bytes = 0;
+                const Json * h = ok ? field(e, "held") : nullptr;
+                const Json * b = field(e, "bytes");
+                const Json * sha = field(e, "sha256");
+                ok = v.is_object(e, path) && h && b && sha && v.get_int(*h, path + ".held", 0, int64_t(d.tokens.size()), held_at) &&
+                     v.get_int(*b, path + ".bytes", 0, INT64_MAX, bytes) && v.get_string(*sha, path + ".sha256", ref.sha256);
+                if (ok) {
+                    ref.held = size_t(held_at);
+                    ref.bytes = uint64_t(bytes);
+                    ref.pinned = e.value("pinned", false);
+                    ref.compaction = e.value("compaction", false);
+                    d.snapshots.push_back(ref);
+                }
+            }
+        }
         if (const Json * f = field(j, "history"); ok && f) {
             ok = v.is_array(*f, "history");
             for (size_t i = 0; ok && i < f->size(); i++) {
@@ -267,6 +298,34 @@ void Store::write_state(const std::string & id, std::span<const uint8_t> data) c
 }
 
 void Store::remove_state(const std::string & id) const { remove_file_if_exists(session_dir(id) / kStateFile); }
+
+namespace {
+fs::path snapshot_path(const fs::path & dir, size_t held) { return dir / kSnapshotDir / (std::to_string(held) + ".bin"); }
+}   // namespace
+
+std::vector<uint8_t> Store::read_snapshot(const std::string & id, size_t held) const {
+    return read_file(snapshot_path(session_dir(id), held));
+}
+
+void Store::write_snapshot(const std::string & id, size_t held, std::span<const uint8_t> data) const {
+    make_directories(session_dir(id) / kSnapshotDir);
+    write_file_atomic(snapshot_path(session_dir(id), held), data);
+}
+
+void Store::remove_snapshot(const std::string & id, size_t held) const { remove_file_if_exists(snapshot_path(session_dir(id), held)); }
+
+std::vector<size_t> Store::list_snapshots(const std::string & id) const {
+    std::vector<size_t> out;
+    std::error_code ec;
+    for (fs::directory_iterator it(session_dir(id) / kSnapshotDir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.size() > 4 && name.ends_with(".bin") && name.find_first_not_of("0123456789") == name.size() - 4) {
+            out.push_back(size_t(std::stoull(name.substr(0, name.size() - 4))));
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
 
 void Store::remove_session(const std::string & id) const {
     remove_tree(session_dir(id));

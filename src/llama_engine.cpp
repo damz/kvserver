@@ -153,6 +153,8 @@ public:
     bool context_holds(ContextId ctx, size_t n_tokens) override { return held(ctx) == n_tokens; }
     size_t held(ContextId ctx) override;
     bool reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) override;
+    std::shared_ptr<const Snapshot> snapshot(ContextId ctx) override;
+    bool rollback(ContextId ctx, const Snapshot & snap, std::string & why) override;
 
     void decode(std::span<const Feed> feeds) override;
     SamplerId create_sampler(const Prompt & prompt, const GenParams & params) override;
@@ -171,6 +173,8 @@ private:
         size_t bytes = 0;               // VRAM the context took on the device where it cost the most; 1 for a slot
         int32_t logits = -1;            // batch index of the logits of the last evaluation that asked for them
         bool has_logits = false;
+        uint64_t device_id = 0;                 // the snapshot whose device copy the library holds for this sequence
+        std::vector<uint8_t> device_handle;     // what the library gave back for it
     };
     // what a context costs on one device: a fixed part and a part per token of capacity, fitted
     // through two contexts of different sizes
@@ -224,6 +228,7 @@ private:
     std::map<SamplerId, Sampler> samplers_;
     ContextId next_id_ = 1;
     SamplerId next_sampler_ = 1;
+    uint64_t next_snapshot_id_ = 1;
     uint64_t calls_ = 1;   // generations, for the debug logits files
 };
 
@@ -707,6 +712,65 @@ bool LlamaEngine::load_state(ContextId ctx, const std::vector<uint8_t> & state, 
 bool LlamaEngine::reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) {
     clear(ctx);
     return load_state(ctx, state, why);
+}
+
+std::shared_ptr<const Snapshot> LlamaEngine::snapshot(ContextId ctx) {
+    Ctx & c = at(ctx);
+    auto snap = std::make_shared<Snapshot>();
+    snap->held = held(ctx);
+    const size_t size = llama_state_seq_get_size_ext(c.ll, c.seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    if (size == 0) {
+        throw EngineException(EngineError::engine, "llama: the snapshot of the sequence is empty");
+    }
+    snap->data.resize(size);
+    const size_t written = llama_state_seq_get_data_ext(c.ll, snap->data.data(), size, c.seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    if (written != size) {
+        throw EngineException(EngineError::engine, "llama: " + std::to_string(written) + " of " + std::to_string(size) + " snapshot bytes were written");
+    }
+    if (cfg_.snapshot_device) {
+        // taking a device copy invalidates the one before it, so it is taken after the host copy
+        constexpr llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+        const size_t handle_size = llama_state_seq_get_size_ext(c.ll, c.seq, flags);
+        std::vector<uint8_t> handle(handle_size);
+        if (handle_size > 0 && llama_state_seq_get_data_ext(c.ll, handle.data(), handle_size, c.seq, flags) == handle_size) {
+            c.device_id = next_snapshot_id_++;
+            c.device_handle = std::move(handle);
+            snap->device_id = c.device_id;
+        } else {
+            c.device_id = 0;
+            c.device_handle.clear();
+        }
+    }
+    llama_synchronize(c.ll);
+    return snap;
+}
+
+bool LlamaEngine::rollback(ContextId ctx, const Snapshot & snap, std::string & why) {
+    Ctx & c = at(ctx);
+    c.has_logits = false;
+    if (held(ctx) < snap.held) {
+        why = "the context holds " + std::to_string(held(ctx)) + " tokens, the snapshot is of " + std::to_string(snap.held);
+        return false;
+    }
+    const bool on_device = snap.device_id != 0 && snap.device_id == c.device_id;
+    const std::vector<uint8_t> & source = on_device ? c.device_handle : snap.data;
+    const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | (on_device ? LLAMA_STATE_SEQ_FLAGS_ON_DEVICE : 0);
+    const size_t read = llama_state_seq_set_data_ext(c.ll, source.data(), source.size(), c.seq, flags);
+    llama_synchronize(c.ll);
+    if (read != source.size()) {
+        why = "llama.cpp read " + std::to_string(read) + " of " + std::to_string(source.size()) + " snapshot bytes";
+        return false;
+    }
+    llama_memory_t mem = llama_get_memory(c.ll);
+    if (held(ctx) > snap.held && !llama_memory_seq_rm(mem, c.seq, llama_pos(snap.held), -1)) {
+        why = "the library refused to drop the cells from position " + std::to_string(snap.held);
+        return false;
+    }
+    if (held(ctx) != snap.held) {
+        why = "after the rollback the sequence holds " + std::to_string(held(ctx)) + " tokens, not " + std::to_string(snap.held);
+        return false;
+    }
+    return true;
 }
 
 // ---- rendering ----------------------------------------------------------------------------------------------------

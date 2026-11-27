@@ -452,3 +452,19 @@ KV_TEST(offline_parallel_and_malformed_tool_calls) {
     none.tool_choice = "none";
     KV_CHECK(vocab().text(engine->render_prompt({message(Role::user, "x")}, none).tokens).find("get_weather") != std::string::npos);
 }
+
+KV_TEST(offline_a_cut_call_in_the_conversation_does_not_render) {
+    // why the server never stores a call whose arguments are not a JSON object: the template refuses it
+    const std::unique_ptr<Engine> engine = make_engine();
+    std::vector<Message> history = {message(Role::user, "Weather in Paris?"), tool_call_message("get_weather", R"({"city":"Par)"),
+                                    message(Role::user, "Try again")};
+    bool threw = false;
+    try {
+        engine->render_prompt(history, with_tools());
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    KV_CHECK(threw);
+    history[1] = message(Role::assistant, "");
+    KV_CHECK(!engine->render_prompt(history, with_tools()).tokens.empty());
+}

@@ -97,6 +97,7 @@ struct ContinuationRequest {
     PromptOptions options;
     bool stream = false;   // the reply as server-sent events
     bool commit = true;    // false: an ephemeral turn, after which the session is what it was before
+    bool pin = false;      // "checkpoint": true pins the snapshot of the start of this turn
 };
 
 // PUT /sessions/{id}/messages: the whole conversation, replaced. Without options: the ones the session has.

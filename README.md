@@ -67,10 +67,11 @@ messages` and in a fork), data and logs under `/mnt/nvme/optimize/kv-server-data
 | `--max-active N` | `4` | turns that are evaluated at once; the others wait |
 | `--max-queue N` | `64` | turns that may wait; beyond: 429 `queue_full` |
 | `--max-body-mb N` | `64` | the largest request body; beyond: 413 `payload_too_large` |
-| `--checkpoints N` | `3` | checkpoints a session keeps in host RAM (see "Checkpoints"); `0`: none |
-| `--checkpoint-budget-mb N` | `16384` | host RAM for the checkpoints of all sessions; the oldest are dropped first |
-| `--checkpoint-session-share P` | `50` | percent of the checkpoint budget one session may hold; a state larger than the share is not kept as a checkpoint |
-| `--checkpoint-interval N` | `0` | also take a checkpoint every N tokens while a prompt is processed |
+| `--checkpoints N` | `8` (`0` with `--batching on`) | the snapshots of the last N turn starts a session keeps in host RAM, besides the compaction point, the pinned ones and the thinned older ones (see "Checkpoints"); `0`: none are kept |
+| `--snapshot-device on\|off` | `on` | the newest snapshot of a context also lives on the GPU: 2 ms to take and to load instead of 100 and 37 ms |
+| `--checkpoint-budget-mb N` | `16384` | host RAM for the snapshots of all sessions; the least valuable go first |
+| `--checkpoint-session-share P` | `50` | percent of the snapshot budget one session may hold |
+| `--checkpoint-interval N` | `0` | also take a snapshot every N tokens while a prompt is processed |
 | `--pid-file PATH` | | the process id, written when the server is ready to listen |
 | `--queue-timeout S` | `120` | a turn that waited this long fails with 503 `overloaded` |
 | `--prefill-chunk N` | `0` (the micro-batch) | prompt tokens per evaluation while other turns wait |
@@ -79,7 +80,7 @@ messages` and in a fork), data and logs under `/mnt/nvme/optimize/kv-server-data
 | `--kv-unified on\|off` | `off` | with `--batching on`: one pool of KV cells for all sessions, not one stream each. Slower than a stream each (78 against 81 tok/s for four sessions), and it works for sessions whose sequences are not neighbours |
 | `--fused-visit on\|off` | `on` | `off`: the fused layer visit of the kernels is not used (sets `GGML_CUDA_FUSION_DISABLE=visit`). Decoding is 13 to 16 % slower, and replies are bit-identical across runs and state moves (see "Exact replies") |
 | `--vram-reserve-mb N` | `512` | VRAM that stays free on every GPU when a context is created; a context that would leave less is refused with 409 `vram_full`. An evaluation allocates work buffers, and the library aborts the process when that fails |
-| `--canonical-state on\|off` | `on` (`off` with `--batching on`) | every turn continues from a restored state, so the reply does not depend on where the state was parked (one save and load of the state per turn) |
+| `--canonical-state on\|off` | `on` (`off` with `--batching on`) | every turn continues from the layout of a restored state, so the reply does not depend on where the state was parked: the snapshot of the start of the turn (164 MiB, 2 to 100 ms at any depth) is loaded back in place |
 | `--state-moves on\|off` | `on` | `off`: never trust a saved state; `PATCH vram` always processes the tokens again |
 | `--max-context-tokens N` | `65536` | the upper bound of `context_tokens` |
 | `--memory-budget-mb N`, `--disk-budget-mb N` | `0` (no limit) | beyond: `PATCH memory` answers 409 `memory_full`, `PATCH disk` 409 `disk_full` |
@@ -319,10 +320,13 @@ Two ways to cancel a turn, with the same effect on the session; generation stops
   were generated; the etag advances; `stop_reason` is `cancelled`; the session stays in `vram` and the
   next turn continues from that state, from the etag of the partial reply.
 * **Before the first token** (queued, or while the prompt is processed): nothing is committed. Etag and
-  messages are unchanged. With `--canonical-state on` the context is loaded back to the state from
-  before the turn, and the session is exactly as it was. With `off` a context that was fed part of a
-  prompt cannot be taken back (a recurrent state has no rollback): it is released and the session goes
-  to `none` (history `state_lost`).
+  messages are unchanged. The context goes back to the snapshot of the start of the turn (`--checkpoints`
+  above 0, or `--canonical-state on`), and the session is exactly as it was. Without a snapshot
+  (`--checkpoints 0 --canonical-state off`) a context that was fed part of a prompt cannot be taken
+  back: it is released and the session goes to `none` (history `state_lost`). A turn whose prompt did
+  not extend the stored tokens (other tools) had cut the context back to an older snapshot already: the
+  session then says what the context holds (`kv_tokens` lower, history `rewound`) and the next turn
+  processes the rest.
 
 `DELETE` cancels a generation in progress and deletes. A second continuation for a session that is
 generating waits for the first and then answers 412: the etag moved.
@@ -423,11 +427,11 @@ What happens to the KV state:
    model sampled, which its text does not give back); the rest is rendered with the chat template.
 2. It compares that stream with the stored one. The longest common **token** prefix is what the KV
    state could keep.
-3. A state of this model cannot be cut back to fewer tokens: its recurrent part has no rollback. The
-   only way to a state of fewer tokens is a state that was serialized when the context held that
-   many: a **checkpoint**. The context is loaded from the largest checkpoint inside the common prefix,
-   or emptied when there is none. When the new stream begins with everything the context holds, the
-   context is not touched.
+3. The context goes back in place to a **snapshot** (see "Checkpoints"): the snapshot of the largest
+   boundary inside the common prefix is loaded and the full-attention cells after it are dropped
+   (`seq_rm`), in 2 to 40 ms at any depth. Nothing is copied back and no second context is needed.
+   When the new stream begins with everything the context holds, the context is not touched. When no
+   snapshot lies inside the common prefix the context is emptied.
 4. The tokens after that point are **not processed by this call**. The next continuation processes
    them, in chunks between the turns of other sessions, and reports them: its
    `usage.prompt_tokens - usage.cached_tokens`. The answer of the PUT says how many there are:
@@ -435,10 +439,12 @@ What happens to the KV state:
 
 | case | what is kept (`kv_tokens`) |
 |---|---|
-| the last turn dropped (a replay after a cancellation) | everything up to that turn: the checkpoint of its start |
+| the last turn dropped (a replay after a cancellation) | everything up to that turn: the snapshot of its start, **exact** |
 | the last turn dropped, a new user message added | the same; the new message is processed by the next continuation |
-| a compaction that keeps the system messages | the state after the system messages: the checkpoint the first prompt left there |
-| a change inside the first message (a system prompt edited near its end) | nothing, unless `--checkpoint-interval` put a checkpoint before the change |
+| any earlier turn start that is still kept (the last 8, the pinned ones, one per power-of-two distance) | the snapshot of that boundary, **exact** |
+| a point whose snapshot was thinned out | the nearest earlier snapshot; the gap is processed again by the next continuation (see below) |
+| a compaction that keeps the system messages | the state after the system messages: the snapshot the first prompt left there |
+| a change inside the first message (a system prompt edited near its end) | nothing, unless `--checkpoint-interval` put a snapshot before the change |
 | another tool list, or another thinking effort | nothing: they open the prompt |
 | the same messages | everything; nothing changes |
 
@@ -451,25 +457,50 @@ with messages, tokens and `kv_tokens` before and after.
 A conversation may end with a user message or a tool result. `POST continuation` with
 `"messages": []` then generates the reply to it.
 
-### Checkpoints
+### Checkpoints: snapshots of earlier points
 
-| checkpoint | taken | cost when taken |
+Only part of a session's state is not append-only: the sliding-window cells (the last 1,024 positions of
+40 slots) and the recurrent state. The full-attention cells never change once written. That part is a
+**snapshot**: 164 MiB at every depth for this model (`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`). A live
+session goes back to the point where it held N tokens by loading the snapshot of N and dropping the
+full-attention cells from N on (`seq_rm`, in that order). The context is never copied, a second context is
+never needed, and the result is bit-identical to the session at N (measured: `results/cheap-fork-design.md`
+at 4k, 20k and 100k, and the stages `rollback`, `ephemeral` and `park` of `tests/run-gpu.sh`).
+
+| snapshot | taken | cost |
 |---|---|---|
-| the start of every turn | by the round trip of `--canonical-state on`, which serializes the state anyway | none: the copy is kept instead of freed |
-| after the system messages that open a conversation | once, while the first prompt is processed | one serialization (0.2 s at this size) |
-| every `--checkpoint-interval` tokens of a prompt (default: off) | while a prompt is processed | one serialization each |
+| the start of every turn | with `--canonical-state on` (it is loaded back in place: that is the canonical state), or `--checkpoints` above 0 | 100 ms to host RAM; 2 ms more for the copy on the GPU (`--snapshot-device on`) |
+| after the system messages that open a conversation (the compaction point) | once, while the first prompt is processed | one snapshot |
+| every `--checkpoint-interval` tokens of a prompt (default: off) | while a prompt is processed | one snapshot each |
+| a turn start pinned by the client: `"checkpoint": true` in the continuation | at the start of that turn | none more |
 
-A checkpoint is a serialized state in host RAM: 164 MiB plus 32 KiB per token (0.3 GiB at 4,000
-tokens, 0.7 GiB at 18,000, 2 GiB at 60,000, 6.3 GiB at 200,000). Three bounds, all in host RAM:
-a session keeps at most `--checkpoints` of them (default 3: the lowest one, which a compaction goes
-back to, and the newest ones); the checkpoints of one session together hold at most
-`--checkpoint-session-share` percent (default 50) of `--checkpoint-budget-mb` (default 16384), and a
-state that is larger than that share is not kept at all (a session of 200,000 tokens keeps one
-checkpoint of its last turn with the defaults, a session of 300,000 none); all sessions together keep
-at most the budget, and beyond it the oldest are dropped first. They are a cache: a
-dropped checkpoint costs processing time later and nothing else. `GET /sessions/{id}` lists them
-(`checkpoints: [{"kv_tokens", "bytes"}]`), `GET /stats` has their total (`memory.checkpoints_bytes`).
-They do not survive a restart. With `--canonical-state off` no turn leaves one.
+**What is kept** per session (`snapshot_policy.h`): every pinned snapshot, the compaction point, the
+newest `--checkpoints` turn starts (default 8), and of the older ones the one nearest to each `head -
+2^k` tokens for k = 13, 14, ... That is at most 8 + 1 + log2(head / 8,192) + pins snapshots: 14 at 300,000
+tokens, 2.3 GiB. The thinning runs after every turn. Three bounds, all in host RAM: the snapshots of
+one session together hold at most `--checkpoint-session-share` percent (default 50) of
+`--checkpoint-budget-mb` (default 16384), and all sessions together at most the budget. Over a bound the
+least valuable go first: thinned-out older ones, then recent ones (oldest first), then the compaction
+point, then the pinned ones and the newest of a session. A snapshot that is also on disk gives up its RAM
+only. They are a cache: a dropped snapshot costs processing time later and nothing else.
+
+**A point whose snapshot was thinned out.** `PUT messages` (or a turn whose prompt shares a shorter prefix
+with the stored stream) goes to the nearest earlier snapshot N0, and the next continuation processes the
+stored tokens [N0, N) again as prompt. That replay is deterministic, but it is **not bit-identical to the
+original turn** when the original generated those tokens one by one (decode kernels) and the replay
+processes them as a prompt (prompt kernels). A boundary that still has its snapshot is exact; a replayed
+one is exact only to itself (the same replay gives the same state). Pin the turns that matter.
+
+**Parking and restarts.** A snapshot stays valid as long as the context holds the full-attention cells
+below it. `PATCH memory` and `PATCH vram` keep the snapshots (they are in RAM; the state that comes back
+holds the same cells). `PATCH disk` and a graceful shutdown write them next to the state
+(`snapshots/<tokens>.bin`, listed with a SHA-256 in `meta.json`); after a restart they are on disk only
+and are read when a rollback needs one. A crash loses the ones that were only in RAM (and the live state,
+as before). A state that is rebuilt from the tokens (`state_lost`, a failed load, a resize that
+reprocesses) drops all snapshots, because they belong to cells that the new context did not compute. A
+fork has none. `GET /sessions/{id}` lists them (`checkpoints: [{"kv_tokens", "bytes", "pinned",
+"compaction", "stored"}]`), `GET /stats` has the totals (`memory.checkpoints_bytes`,
+`checkpoints_disk_bytes`).
 
 ### `POST /sessions/{id}/fork`
 
@@ -480,7 +511,7 @@ They do not survive a restart. With `--canonical-state off` no turn leaves one.
 Creates a session with the messages, the tokens and the options of this one, and a context of its own
 in `vram` that holds a copy of the KV state: the state is serialized from the parent's context and
 loaded into the new one. The parent's context is only read; the parent is not changed in any way.
-The fork has the parent's etag, its own id, an empty usage and no checkpoints. `context_tokens` is
+The fork has the parent's etag, its own id, an empty usage and no snapshots. `context_tokens` is
 optional (default: the parent's). 201 with `Location`.
 
 It is for a side request: fork, run the turn on the fork (a summary of the conversation), delete the
@@ -503,18 +534,21 @@ fork is not possible: it needs no second context.
   `etag` is the etag the session had before the request and still has.
 * Nothing is stored: `messages`, `etag`, `n_tokens`, `kv_tokens`, `usage`, `updated_at` and
   `last_stop_reason` of the session do not change.
-* The KV state goes back exactly. The turn serializes the state at its start (the round trip that
-  `--canonical-state on` makes for every turn; an ephemeral turn makes it whatever the flag says), and
-  when the turn ends the context is emptied and loaded from that state. The next turn starts from a
-  restored state of the same bytes as if the ephemeral turn had never run, so it computes the same
-  reply. Tested as an A/B on the fake engine, over HTTP and on the model.
+* The KV state goes back exactly. The turn takes the snapshot of its start (the one `--canonical-state
+  on` loads back for every turn; an ephemeral turn takes it whatever the flag says), and when the turn ends the
+  snapshot is loaded again and the cells the turn wrote are dropped. The next turn starts from the same
+  bytes as if the ephemeral turn had never run, so it computes the same reply. Tested as an A/B on the
+  fake engine, over HTTP and on the model. No second context, no copy of the state.
 * While it runs the session is `busy`: `PATCH`, `PUT messages` and `fork` answer 409 `session_busy`,
   and another continuation for the session waits (its etag still holds afterwards).
 * A cancellation (`DELETE .../continuation`, a closed connection, a shutdown) rolls back in the same
   way; the partial reply is returned with `stop_reason: "cancelled"`.
-* It leaves no checkpoint and drops none.
-* Cost over a normal turn: one load of the state at the end (the save at the start is the round trip
-  of every turn): about 1.3 s at 154,000 tokens and 2.3 s at 299,000. Host RAM while it runs: one serialized state.
+* It leaves no snapshot and drops none.
+* Cost over a normal turn: the snapshot and its load at the start and one load at the end: about 0.15 s
+  at any depth (it was 2.3 to 8.8 s at 100,000 to 300,000 tokens with a full state). A turn whose prompt
+  does not extend the stored tokens (other tools, another thinking effort) is processed from an older
+  snapshot, overwriting full-attention cells; it keeps a full state for the end and loads it back, at the
+  old cost.
 * On an empty session the turn leaves an empty session, without a context. 400
   `ephemeral_not_supported` with `--state-moves off`. If the state does not load back, the session
   goes to `none` with a `state_lost` history entry, as for any turn that cannot be taken back.
@@ -538,14 +572,11 @@ million:
 * **State sizes.** 164 MiB plus 32 KiB per token: 3.2 GiB at 100,000 tokens, 6.3 GiB at 200,000, 9.3
   GiB at 300,000, 12.4 GiB at 400,000. A state is one buffer in host RAM while it is saved, loaded or
   parked in `memory`, and one file in `disk`. `PATCH memory` and `PATCH disk` hash it (SHA-256).
-  Every turn under `--canonical-state on` holds one such buffer while it runs, and so does an
-  ephemeral turn.
-* **Checkpoints.** Bounded by `--checkpoints`, `--checkpoint-session-share` and
-  `--checkpoint-budget-mb` (see "Checkpoints"). With the defaults (3, 50 %, 16 GiB) a session keeps
-  the checkpoints that fit into 8 GiB: at 200,000 tokens the one of its last turn, at 300,000 none.
-  Without a checkpoint `PUT messages` empties the context and the next continuation processes the
-  conversation again; an ephemeral turn does not need one (it keeps its own state while it runs).
-  Raise the budget on a host that has the RAM.
+  A turn takes one snapshot (164 MiB) at its start, whatever the depth.
+* **Snapshots.** Bounded by `--checkpoints`, `--checkpoint-session-share` and `--checkpoint-budget-mb`
+  (see "Checkpoints"). 164 MiB each at every depth: with the defaults a session keeps 8 + log2(depth /
+  8,192) + 1 of them (14 at 300,000 tokens, 2.3 GiB), and the budget of 16 GiB holds about 100. Without
+  one `PUT messages` empties the context and the next continuation processes the conversation again.
 * **VRAM** is the limit that binds. With the q8 model 8.5 GiB are free on the fuller GPU of this
   host. A context takes there 3.0 GiB at 100,000 tokens, 5.2 GiB at 200,000, 6.7 GiB at 300,000 and
   7.2 GiB at 350,000 (F16 cache, the micro-batch of the capacity, see below). Contexts up to 350,000
@@ -606,7 +637,9 @@ sessions on sequences 0 and 2 are evaluated one after the other.
 
 Two things decide whether the same conversation gives the same reply at temperature 0:
 
-* `--canonical-state on` (default) removes the difference between a live context and a restored one.
+* `--canonical-state on` (default) removes the difference between a live context and a restored one: the
+  snapshot of the start of every turn is loaded back in place (164 MiB, 2 to 100 ms), no full state
+  round trip.
 * `--fused-visit off` removes a difference that the fused layer visit of the kernels adds: with it
   (the default, 13 to 16 % faster), the same tokens in a context that was created after another one was
   freed can give other logits (differences of about 1 on single logits, and a changed reply in some
@@ -729,8 +762,8 @@ what the context holds and tokenizing the text again would not give the same ids
 template has no generation prompt, the model samples the turn header and its channel tags itself, and
 sampled pieces can merge. Where the reply ends in the rendering is found by rendering the conversation
 up to it and counting the request parts. Without stored tokens, or with other tools than last time,
-the whole conversation is rendered. (3) With `--canonical-state on`, a live context makes a round
-trip with its state: saved, cleared, loaded back. (4) The tokens the state does not cover are fed in
+the whole conversation is rendered. (3) The snapshot of the start of the turn is taken and, with `--canonical-state on`, loaded back in
+place. (4) The tokens the state does not cover are fed in
 chunks, between the evaluations of the other turns. (5) Generation, one token per round. The last
 sampled token is **not** fed when the turn does not end by itself: it stays pending, so the next turn
 always has something to feed after a restore (a saved state carries no logits, and a recurrent state
@@ -765,10 +798,15 @@ Prompt processing speed per micro-batch with the kernels of this build: `results
 
 ## Limitations
 
-* **`--canonical-state` costs one save and load of the state per turn**, on the engine thread: the
-  other turns wait for it. It is what makes a reply independent of where the state was parked, and
-  what lets a cancelled prompt leave the session untouched. With `off`, a session that was parked
-  continues slightly differently above 1024 tokens, with the new kernels as before (results file).
+* **`--canonical-state` costs one snapshot and one load of it per turn** (about 0.14 s at any depth, 4 ms
+  with the device copy), on the engine thread: the other turns wait for it. It is what makes a reply
+  independent of where the state was parked, and what lets a cancelled prompt leave the session untouched.
+  With `off`, a session that was parked continues slightly differently above 1024 tokens, with the new kernels
+  as before (results file).
+* A rollback is exact to a boundary that has its snapshot. A boundary that was thinned out is reached by
+  replaying a gap from the nearest earlier snapshot, which is deterministic but not identical to the
+  original decode. A rollback needs the full-attention cells below the boundary: it works on a live
+  context (and on one restored from a state), not across a rebuild from the tokens.
 * `PATCH vram` without a usable state, and `PATCH context_tokens` with `--state-moves off`, process the
   session's tokens in one blocking call: every other turn waits.
 * With `--batching on` the sum of the chunks of one round must fit the batch (2048 tokens): keep

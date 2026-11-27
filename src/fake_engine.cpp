@@ -40,7 +40,19 @@ const char * marker(Role role) {
     return "?";
 }
 
+// Like the template of the real model: the arguments of a call in the conversation have to be a JSON object.
+void check_calls_render(const std::vector<Message> & messages) {
+    for (const Message & m : messages) {
+        for (const ToolCall & call : m.tool_calls.value_or(std::vector<ToolCall>{})) {
+            if (!Json::parse(call.function.arguments, nullptr, false).is_object()) {
+                throw EngineException(EngineError::engine, "the chat template could not be applied: Failed to parse tool call arguments as JSON");
+            }
+        }
+    }
+}
+
 std::string render(const std::vector<Message> & messages, bool prompt, bool garble_replies = false) {
+    check_calls_render(messages);
     std::string out;
     for (const Message & m : messages) {
         out += marker(m.role);
@@ -306,6 +318,7 @@ std::optional<Prompt> FakeEngine::continue_prompt(const std::vector<Message> & m
     if (last_reply >= messages.size()) {
         return std::nullopt;
     }
+    check_calls_render(messages);
     // what the layout renders after a finished message: its end marker (what the prefix does not end with
     // already), the later messages, the prompt
     std::vector<Token> out = prefix;
@@ -464,7 +477,63 @@ bool FakeEngine::load_state(ContextId ctx, const std::vector<uint8_t> & state, s
     return true;
 }
 
+// Snapshot: "KFSN", the tokens held, the SHA-256 of those tokens (what the full-attention cells of the
+// context must still be when it is rolled back), then padding.
+std::shared_ptr<const Snapshot> FakeEngine::snapshot(ContextId ctx) {
+    Ctx & c = at(ctx);
+    auto snap = std::make_shared<Snapshot>();
+    snap->held = c.tokens.size();
+    std::vector<uint8_t> prefix;
+    for (const Token t : c.tokens) {
+        put_u32(prefix, uint32_t(t));
+    }
+    const Digest d = sha256(prefix);
+    snap->data.insert(snap->data.end(), {'K', 'F', 'S', 'N'});
+    put_u32(snap->data, uint32_t(c.tokens.size()));
+    snap->data.insert(snap->data.end(), d.begin(), d.end());
+    snap->data.resize(snap->data.size() + cfg_.snapshot_pad_bytes, 0);
+    if (cfg_.snapshot_device) {
+        c.device_id = next_device_id_++;
+        snap->device_id = c.device_id;
+    }
+    snapshots_taken_++;
+    return snap;
+}
+
+bool FakeEngine::rollback(ContextId ctx, const Snapshot & snap, std::string & why) {
+    Ctx & c = at(ctx);
+    c.logits = false;
+    if (break_rollback_) {
+        break_rollback_ = false;
+        c.tokens.clear();
+        why = "test hook: the snapshot did not load";
+        return false;
+    }
+    if (snap.data.size() < 40 || std::memcmp(snap.data.data(), "KFSN", 4) != 0 || get_u32(snap.data, 4) != snap.held) {
+        why = "not a well-formed fake snapshot";
+        return false;
+    }
+    if (c.tokens.size() < snap.held) {
+        why = "the context holds " + std::to_string(c.tokens.size()) + " tokens, the snapshot is of " + std::to_string(snap.held);
+        return false;
+    }
+    std::vector<uint8_t> prefix;
+    for (size_t i = 0; i < snap.held; i++) {
+        put_u32(prefix, uint32_t(c.tokens[i]));
+    }
+    const Digest d = sha256(prefix);
+    if (std::memcmp(d.data(), snap.data.data() + 8, 32) != 0) {
+        why = "the cells of the context differ from the ones the snapshot was taken over";
+        return false;
+    }
+    c.tokens.resize(snap.held);
+    rollbacks_++;
+    device_rollbacks_ += snap.device_id != 0 && snap.device_id == c.device_id;
+    return true;
+}
+
 bool FakeEngine::reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) {
+    full_reloads_++;
     at(ctx).tokens.clear();
     if (break_reload_) {
         break_reload_ = false;

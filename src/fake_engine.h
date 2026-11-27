@@ -27,6 +27,8 @@ struct FakeEngineConfig {
     bool depth_micro_batch = false;               // true: prefill_chunk shrinks with the capacity, as in the real engine
     uint32_t step_us = 0;                         // test hook: every evaluation takes this long
     uint32_t slot_context_tokens = 0;             // not 0: every context has this capacity, like a slot of a shared context
+    size_t snapshot_pad_bytes = 0;                // a snapshot carries this many bytes of padding (a real one is 164 MiB)
+    bool snapshot_device = false;                 // snapshots also have a "device copy", the newest of each context
 };
 
 class FakeEngine : public Engine {
@@ -60,6 +62,8 @@ public:
     bool context_holds(ContextId ctx, size_t n_tokens) override;
     size_t held(ContextId ctx) override;
     bool reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) override;
+    std::shared_ptr<const Snapshot> snapshot(ContextId ctx) override;
+    bool rollback(ContextId ctx, const Snapshot & snap, std::string & why) override;
 
     void decode(std::span<const Feed> feeds) override;
     SamplerId create_sampler(const Prompt & prompt, const GenParams & params) override;
@@ -71,6 +75,12 @@ public:
     size_t live_samplers() const { return samplers_.size(); }
     std::vector<ContextId> live_ids() const;   // ascending
     uint64_t evaluations() const { return evaluations_; }   // decode() calls so far
+    uint64_t snapshots_taken() const { return snapshots_taken_; }
+    uint64_t rollbacks() const { return rollbacks_; }
+    uint64_t device_rollbacks() const { return device_rollbacks_; }   // rollbacks that used the device copy
+    uint64_t full_reloads() const { return full_reloads_; }           // reload_state() calls
+    // test hook: the next rollback() fails and leaves the context empty
+    void break_rollback() { break_rollback_ = true; }
     // test hook, as if the chat layout had changed: the next continue_prompt() does not find the reply, and the
     // full rendering that follows renders every assistant message differently from what was sampled
     void lose_the_reply() { lose_reply_ = true; garble_ = true; }
@@ -85,6 +95,7 @@ private:
         uint32_t n_ctx = 0;
         std::vector<Token> tokens;
         bool logits = false;   // the last decode() of this context asked for them
+        uint64_t device_id = 0;   // the snapshot whose "device copy" the context has
     };
     struct Sampler {
         GenParams params;
@@ -108,6 +119,12 @@ private:
     bool lose_reply_ = false;
     bool garble_ = false;
     bool break_reload_ = false;
+    bool break_rollback_ = false;
+    uint64_t snapshots_taken_ = 0;
+    uint64_t rollbacks_ = 0;
+    uint64_t device_rollbacks_ = 0;
+    uint64_t full_reloads_ = 0;
+    uint64_t next_device_id_ = 1;
 };
 
 }   // namespace kv

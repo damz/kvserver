@@ -321,6 +321,14 @@ public:
                                                     {call.at("function").at("name").get<std::string>(), call.at("function").at("arguments").get<std::string>()}});
             }
         }
+        // the calls that were cut inside their arguments are not in the message: the stream still closes
+        // them, as invalid, at the place where they were announced
+        for (const Json & call : result.at("diagnostics").value("dropped_tool_calls", Json::array())) {
+            const size_t index = std::min(call.at("index").get<size_t>(), reply.tool_calls.size());
+            reply.tool_calls.insert(reply.tool_calls.begin() + std::ptrdiff_t(index),
+                                    ToolCall{call.at("id").get<std::string>(), "function",
+                                             {call.at("name").get<std::string>(), call.at("arguments").get<std::string>()}});
+        }
         emit(reply, true, out);
         out += event("done", result);
         return out;
@@ -420,6 +428,7 @@ void post_continuation(Service & service, const Request & req, Response & res) {
     turn_request.gen = request.gen;
     turn_request.options = std::move(request.options);
     turn_request.commit = request.commit;
+    turn_request.pin = request.pin;
     const std::string priority = req.get_header_value("X-Priority");
     if (!priority.empty() && !priority_from(priority, turn_request.priority)) {
         throw ApiError(400, "invalid_priority", "X-Priority must be one of: low, normal, high");

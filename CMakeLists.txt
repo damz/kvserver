@@ -44,7 +44,7 @@ target_link_libraries(kvhttplib PUBLIC Threads::Threads)
 # Everything except the model backend.
 add_library(kvcore STATIC
   src/util.cpp src/etag.cpp src/types.cpp src/validate.cpp src/store.cpp src/headers.cpp
-  src/state_layout.cpp src/fake_engine.cpp src/service.cpp src/service_turn.cpp src/service_edit.cpp src/http.cpp)
+  src/state_layout.cpp src/fake_engine.cpp src/service.cpp src/service_turn.cpp src/service_edit.cpp src/http.cpp src/snapshot_policy.cpp src/prompt_order.cpp)
 target_include_directories(kvcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(kvcore SYSTEM PUBLIC ${KV_LLAMA_TREE}/vendor)   # nlohmann/json
 target_include_directories(kvcore SYSTEM PRIVATE ${KV_LLAMA_TREE}/vendor/cpp-httplib)
@@ -109,7 +109,7 @@ add_executable(kv-unit-tests
   tests/unit/test_main.cpp tests/unit/test_framework.h
   tests/unit/sha256_test.cpp tests/unit/etag_test.cpp tests/unit/validate_test.cpp
   tests/unit/headers_test.cpp tests/unit/store_test.cpp tests/unit/service_test.cpp
-  tests/unit/state_layout_test.cpp)
+  tests/unit/state_layout_test.cpp tests/unit/snapshot_policy_test.cpp tests/unit/prompt_order_test.cpp)
 target_include_directories(kv-unit-tests PRIVATE src)
 target_compile_options(kv-unit-tests PRIVATE ${KV_WARNINGS})
 target_link_libraries(kv-unit-tests PRIVATE kvcore)

@@ -196,6 +196,19 @@ case "$STAGE" in
   ephemeral-fused)
     KV_AB_TAG=fused KV_SERVER_FLAGS="--debug-feed on --debug-verify-state on" run kv-ephemeral-fused python3 tests/gpu_test.py ephemeral
     ;;
+  rollback)
+    # rollback in place (PUT messages to a boundary, a cancelled prompt) against a session that never had it: exact kernels
+    H="--debug-feed on --debug-verify-state on --fused-visit off"
+    KV_AB_CHARS=16000 KV_AB_TAG=4k KV_SERVER_FLAGS="$H" run kv-rollback-4k python3 tests/gpu_test.py rollback
+    ;;
+  rollback-20k)
+    KV_AB_CHARS=75000 KV_AB_TAG=20k KV_SERVER_FLAGS="--fused-visit off" run kv-rollback-20k python3 tests/gpu_test.py rollback
+    ;;
+  overhead)
+    # the start of a turn by depth (4k, 20k, 100k): KV_OVERHEAD_FLAGS selects the configuration (default: the defaults); model a4-q50
+    KV_MODEL=/mnt/nvme/optimize/models/variants/Inkling-2-Mini-a4-q50.gguf KV_BENCH_TAG="${KV_OVERHEAD_TAG:-after}" \
+      KV_SERVER_FLAGS="--fused-visit off --max-context-tokens 131072 ${KV_OVERHEAD_FLAGS:-}" run "kv-overhead-${KV_OVERHEAD_TAG:-after}" python3 tests/gpu_agent_test.py overhead
+    ;;
   deep)
     # one job of the fill of a session to KV_DEEP_TARGET tokens (default 298000, in a context of 300000), at most KV_DEEP_BUDGET_S of
     # filling per job; run it again until the job reports the measurements at the target
@@ -237,5 +250,5 @@ case "$STAGE" in
     run kv-main  python3 tests/gpu_test.py main
     run kv-sweep python3 tests/gpu_test.py sweep
     ;;
-  *) echo "usage: tests/run-gpu.sh [smoke|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|v2h|v2i|v2j|edit|editcost|editcost60|long-sizes|long-deep|all]" >&2; exit 2 ;;
+  *) echo "usage: tests/run-gpu.sh [smoke|rollback|rollback-20k|overhead|main|sweep|diag|diag2|plain|final|agent|bench-{4k,16k}-{serial,plain,batching}|v2a|v2b|v2c|v2d|v2e|v2f|v2g|v2h|v2i|v2j|edit|editcost|editcost60|long-sizes|long-deep|all]" >&2; exit 2 ;;
 esac

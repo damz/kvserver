@@ -308,7 +308,7 @@ ContinuationRequest validate_continuation(const Json & body, const Limits & limi
         return r;
     }
     v.reject_unknown(body, {"etag", "messages", "max_tokens", "temperature", "top_p", "top_k", "min_p", "seed", "frequency_penalty",
-                            "presence_penalty", "stop", "stream", "commit", "tools", "tool_choice", "parallel_tool_calls", "thinking"}, "");
+                            "presence_penalty", "stop", "stream", "commit", "checkpoint", "tools", "tool_choice", "parallel_tool_calls", "thinking"}, "");
 
     if (const Json * e = field(body, "etag")) {
         std::string s;
@@ -345,6 +345,14 @@ ContinuationRequest validate_continuation(const Json & body, const Limits & limi
             r.commit = f->get<bool>();
         } else {
             v.fail("commit", "type", "must be a boolean");
+        }
+    }
+
+    if (const Json * f = field(body, "checkpoint")) {
+        if (f->is_boolean()) {
+            r.pin = f->get<bool>();
+        } else {
+            v.fail("checkpoint", "type", "must be a boolean");
         }
     }
 

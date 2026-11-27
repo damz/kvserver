@@ -2,14 +2,18 @@
 // conversation is replaced and the KV state is cut back to what the old and the new one share) and
 // fork (a second session with a copy of the state). And the checkpoints that make the first one cheap.
 //
-// A state of this model cannot be cut back: its recurrent part has no rollback. The only way to a
-// state of fewer tokens is a state that was serialized when the context held that many. Those are the
-// checkpoints: the state at the start of a turn (the round trip of --canonical-state serializes it
-// anyway), the state after the system messages that open a conversation, and, with
-// --checkpoint-interval, states at regular distances while a prompt is processed.
+// A state of this model cannot be cut back by dropping cells alone: its sliding-window cells and its
+// recurrent part are overwritten as it advances. The way to a state of fewer tokens is the snapshot of
+// that point (the window cells and the recurrent state, 164 MiB) plus dropping the full-attention
+// cells after it, which never change once written. Those are the checkpoints: the snapshot at the
+// start of every turn, the one after the system messages that open a conversation, the ones a client
+// pins, and, with --checkpoint-interval, snapshots at regular distances while a prompt is processed.
+// snapshot_policy.h says which are kept.
 #include "service.h"
 
 #include <algorithm>
+
+#include "snapshot_policy.h"
 
 namespace kv {
 
@@ -49,45 +53,74 @@ uint64_t Service::checkpoint_bytes() const {
     const std::scoped_lock reg(registry_mutex_);
     for (const auto & [id, s] : sessions_) {
         for (const Session::Checkpoint & c : s->checkpoints) {
-            total += c.state->size();
+            total += c.snapshot ? c.bytes : 0;
         }
     }
     return total;
 }
 
-// The caller holds the unique lock of `s`. A session keeps its lowest checkpoint (the one a compacted
-// conversation goes back to) and its newest ones. Over the budget of all sessions the oldest go first.
-void Service::add_checkpoint(Session & s, size_t held, std::shared_ptr<const std::vector<uint8_t>> state) {
-    // one session never holds more than its share of the budget: a state larger than that is not kept at all
-    const uint64_t session_limit = cfg_.checkpoint_budget / 100 * std::min<uint32_t>(cfg_.checkpoint_session_share, 100);
-    if (cfg_.checkpoints_per_session == 0 || cfg_.checkpoint_budget == 0 || held == 0 || !state) {
-        return;
-    }
-    if (state->size() > session_limit) {
-        log_line("session " + s.data.id + ": no checkpoint at " + std::to_string(held) + " tokens: its " + std::to_string(state->size() >> 20) +
-                 " MiB are more than the share of one session (" + std::to_string(session_limit >> 20) + " MiB)");
-        return;
-    }
-    std::erase_if(s.checkpoints, [&](const Session::Checkpoint & c) { return c.held == held; });
-    Session::Checkpoint fresh{held, std::move(state), ++checkpoints_made_};
-    s.checkpoints.insert(std::upper_bound(s.checkpoints.begin(), s.checkpoints.end(), fresh,
-                                          [](const Session::Checkpoint & a, const Session::Checkpoint & b) { return a.held < b.held; }),
-                         std::move(fresh));
-    const auto session_bytes = [&s] {
-        uint64_t total = 0;
-        for (const Session::Checkpoint & c : s.checkpoints) {
-            total += c.state->size();
+uint64_t Service::checkpoint_disk_bytes() const {
+    uint64_t total = 0;
+    const std::scoped_lock reg(registry_mutex_);
+    for (const auto & [id, s] : sessions_) {
+        for (const Session::Checkpoint & c : s->checkpoints) {
+            total += c.on_disk ? c.bytes : 0;
         }
-        return total;
-    };
-    // the oldest go first; the lowest one (what a compacted conversation goes back to) is the last to go
-    while (s.checkpoints.size() > cfg_.checkpoints_per_session || (s.checkpoints.size() > 1 && session_bytes() > session_limit)) {
-        const auto first = s.checkpoints.begin() + (s.checkpoints.size() > 2 ? 1 : 0);
-        auto victim = std::min_element(first, s.checkpoints.end(),
-                                       [](const Session::Checkpoint & a, const Session::Checkpoint & b) { return a.made < b.made; });
-        s.checkpoints.erase(victim);
     }
-    // the budget of all sessions
+    return total;
+}
+
+std::vector<int> Service::checkpoint_classes(const Session & s, size_t head) const {
+    std::vector<SnapshotPoint> points;
+    for (const Session::Checkpoint & c : s.checkpoints) {
+        points.push_back(SnapshotPoint{c.held, c.made, c.pinned, c.compaction});
+    }
+    for (const SnapshotPoint & p : points) {
+        head = std::max(head, p.held);
+    }
+    return classify_snapshots(points, head, cfg_.checkpoints_per_session);
+}
+
+void Service::drop_checkpoint(Session & s, size_t index) {
+    const Session::Checkpoint & c = s.checkpoints[index];
+    if (c.on_disk) {
+        store_.remove_snapshot(s.data.id, c.held);
+    }
+    s.checkpoints.erase(s.checkpoints.begin() + std::ptrdiff_t(index));
+}
+
+void Service::forget_all_checkpoints(Session & s) {
+    while (!s.checkpoints.empty()) {
+        drop_checkpoint(s, s.checkpoints.size() - 1);
+    }
+}
+
+void Service::forget_checkpoints_after(Session & s, size_t held) {
+    for (size_t i = s.checkpoints.size(); i-- > 0;) {
+        if (s.checkpoints[i].held > held) {
+            drop_checkpoint(s, i);
+        }
+    }
+}
+
+// The caller holds the unique lock of `s`.
+void Service::thin_checkpoints(Session & s, size_t head) {
+    const std::vector<int> classes = checkpoint_classes(s, head);
+    for (size_t i = classes.size(); i-- > 0;) {
+        if (classes[i] < 0) {
+            drop_checkpoint(s, i);
+        }
+    }
+}
+
+// The caller holds the unique lock of `s`. A snapshot that is on disk gives up its RAM only; one that is
+// not is dropped. The order: the thinned-out older ones, then the recent ones, then the compaction point,
+// then the pinned ones and the newest of a session.
+void Service::enforce_checkpoint_budget(Session & s) {
+    if (cfg_.checkpoint_budget == 0) {
+        return;
+    }
+    const uint64_t session_limit = cfg_.checkpoint_budget / 100 * std::min<uint32_t>(cfg_.checkpoint_session_share, 100);
     std::vector<SessionPtr> all;
     {
         const std::scoped_lock reg(registry_mutex_);
@@ -95,58 +128,181 @@ void Service::add_checkpoint(Session & s, size_t held, std::shared_ptr<const std
             all.push_back(other);
         }
     }
-    for (;;) {
+    const auto resident = [](const Session & x) {
         uint64_t total = 0;
+        for (const Session::Checkpoint & c : x.checkpoints) {
+            total += c.snapshot ? c.bytes : 0;
+        }
+        return total;
+    };
+    // the least valuable resident checkpoint of `x`: (class, made)
+    struct Victim {
         Session * owner = nullptr;
         size_t index = 0;
-        uint64_t oldest = UINT64_MAX;
-        for (const SessionPtr & other : all) {
-            for (size_t i = 0; i < other->checkpoints.size(); i++) {
-                total += other->checkpoints[i].state->size();
-                if (other->checkpoints[i].made < oldest) {
-                    oldest = other->checkpoints[i].made;
-                    owner = other.get();
-                    index = i;
-                }
+        int cls = INT32_MAX;
+        uint64_t made = UINT64_MAX;
+    };
+    const auto weakest = [&](Session & x) {
+        Victim v;
+        const std::vector<int> classes = checkpoint_classes(x, x.data.held);
+        for (size_t i = 0; i < x.checkpoints.size(); i++) {
+            if (x.checkpoints[i].snapshot && std::make_pair(classes[i], x.checkpoints[i].made) < std::make_pair(v.cls, v.made)) {
+                v = Victim{&x, i, classes[i], x.checkpoints[i].made};
             }
         }
-        if (total <= cfg_.checkpoint_budget || !owner) {
+        return v;
+    };
+    const auto evict = [&](const Victim & v, const char * why) {
+        Session::Checkpoint & c = v.owner->checkpoints[v.index];
+        log_line("session " + v.owner->data.id + ": the snapshot of " + std::to_string(c.held) + " tokens leaves " +
+                 (c.on_disk ? "RAM" : "the session") + " (" + why + ")");
+        if (c.on_disk) {
+            c.snapshot.reset();
+        } else if (v.owner == &s) {
+            drop_checkpoint(*v.owner, v.index);
+        } else {
+            const std::unique_lock lk(v.owner->mutex);
+            drop_checkpoint(*v.owner, v.index);
+        }
+    };
+    while (resident(s) > session_limit) {
+        const Victim v = weakest(s);
+        if (!v.owner) {
+            break;
+        }
+        evict(v, "the share of one session");
+    }
+    for (;;) {
+        uint64_t total = 0;
+        Victim best;
+        for (const SessionPtr & other : all) {
+            total += resident(*other);
+            const Victim v = weakest(*other);
+            if (v.owner && std::make_pair(v.cls, v.made) < std::make_pair(best.cls, best.made)) {
+                best = v;
+            }
+        }
+        if (total <= cfg_.checkpoint_budget || !best.owner) {
             return;
         }
-        log_line("session " + owner->data.id + ": the checkpoint of " + std::to_string(owner->checkpoints[index].held) +
-                 " tokens is dropped (the checkpoints hold " + std::to_string(total >> 20) + " MiB, the budget is " +
-                 std::to_string(cfg_.checkpoint_budget >> 20) + " MiB)");
-        if (owner == &s) {
-            owner->checkpoints.erase(owner->checkpoints.begin() + std::ptrdiff_t(index));
-        } else {
-            const std::unique_lock lk(owner->mutex);
-            owner->checkpoints.erase(owner->checkpoints.begin() + std::ptrdiff_t(index));
+        evict(best, "the budget of all sessions");
+    }
+}
+
+// The caller holds the unique lock of `s`. `head`: the boundary the context will hold when the caller is
+// done (the policy measures distances from it).
+void Service::add_checkpoint(Session & s, size_t held, std::shared_ptr<const Snapshot> snapshot, bool pinned, bool compaction) {
+    const uint64_t session_limit = cfg_.checkpoint_budget / 100 * std::min<uint32_t>(cfg_.checkpoint_session_share, 100);
+    if ((cfg_.checkpoints_per_session == 0 && !pinned) || cfg_.checkpoint_budget == 0 || held == 0 || !snapshot) {
+        return;
+    }
+    const uint64_t bytes = snapshot->data.size();
+    if (bytes > session_limit) {
+        log_line("session " + s.data.id + ": no snapshot at " + std::to_string(held) + " tokens: its " + std::to_string(bytes >> 20) +
+                 " MiB are more than the share of one session (" + std::to_string(session_limit >> 20) + " MiB)");
+        return;
+    }
+    bool keep_pin = pinned;
+    bool keep_compaction = compaction;
+    for (size_t i = s.checkpoints.size(); i-- > 0;) {
+        if (s.checkpoints[i].held == held) {
+            keep_pin = keep_pin || s.checkpoints[i].pinned;
+            keep_compaction = keep_compaction || s.checkpoints[i].compaction;
+            drop_checkpoint(s, i);
+        }
+    }
+    if (keep_compaction) {
+        for (Session::Checkpoint & c : s.checkpoints) {
+            c.compaction = false;
+        }
+    }
+    Session::Checkpoint fresh;
+    fresh.held = held;
+    fresh.snapshot = std::move(snapshot);
+    fresh.bytes = bytes;
+    fresh.made = ++checkpoints_made_;
+    fresh.pinned = keep_pin;
+    fresh.compaction = keep_compaction;
+    s.checkpoints.insert(std::upper_bound(s.checkpoints.begin(), s.checkpoints.end(), fresh,
+                                          [](const Session::Checkpoint & a, const Session::Checkpoint & b) { return a.held < b.held; }),
+                         std::move(fresh));
+}
+
+std::shared_ptr<const Snapshot> Service::checkpoint_snapshot(Session & s, size_t index) {
+    Session::Checkpoint & c = s.checkpoints[index];
+    if (c.snapshot) {
+        return c.snapshot;
+    }
+    try {
+        std::vector<uint8_t> data = store_.read_snapshot(s.data.id, c.held);
+        if (data.size() == c.bytes && to_hex(sha256(data)) == c.sha256) {
+            auto snap = std::make_shared<Snapshot>();
+            snap->held = c.held;
+            snap->data = std::move(data);
+            c.snapshot = snap;
+            return snap;
+        }
+        log_line("session " + s.data.id + ": the snapshot file of " + std::to_string(c.held) + " tokens does not match its record; it is dropped");
+    } catch (const std::exception & e) {
+        log_line("session " + s.data.id + ": the snapshot file of " + std::to_string(c.held) + " tokens cannot be read (" + e.what() + "); it is dropped");
+    }
+    drop_checkpoint(s, index);
+    return nullptr;
+}
+
+// Writes the snapshots that are only in RAM, as far as the disk budget allows.
+void Service::write_checkpoints(Session & s) {
+    uint64_t on_disk = disk_bytes() + checkpoint_disk_bytes();
+    for (Session::Checkpoint & c : s.checkpoints) {
+        if (c.on_disk || !c.snapshot) {
+            continue;
+        }
+        if (cfg_.disk_budget > 0 && on_disk + c.bytes > cfg_.disk_budget) {
+            log_line("session " + s.data.id + ": the snapshot of " + std::to_string(c.held) + " tokens is not written (disk budget)");
+            continue;
+        }
+        store_.write_snapshot(s.data.id, c.held, c.snapshot->data);
+        c.sha256 = to_hex(sha256(c.snapshot->data));
+        c.on_disk = true;
+        on_disk += c.bytes;
+    }
+}
+
+void Service::sync_snapshot_refs(Session & s, SessionData & data) const {
+    data.snapshots.clear();
+    for (const Session::Checkpoint & c : s.checkpoints) {
+        if (c.on_disk) {
+            data.snapshots.push_back(SnapshotRef{c.held, c.bytes, c.sha256, c.pinned, c.compaction});
         }
     }
 }
 
-void Service::forget_checkpoints_after(Session & s, size_t held) {
-    std::erase_if(s.checkpoints, [&](const Session::Checkpoint & c) { return c.held > held; });
-}
-
+// Puts the context back to the largest snapshot of at most `at_most` tokens (the cells after it are
+// dropped) and forgets the snapshots after it, or empties the context. Returns the tokens the context
+// holds afterwards. Does not touch the record.
 size_t Service::rewind_context(Session & s, size_t at_most) {
     if (!s.ctx) {
         return 0;
     }
     for (size_t i = s.checkpoints.size(); i-- > 0;) {
-        const Session::Checkpoint & c = s.checkpoints[i];
-        if (c.held > at_most) {
+        if (i >= s.checkpoints.size() || s.checkpoints[i].held > at_most) {
             continue;
         }
-        std::string why = "state moves are off";
-        if (cfg_.state_moves && engine_.state_matches(*c.state, c.held, why) && engine_.reload_state(s.ctx, *c.state, why) &&
-            engine_.context_holds(s.ctx, c.held)) {
-            return c.held;
+        const size_t held = s.checkpoints[i].held;
+        const std::shared_ptr<const Snapshot> snap = cfg_.state_moves ? checkpoint_snapshot(s, i) : nullptr;
+        if (!snap) {
+            continue;
         }
-        log_line("session " + s.data.id + ": the checkpoint of " + std::to_string(c.held) + " tokens does not load (" + why + "); it is dropped");
-        s.checkpoints.erase(s.checkpoints.begin() + std::ptrdiff_t(i));
+        std::string why;
+        if (engine_.rollback(s.ctx, *snap, why) && engine_.context_holds(s.ctx, held)) {
+            forget_checkpoints_after(s, held);
+            return held;
+        }
+        log_line("session " + s.data.id + ": the snapshot of " + std::to_string(held) + " tokens does not load (" + why + "); it is dropped");
+        drop_checkpoint(s, i);
     }
     engine_.clear(s.ctx);
+    forget_all_checkpoints(s);
     return 0;
 }
 
@@ -223,7 +379,6 @@ Json Service::replace_messages(const std::string & id, const ReplaceMessagesRequ
         if (s.ctx && old.held > common) {
             held = rewind_context(s, common);
         }
-        forget_checkpoints_after(s, common);
 
         SessionData next = old;
         next.messages.clear();

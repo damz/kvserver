@@ -56,6 +56,10 @@ void check_same(const SessionData & a, const SessionData & b) {
     KV_CHECK(a.state.has_value() == b.state.has_value());
     KV_CHECK(!a.state || (a.state->bytes == b.state->bytes && a.state->sha256 == b.state->sha256));
     KV_CHECK(a.engine == b.engine);
+    KV_CHECK_EQ(a.snapshots.size(), b.snapshots.size());
+    for (size_t i = 0; i < a.snapshots.size() && i < b.snapshots.size(); i++) {
+        KV_CHECK_EQ(a.snapshots[i].to_json(), b.snapshots[i].to_json());
+    }
 }
 
 }   // namespace
@@ -67,7 +71,9 @@ KV_TEST(store_meta_roundtrip) {
     Store store(root);
 
     store.create_session(kId);
-    const SessionData d = sample();
+    SessionData d = sample();
+    d.snapshots.push_back(SnapshotRef{3, 4096, std::string(64, 'b'), true, false});
+    d.snapshots.push_back(SnapshotRef{6, 4096, std::string(64, 'c'), false, true});
     store.write_meta(d);
 
     std::string why = "not read";
@@ -83,7 +89,7 @@ KV_TEST(store_meta_roundtrip) {
         keys.push_back(it.key());
     }
     KV_CHECK_EQ(keys, std::vector<std::string>({"context_tokens", "created_at", "engine", "etag", "hash_state", "held_tokens",
-                                                "history", "id", "last_stop_reason", "messages", "options", "prompt_key", "state", "tier", "tokens", "turn_ends", "updated_at", "usage",
+                                                "history", "id", "last_stop_reason", "messages", "options", "prompt_key", "snapshots", "state", "tier", "tokens", "turn_ends", "updated_at", "usage",
                                                 "version"}));
     KV_CHECK_EQ(on_disk.at("version"), Json(1));
     KV_CHECK_EQ(on_disk.at("hash_state"), Json(base64_encode(serialize_sha256_state(d.hash_state))));
@@ -285,4 +291,21 @@ KV_TEST(durable_write_replaces_whole_file) {
     KV_CHECK_EQ(random_id().size(), size_t(32));
     KV_CHECK(random_id() != random_id());
     KV_CHECK_EQ(now_rfc3339().size(), size_t(24));
+}
+
+KV_TEST(store_snapshot_files) {
+    kvtest::TempDir dir("store-snapshots");
+    const fs::path root = dir / "sessions";
+    make_directories(root);
+    Store store(root);
+    store.create_session(kId);
+    const std::vector<uint8_t> data = {1, 2, 3, 4};
+    KV_CHECK_EQ(store.list_snapshots(kId).size(), size_t(0));
+    store.write_snapshot(kId, 300, data);
+    store.write_snapshot(kId, 12, data);
+    KV_CHECK_EQ(store.list_snapshots(kId), std::vector<size_t>({12, 300}));
+    KV_CHECK(store.read_snapshot(kId, 12) == data);
+    store.remove_snapshot(kId, 12);
+    KV_CHECK_EQ(store.list_snapshots(kId), std::vector<size_t>({300}));
+    store.remove_snapshot(kId, 12);   // absent: no error
 }

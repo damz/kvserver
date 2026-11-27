@@ -65,12 +65,15 @@ struct Options {
     int vram_reserve_mib = 512;
     int max_body_mib = 64;
     fs::path pid_file;
-    int checkpoints = 3;
+    int checkpoints = 8;
+    bool snapshot_device = true;
+    int fake_snapshot_kib = 0;
     int64_t checkpoint_budget_mib = 16384;
     int checkpoint_interval = 0;
     int checkpoint_session_share = 50;
     bool fused_visit = true;
     std::optional<bool> canonical_given;
+    std::optional<int> checkpoints_given;
 };
 
 void usage(std::ostream & out) {
@@ -92,11 +95,13 @@ void usage(std::ostream & out) {
            "                             context larger than 11,184,810 / N tokens (174,762 for 64) gets about\n"
            "                             2^26 / (6 x its capacity), a multiple of 8\n"
            "  --max-active N             turns that are evaluated at once, 1..64 (default 4); the others wait\n"
-           "  --checkpoints N            states of earlier points of a session kept in RAM, per session (default 3; 0: none):\n"
-           "                             PUT messages goes back to the nearest one instead of processing everything again\n"
-           "  --checkpoint-budget-mb N   RAM for the checkpoints of all sessions (default 16384); the oldest are dropped first\n"
-           "  --checkpoint-session-share P  percent of that budget one session may hold (default 50); a state larger than\n"
-           "                             the share is not kept as a checkpoint\n"
+           "  --checkpoints N            snapshots (164 MiB each) of the last N turn starts kept in host RAM per session\n"
+           "                             (default 8; 0: none are kept), plus the compaction point, the pinned ones, and older\n"
+           "                             turn starts thinned to one per power-of-two distance from the head\n"
+           "  --snapshot-device on|off   also keep the newest snapshot of a context on the GPU (default on): 2 ms to take and\n"
+           "                             to load instead of 100 and 37 ms\n"
+           "  --checkpoint-budget-mb N   RAM for the snapshots of all sessions (default 16384); the least valuable go first\n"
+           "  --checkpoint-session-share P  percent of that budget one session may hold (default 50)\n"
            "  --checkpoint-interval N    also take a checkpoint every N tokens while a prompt is processed (default 0: no)\n"
            "  --pid-file PATH            the process id is written there when the server is ready to listen, and removed at the end\n"
            "  --max-body-mb N            largest request body (default 64); beyond: 413 payload_too_large\n"
@@ -200,6 +205,11 @@ Options parse_options(int argc, char ** argv) {
             o.slots = int(parse_int(value(), arg, 1, 64));
         } else if (arg == "--checkpoints") {
             o.checkpoints = int(parse_int(value(), arg, 0, 64));
+            o.checkpoints_given = o.checkpoints;
+        } else if (arg == "--snapshot-device") {
+            o.snapshot_device = parse_switch(value(), arg);
+        } else if (arg == "--fake-snapshot-kib") {
+            o.fake_snapshot_kib = int(parse_int(value(), arg, 0, 1 << 20));
         } else if (arg == "--checkpoint-budget-mb") {
             o.checkpoint_budget_mib = parse_int(value(), arg, 0, int64_t(1) << 30);
         } else if (arg == "--checkpoint-session-share") {
@@ -255,6 +265,8 @@ std::unique_ptr<Engine> make_engine(const Options & o) {
         cfg.verify_state = o.verify_state;
         cfg.channels = o.fake_channels;
         cfg.step_us = uint32_t(o.fake_step_us);
+        cfg.snapshot_pad_bytes = size_t(o.fake_snapshot_kib) << 10;
+        cfg.snapshot_device = o.snapshot_device;
         return std::make_unique<FakeEngine>(cfg);
     }
     if (o.engine != "llama") {
@@ -271,6 +283,7 @@ std::unique_ptr<Engine> make_engine(const Options & o) {
     cfg.debug_logits_dir = o.debug_logits;
     cfg.debug_feed = o.debug_feed;
     cfg.verify_state = o.verify_state;
+    cfg.snapshot_device = o.snapshot_device;
     cfg.batching = o.batching;
     cfg.slots = uint32_t(o.slots);
     cfg.slot_context_tokens = o.slot_context_tokens;
@@ -305,7 +318,8 @@ int run(const Options & o) {
     cfg.memory_budget = uint64_t(o.memory_budget_mib) << 20;
     cfg.disk_budget = uint64_t(o.disk_budget_mib) << 20;
     cfg.shutdown_grace_s = double(o.shutdown_grace_s);
-    cfg.checkpoints_per_session = size_t(o.checkpoints);
+    // snapshots of a sequence of the shared context (--batching on) have not been verified on the model: off unless asked for
+    cfg.checkpoints_per_session = size_t(o.batching ? o.checkpoints_given.value_or(0) : o.checkpoints);
     cfg.checkpoint_budget = uint64_t(o.checkpoint_budget_mib) << 20;
     cfg.checkpoint_interval = uint32_t(o.checkpoint_interval);
     cfg.checkpoint_session_share = uint32_t(o.checkpoint_session_share);

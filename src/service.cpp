@@ -66,6 +66,34 @@ void Service::open() {
                 s->data.state.reset();
             }
         }
+        // The snapshots written next to the state: the ones whose file is whole come back, on disk only
+        // (they are read when a rollback needs them). Any other file is removed.
+        {
+            const std::vector<size_t> files = store_.list_snapshots(id);
+            for (const SnapshotRef & ref : s->data.snapshots) {
+                const bool whole = std::binary_search(files.begin(), files.end(), ref.held) &&
+                                   file_bytes(store_.session_dir(id) / "snapshots" / (std::to_string(ref.held) + ".bin")) == ref.bytes &&
+                                   ref.held <= s->data.held && ref.held > 0 && usable;
+                if (!whole) {
+                    continue;
+                }
+                Session::Checkpoint c;
+                c.held = ref.held;
+                c.bytes = ref.bytes;
+                c.made = ++checkpoints_made_;
+                c.pinned = ref.pinned;
+                c.compaction = ref.compaction;
+                c.on_disk = true;
+                c.sha256 = ref.sha256;
+                s->checkpoints.push_back(std::move(c));
+            }
+            for (const size_t held : files) {
+                const bool kept = std::any_of(s->checkpoints.begin(), s->checkpoints.end(), [&](const Session::Checkpoint & c) { return c.held == held; });
+                if (!kept) {
+                    store_.remove_snapshot(id, held);
+                }
+            }
+        }
         // A state.bin without a record describing it belongs to an earlier turn of the session.
         if (!s->on_disk && file_exists(state_file)) {
             store_.remove_state(id);
@@ -129,6 +157,8 @@ void Service::shutdown() {
                 const Tier before = s->tier();
                 if (s->ctx || !s->blob.empty()) {
                     ensure_on_disk(*s);
+                } else {
+                    write_checkpoints(*s);
                 }
                 discard_context(*s);
                 s->blob.clear();
@@ -192,7 +222,8 @@ Json Service::resource(const Session & s) const {
     }
     Json checkpoints = Json::array();
     for (const Session::Checkpoint & c : s.checkpoints) {
-        checkpoints.push_back(Json{{"kv_tokens", c.held}, {"bytes", c.state->size()}});
+        checkpoints.push_back(Json{{"kv_tokens", c.held}, {"bytes", c.bytes}, {"pinned", c.pinned}, {"compaction", c.compaction},
+                                    {"stored", c.on_disk ? (c.snapshot ? "ram+disk" : "disk") : "ram"}});
     }
     return Json{{"id", s.data.id},
                  {"etag", s.data.etag},
@@ -235,6 +266,7 @@ Json Service::summary(const Session & s) const {
 
 void Service::persist(Session & s) {
     s.data.tier = s.tier();
+    sync_snapshot_refs(s, s.data);
     store_.write_meta(s.data);
 }
 
@@ -437,6 +469,7 @@ void Service::ensure_blob(Session & s) {
 }
 
 void Service::ensure_on_disk(Session & s) {
+    write_checkpoints(s);
     if (s.on_disk) {
         return;
     }
@@ -502,6 +535,7 @@ std::string Service::promote(Session & s) {
         // exactly what the record says the state covers: tokens[held..] are fed by the next continuation
         const std::vector<Token> covered(s.data.tokens.begin(), s.data.tokens.begin() + std::ptrdiff_t(s.data.held));
         engine_.prefill(ctx, covered);
+        forget_all_checkpoints(s);   // they were taken over cells that this context did not compute
     }
     discard_context(s);
     s.ctx = ctx;
@@ -540,6 +574,7 @@ void Service::resize(Session & s, uint32_t context_tokens) {
         if (!copied && s.data.held > 0) {
             const std::vector<Token> covered(s.data.tokens.begin(), s.data.tokens.begin() + std::ptrdiff_t(s.data.held));
             engine_.prefill(fresh, covered);
+            forget_all_checkpoints(s);
         }
         discard_context(s);
         s.ctx = fresh;
@@ -653,7 +688,7 @@ Json Service::stats() {
             {"turns", Json{{"active", active_.size()}, {"queued", waiting_.size()}, {"completed", c.turns}, {"failed", c.failed},
                             {"cancelled", c.cancelled}, {"queue_rejections", c.queue_rejections}, {"queue_timeouts", c.queue_timeouts}}},
             {"limits", Json{{"max_active", cfg_.max_active}, {"max_queue", cfg_.max_queue}, {"memory_budget_bytes", cfg_.memory_budget},
-                             {"disk_budget_bytes", cfg_.disk_budget}, {"checkpoint_budget_bytes", cfg_.checkpoint_budget},
+                             {"disk_budget_bytes", cfg_.disk_budget}, {"checkpoint_budget_bytes", cfg_.checkpoint_budget}, {"checkpoints_per_session", cfg_.checkpoints_per_session},
                              {"max_context_tokens", cfg_.limits.max_context_tokens},
                              {"batching", engine_.batches()}, {"canonical_state", cfg_.canonical_state}}},
             {"state_source", Json{{"reused", c.reused}, {"moved", c.moved}, {"reprefilled", c.reprefilled}}},
@@ -666,7 +701,7 @@ Json Service::stats() {
                                  {"evaluations", c.evaluations}}},
             {"memory", Json{{"vram_contexts_bytes", vram}, {"vram_free_bytes", pic.available}, {"vram_total_bytes", pic.total},
                              {"ram_states_bytes", ram_bytes()}, {"disk_states_bytes", disk_bytes()},
-                             {"checkpoints_bytes", checkpoint_bytes()}}},
+                             {"checkpoints_bytes", checkpoint_bytes()}, {"checkpoints_disk_bytes", checkpoint_disk_bytes()}}},
             {"states_lost", c.states_lost}};
     });
 }

@@ -339,6 +339,66 @@ def stage_bench():
     return out
 
 
+def stage_overhead():
+    """What a turn costs at the start, by depth: one session is filled to KV_OVERHEAD_DEPTHS (comma separated token
+    counts, ascending) in pieces of 8,192 tokens. At each depth three committed turns of a short question and one
+    ephemeral turn: the seat (what the turn spends before it processes its prompt: the snapshot and its load, or the
+    full state round trip), the time to the first token, and the whole turn. Run it with the flags of the
+    configuration that is measured (--canonical-state on is the default) and a KV_BENCH_TAG."""
+    depths = [int(x) for x in os.environ.get("KV_OVERHEAD_DEPTHS", "4096,20480,102400").split(",")]
+    s, c = server()
+    chars_per_token = 1.0 if FAKE else 3.7
+    out = {"tag": TAG, "flags": FLAGS, "model": MODEL, "depths": []}
+    sid = c.put_session(depths[-1] + 8192).json["id"]
+    try:
+        i = 0
+        for depth in depths:
+            t_fill = time.time()
+            while c.get(sid).json["n_tokens"] < depth:
+                have = c.get(sid).json["n_tokens"]
+                piece = int(min(8192, depth - have + 16))
+                r = c.cont(sid, [T.user(passage(i, int(piece * chars_per_token)) + "\n\nReply with one word.")], c.get(sid).json["etag"], 1)
+                check_eq(r.status, 200, "fill %d: %s" % (i, r.describe()[:200]))
+                if r.status != 200:
+                    raise SystemExit(1)
+                i += 1
+            fill_s = round(time.time() - t_fill, 1)
+            row = {"depth": c.get(sid).json["n_tokens"], "fill_s": fill_s, "turns": [], "ephemeral": []}
+            for k in range(3):
+                sess = c.get(sid).json
+                t0 = time.time()
+                r = c.cont(sid, [T.user("In one sentence: what is this text about? (%d)" % k)], sess["etag"], 16)
+                ms = (time.time() - t0) * 1000
+                check_eq(r.status, 200, "turn %d at %d: %s" % (k, depth, r.describe()[:200]))
+                tm = r.json["diagnostics"]["timings_ms"]
+                row["turns"].append({"wall_ms": round(ms, 1), "seat_ms": tm["seat"], "snapshot_ms": tm.get("snapshot"), "first_token_ms": tm["prefill"],
+                                     "state_source": r.json["diagnostics"]["state_source"], "kv_tokens": r.json["kv_tokens"]})
+            for k in range(2):
+                sess = c.get(sid).json
+                t0 = time.time()
+                r = c.cont(sid, [T.user("Summarize the text above in one sentence.")], sess["etag"], 16, commit=False)
+                ms = (time.time() - t0) * 1000
+                check_eq(r.status, 200, "ephemeral at %d: %s" % (depth, r.describe()[:200]))
+                tm = r.json["diagnostics"]["timings_ms"]
+                row["ephemeral"].append({"wall_ms": round(ms, 1), "seat_ms": tm["seat"], "snapshot_ms": tm.get("snapshot"), "first_token_ms": tm["prefill"]})
+            sess = c.get(sid).json
+            # PUT messages back to the end of the previous turn
+            t0 = time.time()
+            r = c.call("PUT", "/sessions/%s/messages" % sid, {"etag": sess["etag"], "messages": sess["messages"][:-2]})
+            row["put_back_one_turn_ms"] = round((time.time() - t0) * 1000, 1)
+            row["put_back_kv_tokens"] = r.json.get("kv_tokens")
+            row["checkpoints"] = [k["kv_tokens"] for k in c.get(sid).json["checkpoints"]]
+            out["depths"].append(row)
+            print("depth %d (fill %.0f s): committed turns seat %s ms, first token %s ms, wall %s ms; ephemeral seat %s ms, wall %s ms; PUT back one turn %.0f ms (kv_tokens %s)" % (
+                row["depth"], fill_s, [t["seat_ms"] for t in row["turns"]], [t["first_token_ms"] for t in row["turns"]], [t["wall_ms"] for t in row["turns"]],
+                [t["seat_ms"] for t in row["ephemeral"]], [t["wall_ms"] for t in row["ephemeral"]], row["put_back_one_turn_ms"], row["put_back_kv_tokens"]))
+        out["stats"] = T.stats(c)
+        check_eq(s.stop(), 0, "exit code")
+    finally:
+        s.close()
+    return out
+
+
 # ---- thinking, PUT messages, fork ---------------------------------------------------------------------------------------
 def put_messages(c, sid, messages, **extra):
     t0 = time.time()
@@ -764,7 +824,7 @@ def main():
     os.makedirs(RESULTS, exist_ok=True)
     os.makedirs(T.DATA_PARENT, exist_ok=True)
     result = {"agent": stage_agent, "bench": stage_bench, "edit": stage_edit, "editcost": stage_editcost, "long": stage_long,
-              "deep": stage_deep}[stage]()
+              "deep": stage_deep, "overhead": stage_overhead}[stage]()
     name = "agent-%s-%s%s.json" % (stage, TAG_FILE[0] or TAG, "-fake" if FAKE else "")
     with open(os.path.join(RESULTS, name), "w", encoding="utf-8") as f:
         json.dump(result, f, indent=1)

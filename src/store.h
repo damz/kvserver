@@ -15,6 +15,16 @@ struct StateRef {
     friend bool operator==(const StateRef &, const StateRef &) = default;
 };
 
+// A snapshot that is stored next to the state of a session (snapshots/<held>.bin).
+struct SnapshotRef {
+    size_t held = 0;
+    uint64_t bytes = 0;
+    std::string sha256;
+    bool pinned = false;
+    bool compaction = false;
+    Json to_json() const;
+};
+
 struct Usage {
     int64_t prompt_tokens = 0;   // prompt tokens of every continuation, cached ones included
     int64_t generation_tokens = 0;
@@ -55,6 +65,7 @@ struct SessionData {
     };
     std::vector<TurnEnd> turn_ends;   // ascending
     std::string last_stop_reason;   // how the last committed reply ended: stop | length | tool_calls | cancelled; empty: no reply yet
+    std::vector<SnapshotRef> snapshots;   // the snapshots written to disk; ascending by held
     std::vector<Json> history;   // the last transitions of the session's state: {at, event, from, to, kv_tokens, context_tokens, detail}
 
     Json to_json() const;
@@ -78,6 +89,11 @@ public:
     std::vector<uint8_t> read_state(const std::string & id) const;   // throws when there is no file
     void write_state(const std::string & id, std::span<const uint8_t> data) const;
     void remove_state(const std::string & id) const;
+    std::vector<uint8_t> read_snapshot(const std::string & id, size_t held) const;   // throws when there is no file
+    void write_snapshot(const std::string & id, size_t held, std::span<const uint8_t> data) const;
+    void remove_snapshot(const std::string & id, size_t held) const;
+    // the `held` of every snapshot file of the session
+    std::vector<size_t> list_snapshots(const std::string & id) const;
     void remove_session(const std::string & id) const;   // the whole directory
 
 private:

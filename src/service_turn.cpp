@@ -151,6 +151,7 @@ Json Service::continuation(const std::string & id, const ContinuationRequest & r
     r.gen = request.gen;
     r.options = request.options;
     r.commit = request.commit;
+    r.pin = request.pin;
     const TurnPtr turn = submit(std::move(r));
     std::vector<Token> ignored;
     while (!turn->wait_tokens(SIZE_MAX, std::chrono::milliseconds(1000), ignored)) {
@@ -246,34 +247,42 @@ Service::StartOutcome Service::start(Work & w) {
         // A live context and a restored one do not compute exactly the same above the sliding window:
         // the live one keeps masked cells of the window that a saved state does not contain, and the
         // attention kernel sums a different number of rows. With --canonical-state on (the default) the
-        // state makes a round trip at the start of every turn, in its own context: every turn then
-        // continues from a restored state, so no reply depends on where its state was before. The tier
-        // does not change. When the state does not survive the round trip the context is rebuilt from
-        // the tokens and the turn fails.
+        // snapshot of the start of the turn (the sliding-window cells and the recurrent state: 164 MiB at
+        // any depth) is taken and loaded back in place, so every turn continues from the layout of a
+        // restored state and no reply depends on where its state was before. The full-attention cells do
+        // not move. The tier does not change. When the snapshot does not load, the context is rebuilt
+        // from the tokens and the turn fails.
         w.source = StateSource::reused;
-        // An ephemeral turn makes the same round trip whatever the flag says: the state it serializes is
-        // what the context is loaded from when the turn ends.
-        if (had_context && (cfg_.canonical_state || !r.commit) && cfg_.state_moves && w.held_before > 0) {
-            const auto state = std::make_shared<const std::vector<uint8_t>>(engine_.save_state(s.ctx));
+        const bool canonicalize = cfg_.canonical_state || !r.commit;
+        const bool retains = cfg_.checkpoints_per_session > 0 && cfg_.checkpoint_budget > 0;
+        if (had_context && cfg_.state_moves && w.held_before > 0 && (canonicalize || retains || r.pin)) {
+            const auto t0 = Clock::now();
+            const std::shared_ptr<const Snapshot> snap = engine_.snapshot(s.ctx);
             std::string why;
-            if (engine_.state_matches(*state, w.held_before, why) && engine_.reload_state(s.ctx, *state, why) &&
-                engine_.context_holds(s.ctx, w.held_before)) {
-                w.pre_state = state;
-                w.source = StateSource::moved;
-                // The state of the end of the last turn: what a conversation that drops this turn goes back
-                // to. An ephemeral turn drops itself, and its state would only push an older checkpoint
-                // out of the session's share.
-                if (r.commit) {
-                    const std::unique_lock lk(s.mutex);
-                    add_checkpoint(s, w.held_before, state);
+            bool ok = snap->held == w.held_before;
+            if (!ok) {
+                why = "the snapshot covers " + std::to_string(snap->held) + " tokens, the session has " + std::to_string(w.held_before);
+            }
+            if (ok && canonicalize) {
+                ok = engine_.rollback(s.ctx, *snap, why) && engine_.context_holds(s.ctx, w.held_before);
+            }
+            if (ok) {
+                w.pre_snapshot = snap;
+                w.t_snapshot = ms_between(t0, Clock::now());
+                if (canonicalize) {
+                    w.source = StateSource::moved;
                 }
             } else {
-                log_line("session " + s.data.id + ": its state did not survive the round trip in its own context (" + why +
+                log_line("session " + s.data.id + ": its snapshot did not survive the round trip in its own context (" + why +
                          "); the context is rebuilt from the tokens");
                 w.fed = true;
                 const std::vector<Token> covered(stored_tokens.begin(), stored_tokens.begin() + std::ptrdiff_t(w.held_before));
                 engine_.prefill(s.ctx, covered);
                 w.fed = false;
+                {
+                    const std::unique_lock lk(s.mutex);
+                    forget_all_checkpoints(s);
+                }
                 throw ApiError(500, "canonical_state_failed",
                                "the state of the session did not survive its round trip (" + why +
                                    "). The context was rebuilt from the tokens; the session is unchanged and still in vram. Retry.");
@@ -286,25 +295,36 @@ Service::StartOutcome Service::start(Work & w) {
             w.next = 0;
         } else if (same_tools && starts_with(w.prompt.tokens, stored_tokens) && w.held_before < w.prompt.tokens.size()) {
             w.next = w.held_before;
+            if (r.commit && w.pre_snapshot) {
+                const std::unique_lock lk(s.mutex);
+                add_checkpoint(s, w.held_before, w.pre_snapshot, r.pin);
+                thin_checkpoints(s, w.held_before);
+                enforce_checkpoint_budget(s);
+            }
         } else {
-            // The context holds tokens that the prompt does not begin with. A recurrent state cannot be
-            // cut back: the context goes back to the nearest checkpoint inside what the two streams
-            // share, or to nothing.
+            // The context holds tokens that the prompt does not begin with. The full-attention cells after
+            // the common prefix are overwritten by this prompt: the context goes back to the nearest
+            // snapshot inside what the two streams share, or to nothing. An ephemeral turn first keeps a
+            // full state, because it has to give the cells back.
             w.prefix_mismatch = true;
             w.common = size_t(std::mismatch(w.prompt.tokens.begin(), w.prompt.tokens.end(), stored_tokens.begin(), stored_tokens.end()).first -
                               w.prompt.tokens.begin());
             w.source = StateSource::reprefilled;
+            if (!r.commit && w.held_before > 0 && cfg_.state_moves) {
+                w.pre_state = std::make_shared<const std::vector<uint8_t>>(engine_.save_state(s.ctx));
+            }
             w.fed = true;
+            w.rewound = true;
             const std::unique_lock lk(s.mutex);
             w.next = rewind_context(s, std::min(w.common, w.prompt.tokens.size() - 1));
             log_line("session " + s.data.id + ": the rendered conversation does not extend the stored tokens" +
                      (same_tools ? "" : " (the options of the prompt changed)") + ": " + std::to_string(w.common) +
-                     " tokens in common, " + std::to_string(w.next) + " kept from a checkpoint");
+                     " tokens in common, " + std::to_string(w.next) + " kept from a snapshot");
         }
         w.reused = w.next;
-        // Where the prompt gets a checkpoint while it is processed: after the system messages that open
+        // Where the prompt gets a snapshot while it is processed: after the system messages that open
         // the conversation (what a compacted conversation keeps), and every --checkpoint-interval tokens.
-        if (cfg_.state_moves && cfg_.checkpoints_per_session > 0 && cfg_.checkpoint_budget > 0) {
+        if (r.commit && cfg_.state_moves && cfg_.checkpoints_per_session > 0 && cfg_.checkpoint_budget > 0) {
             size_t system_count = 0;
             while (system_count < all.size() && all[system_count].role == Role::system) {
                 system_count++;
@@ -315,6 +335,7 @@ Service::StartOutcome Service::start(Work & w) {
                 const size_t shared = size_t(std::mismatch(head.begin(), head.end(), w.prompt.tokens.begin(), w.prompt.tokens.end()).first - head.begin());
                 if (shared > 0) {
                     w.marks.push_back(shared);
+                    w.compaction_mark = shared;
                 }
             }
             for (size_t at = cfg_.checkpoint_interval; cfg_.checkpoint_interval > 0 && at < w.prompt.tokens.size(); at += cfg_.checkpoint_interval) {
@@ -348,10 +369,12 @@ Service::StartOutcome Service::start(Work & w) {
 // ---- the end of a turn -----------------------------------------------------------------------------
 
 // The turn ends without a reply. The record is untouched, and the context goes back to what the record
-// says: the state the turn serialized at its start is loaded again (--canonical-state on). Without
-// such a state a context that was fed cannot be taken back (a recurrent state has no rollback): it is
-// released, and the session falls to the tier of the copy it still has, or to none. That transition is
-// in the session's history.
+// says: the snapshot of the turn's start is loaded and the cells after it are dropped. A turn that cut
+// the context back to an earlier snapshot to process a different prompt cannot return the cells it
+// overwrote (an ephemeral one kept a full state for that): the record then says what the context holds
+// now, and the next turn processes the rest. Without a snapshot a context that was fed cannot be taken
+// back: it is released, and the session falls to the tier of the copy it still has, or to none. That
+// transition is in the session's history.
 void Service::abandon(Work & w) {
     if (!w.s) {
         return;
@@ -371,9 +394,25 @@ void Service::abandon(Work & w) {
             } else if (w.pre_state) {
                 std::string why;
                 restored = engine_.reload_state(s.ctx, *w.pre_state, why) && engine_.context_holds(s.ctx, s.data.held);
+            } else if (w.rewound) {
+                const size_t now_held = engine_.held(s.ctx);
+                if (now_held <= s.data.held) {
+                    s.data.held = now_held;
+                    forget_checkpoints_after(s, now_held);
+                    record(s, "rewound", Tier::vram, "a turn ended while it processed a different prompt: kv_tokens is now " + std::to_string(now_held));
+                    persist(s);
+                    restored = true;
+                }
+            } else if (w.pre_snapshot) {
+                std::string why;
+                restored = engine_.rollback(s.ctx, *w.pre_snapshot, why) && engine_.context_holds(s.ctx, s.data.held);
+                if (!restored) {
+                    log_line("session " + s.data.id + ": the snapshot of the start does not load back (" + why + ")");
+                }
             }
             if (!restored) {
                 discard_context(s);
+                forget_all_checkpoints(s);
                 counters_.states_lost++;
                 record(s, "state_lost", Tier::vram,
                        "a turn ended while its prompt was being processed and the context could not be taken back");
@@ -429,16 +468,27 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
         if (w.stop_hit) {
             cut_at_stop(reply.content, r.gen.stop);
         }
-        // A call whose arguments are not a JSON object is kept as the model wrote it and reported: a
-        // client must never mistake it for a call it can execute.
+        // A call whose arguments are not a JSON object (a reply cut inside a call) is not part of the
+        // message: the chat template cannot render it, and a session whose history holds one would answer
+        // 500 to every later turn. It is reported (`malformed_tool_calls` has its index and
+        // `dropped_tool_calls` what the model wrote) and a client must never mistake it for a call it can
+        // execute. The stored tokens keep it; the next turn renders the message without it, finds that the
+        // stored stream does not extend to it, and goes back to the nearest snapshot.
         Json malformed = Json::array();
+        Json dropped = Json::array();
+        std::vector<ToolCall> valid_calls;
         for (size_t i = 0; i < reply.tool_calls.size(); i++) {
             reply.tool_calls[i].id = w.turn->tool_call_id(i);
             reply.tool_calls[i].type = "function";
-            if (!Json::parse(reply.tool_calls[i].function.arguments, nullptr, false).is_object()) {
+            if (Json::parse(reply.tool_calls[i].function.arguments, nullptr, false).is_object()) {
+                valid_calls.push_back(reply.tool_calls[i]);
+            } else {
                 malformed.push_back(i);
+                dropped.push_back(Json{{"index", i}, {"id", reply.tool_calls[i].id}, {"name", reply.tool_calls[i].function.name},
+                                        {"arguments", reply.tool_calls[i].function.arguments}});
             }
         }
+        reply.tool_calls = std::move(valid_calls);
         if (reason == "stop" && !reply.tool_calls.empty()) {
             reason = "tool_calls";
         }
@@ -496,9 +546,12 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
             next_data.turn_ends.push_back(SessionData::TurnEnd{next_data.messages.size(), next_data.tokens.size()});
             forget_checkpoints_after(s, w.common);
             for (Session::Checkpoint & c : w.fresh) {
-                add_checkpoint(s, c.held, std::move(c.state));
+                add_checkpoint(s, c.held, std::move(c.snapshot), false, c.held == w.compaction_mark);
             }
             w.fresh.clear();
+            thin_checkpoints(s, held);
+            enforce_checkpoint_budget(s);
+            sync_snapshot_refs(s, next_data);
             next_data.usage.prompt_tokens += int64_t(prompt_tokens);
             next_data.usage.generation_tokens += int64_t(w.sampled.size());
             next_data.usage.cached_tokens += int64_t(cached_tokens);
@@ -538,9 +591,11 @@ void Service::finish(const WorkPtr & wp, const std::string & reason_in) {
                                {"prefix_mismatch", w.prefix_mismatch},
                                {"stop_reason", reason},
                                {"malformed_tool_calls", malformed},
+                               {"dropped_tool_calls", dropped},
                                {"unparsed", reply.unparsed},
                                {"timings_ms", Json{{"queue", ms_between(w.queued_at, w.started_at)},
                                                     {"seat", w.t_seat},
+                                                    {"snapshot", w.t_snapshot},
                                                     {"prefill", w.t_prefill},
                                                     {"generate", total_ms},
                                                     {"total", total_ms}}}};
@@ -668,8 +723,8 @@ bool Service::round() {
     // 3. One evaluation: a token of every turn that is generating, and a chunk of a prompt. With an
     //    engine that evaluates one context at a time, one prompt per round takes its chunk: a long prompt
     //    delays the turns that generate by one chunk per token and not by its whole length. Among several
-    //    prompts the one of the highest priority with the least left to process goes first: a short
-    //    prompt does not wait behind a long one, and rotating them would make every one of them late.
+    //    prompts the one of the highest priority with the least left to process goes first (a short
+    //    prompt does not wait behind a long one), unless another was passed over too often: prompt_order.h.
     struct Item {
         WorkPtr w;
         Feed feed;
@@ -692,14 +747,13 @@ bool Service::round() {
         }
     }
     if (!prompts.empty()) {
-        const auto left = [](const WorkPtr & w) { return w->prompt.tokens.size() - w->next; };
-        size_t first = 0;
-        for (size_t i = 1; i < prompts.size(); i++) {
-            const Priority a = prompts[i]->turn->request().priority;
-            const Priority b = prompts[first]->turn->request().priority;
-            if (a > b || (a == b && left(prompts[i]) < left(prompts[first]))) {
-                first = i;
-            }
+        std::vector<PromptCandidate> candidates;
+        for (const WorkPtr & w : prompts) {
+            candidates.push_back(PromptCandidate{w->turn->request().priority, w->prompt.tokens.size() - w->next, w->skipped});
+        }
+        const size_t first = pick_prompt(candidates);
+        for (size_t i = 0; i < prompts.size(); i++) {
+            prompts[i]->skipped = (i == first || engine_.batches()) ? 0 : prompts[i]->skipped + 1;
         }
         const size_t count = engine_.batches() ? prompts.size() : 1;
         for (size_t i = 0; i < count; i++) {
@@ -752,7 +806,7 @@ bool Service::round() {
                         w.marks.erase(w.marks.begin());
                         Session::Checkpoint c;
                         c.held = w.next;
-                        c.state = std::make_shared<const std::vector<uint8_t>>(engine_.save_state(w.s->ctx));
+                        c.snapshot = engine_.snapshot(w.s->ctx);
                         w.fresh.push_back(std::move(c));
                     }
                 }

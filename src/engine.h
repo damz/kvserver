@@ -82,6 +82,19 @@ struct Feed {
     bool logits = false;   // keep the logits of the last token for sample()
 };
 
+// The part of a session's state that is not append-only: the cells of the sliding window and the
+// recurrent state (164 MiB for Inkling, at every depth). The full-attention cells never change once
+// written, so a context that still holds the cells [0, held) goes back to the point where it held
+// `held` tokens by loading this snapshot and dropping the cells from `held` on. A snapshot is only
+// good for a context that holds those cells: it is not a state that a new context can start from.
+struct Snapshot {
+    std::vector<uint8_t> data;   // host copy; what is written to disk
+    size_t held = 0;             // tokens the context held when the snapshot was taken
+    // not 0: the engine also keeps a copy on the device (the newest of its context), which loads faster.
+    // Valid only while the engine says so; the host copy is always good.
+    uint64_t device_id = 0;
+};
+
 class Engine {
 public:
     virtual ~Engine() = default;
@@ -152,6 +165,15 @@ public:
     // after load_state(): the cells start again at the beginning of the cache. The service calls it only
     // after state_matches().
     virtual bool reload_state(ContextId ctx, const std::vector<uint8_t> & state, std::string & why) = 0;
+
+    // ---- snapshots: rollback in place ----
+    // The snapshot of what the context holds now. Cheap and independent of the depth for this model.
+    virtual std::shared_ptr<const Snapshot> snapshot(ContextId ctx) = 0;
+    // Puts the context back to the point of the snapshot: loads it, then drops the cells from snap.held
+    // on. Afterwards the context holds exactly snap.held tokens. It refuses (false, `why`) when the
+    // context does not hold the cells [0, snap.held) of the snapshot, and then the context is unusable
+    // until it is cleared or loaded.
+    virtual bool rollback(ContextId ctx, const Snapshot & snap, std::string & why) = 0;
 
     // ---- generation, in steps ----
     // One evaluation: every feed's tokens are appended to its context (positions continue where the
